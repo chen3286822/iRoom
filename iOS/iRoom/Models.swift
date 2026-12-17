@@ -1,0 +1,94 @@
+import Foundation
+
+struct Point: Codable, Equatable {
+    var x: Double
+    var z: Double
+}
+
+// 米，Y 向上；yaw 为绕 Y 轴的右手旋转（弧度）。pose 表示包围盒中心。
+struct Pose: Codable, Equatable {
+    var x: Double
+    var y: Double
+    var z: Double
+    var yaw: Double
+}
+
+struct Size3: Codable, Equatable {
+    var width: Double
+    var height: Double
+    var depth: Double
+}
+
+struct Surface: Codable, Identifiable, Equatable {
+    var id: String
+    var kind: String
+    var size: Size3
+    var pose: Pose
+}
+
+struct Item: Codable, Identifiable, Equatable {
+    var id = UUID().uuidString
+    var name: String
+    var aliases: [String] = []
+    var confidence: Double?
+    var confirmedAt: String?
+    var photo: String?
+}
+
+struct Compartment: Codable, Identifiable, Equatable {
+    var id = UUID().uuidString
+    var name: String
+    var items: [Item] = []
+}
+
+struct Furniture: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var category: String
+    var size: Size3
+    var pose: Pose
+    var movable = true
+    var aliases: [String] = []
+    var attributes: [String] = []
+    var model: String?
+    var photo: String?
+    var containers: [Compartment] = []
+}
+
+struct Room: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var group: String
+    var polygon: [Point]
+    var surfaces: [Surface]
+    var furniture: [Furniture]
+    var usdz: String?
+    var raw: String?
+    var structure: String?
+}
+
+struct Layout: Codable, Identifiable {
+    var id: String
+    var roomId: String
+    var title: String
+    var poses: [String: Pose]
+    var archived: Bool
+    var applied: Bool
+}
+
+struct HomeState: Codable {
+    var revision: Int
+    var home: String
+    var floor: String
+    var rooms: [Room]
+    var layouts: [Layout]
+    var ai: Bool
+    var provider: String?
+}
+
+struct Hit: Codable, Identifiable {
+    var id: String
+    var path: String
+    var roomId: String
+    var furnitureId: String
+}

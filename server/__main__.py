@@ -1,0 +1,151 @@
+"""Start with python3 -m server from the project root."""
+import argparse
+import hmac
+import json
+import mimetypes
+import os
+import secrets
+import shutil
+import socket
+import tempfile
+import uuid
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from .ai import Assistant
+from .scene import require, search
+from .store import Conflict, Store
+
+WEB = Path(__file__).resolve().parents[1] / "web"
+LIMITS = {"json": 24, "jpg": 10, "usdz": 512}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        # 家庭查询可能包含私人物品名，不记录 URL。
+        pass
+
+    def headers_for(self, status, kind, length):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                         "img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+
+    def respond(self, result, code=200):
+        data = json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
+        self.headers_for(code, "application/json; charset=utf-8", len(data))
+        self.wfile.write(data)
+
+    def file(self, path):
+        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as stream:
+            self.headers_for(200, kind, path.stat().st_size)
+            shutil.copyfileobj(stream, self.wfile)
+
+    def upload(self, ext, size):
+        require(ext in LIMITS and 0 < size <= LIMITS[ext] * 1024**2, "文件类型或大小不符合要求")
+        uid = uuid.uuid4().hex
+        folder = self.server.store.folder
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
+            tmp = Path(stream.name)
+            try:
+                while size:
+                    chunk = self.rfile.read(min(size, 1024**2))
+                    require(chunk, "附件上传中断")
+                    stream.write(chunk)
+                    size -= len(chunk)
+                stream.flush()
+                if ext == "usdz":
+                    require(zipfile.is_zipfile(tmp), "无效的 USDZ")
+                elif ext == "json":
+                    json.loads(tmp.read_bytes())
+                else:
+                    with tmp.open("rb") as image:
+                        require(image.read(3) == b"\xff\xd8\xff", "请选择 JPEG 照片")
+                tmp.replace(folder / f"{uid}.{ext}")
+            finally:
+                tmp.unlink(missing_ok=True)
+        return {"id": uid}
+
+    def handle_request(self):
+        url = urlsplit(self.path)
+        path = url.path
+        params = parse_qs(url.query)
+        if not path.startswith("/api/"):
+            target = WEB / ("index.html" if path == "/" else path[1:])
+            if self.command == "GET" and target.resolve().parent == WEB and target.is_file():
+                return self.file(target)
+            return self.respond({"error": "不存在"}, 404)
+        auth = self.headers.get("Authorization", "")
+        if not hmac.compare_digest(auth.encode(), ("Bearer " + self.server.code).encode()):
+            return self.respond({"error": "配对码不正确或已过期"}, 401)
+        store = self.server.store
+        action = path[5:]
+        if self.command == "GET":
+            if action == "state":
+                return self.respond(store.read())
+            if action == "search":
+                return self.respond({"hits": search(store.read(), params.get("q", [""])[0][:160])})
+            if action.startswith("media/"):
+                return self.file(store.media(action[6:]))
+            return self.respond({"error": "不存在"}, 404)
+        size = int(self.headers.get("Content-Length", 0))
+        if action == "media":
+            return self.respond(self.upload(params["ext"][0], size))
+        require(0 < size <= 24 * 1024**2, "场景数据过大或为空")
+        data = json.loads(self.rfile.read(size))
+        require(isinstance(data, dict))
+        self.respond(store.update(action, data))
+
+    def do_GET(self):
+        try:
+            self.handle_request()
+        except Conflict:
+            self.respond({"error": "数据已在另一端更新，请刷新后重新编辑"}, 409)
+        except (KeyError, TypeError, IndexError, AttributeError, OverflowError, json.JSONDecodeError):
+            self.respond({"error": "请求字段缺失或格式不正确"}, 400)
+        except ValueError as error:
+            self.respond({"error": str(error)}, 400)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            self.respond({"error": "服务处理失败，请检查 Mac 服务日志"}, 500)
+            raise
+
+    do_POST = do_GET
+
+
+def create_server(address, folder, code):
+    server = ThreadingHTTPServer(address, Handler)
+    server.store = Store(folder, Assistant())
+    server.code = code
+    return server
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--data", type=Path, default=Path.home() / "Library/Application Support/iRoom")
+    args = parser.parse_args()
+    os.umask(0o077)
+    code = os.getenv("IROOM_PAIR_CODE") or secrets.token_hex(8)
+    require(len(code) >= 8 and code.isascii() and code.isalnum(), "配对码至少 8 位英文字母或数字")
+    with create_server((args.host, args.port), args.data, code) as http:
+        host = socket.gethostname().split(".")[0] + ".local" if args.host == "0.0.0.0" else args.host
+        print(f"iRoom  http://{host}:{args.port}   配对码：{code}", flush=True)
+        try:
+            http.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

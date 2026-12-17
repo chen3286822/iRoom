@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.xcuserstate
+xcuserdata/
+DerivedData/
+*.xcresult/
+.env
+.venv/
+*.sqlite3*
+*.usdz

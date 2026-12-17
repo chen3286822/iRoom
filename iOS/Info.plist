@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSCameraUsageDescription</key>
+    <string>使用摄像头扫描房间、绕拍重建家具和拍照录入库存。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>用语音说出要找的家具或物品。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>将寻物语音转成文字用于查询您的家。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>连接配对的 Mac，在局域网内保存和查询房屋数据。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
