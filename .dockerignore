@@ -1,0 +1,14 @@
+.git
+.gitignore
+.DS_Store
+.env
+.env.*
+.venv/
+__pycache__/
+*.py[cod]
+*.sqlite3*
+*.usdz
+data/
+iOS/
+AITest/
+*.md

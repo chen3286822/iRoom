@@ -6,8 +6,11 @@ import mimetypes
 import os
 import secrets
 import shutil
+import signal
 import socket
+import sys
 import tempfile
+import threading
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -129,17 +132,31 @@ def create_server(address, folder, code):
     return server
 
 
+def default_data_dir():
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/iRoom"
+    base = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return base / "iRoom"
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--data", type=Path, default=Path.home() / "Library/Application Support/iRoom")
+    parser.add_argument("--host", default=os.getenv("IROOM_HOST") or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.getenv("IROOM_PORT") or 8765))
+    parser.add_argument("--data", type=Path, default=None)
     args = parser.parse_args()
+    require(1 <= args.port <= 65535, "端口号必须在 1 到 65535 之间")
+    data_env = os.getenv("IROOM_DATA")
+    data_dir = args.data or (Path(data_env) if data_env else default_data_dir())
     os.umask(0o077)
     code = os.getenv("IROOM_PAIR_CODE") or secrets.token_hex(8)
     require(len(code) >= 8 and code.isascii() and code.isalnum(), "配对码至少 8 位英文字母或数字")
-    with create_server((args.host, args.port), args.data, code) as http:
-        host = socket.gethostname().split(".")[0] + ".local" if args.host == "0.0.0.0" else args.host
+    with create_server((args.host, args.port), data_dir, code) as http:
+        def stop(_signum, _frame):
+            threading.Thread(target=http.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, stop)
+        host = socket.gethostname().split(".")[0] + ".local" if args.host == "0.0.0.0" and sys.platform == "darwin" else args.host
         print(f"iRoom  http://{host}:{args.port}   配对码：{code}", flush=True)
         try:
             http.serve_forever()

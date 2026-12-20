@@ -14,7 +14,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Assistant:
     def __init__(self):
-        self.url = os.getenv("IROOM_AI_BASE", "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+        self.url = (os.getenv("IROOM_AI_BASE") or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
         self.model = os.getenv("IROOM_AI_MODEL")
         self.key = os.getenv("IROOM_AI_KEY")
         target = urlsplit(self.url)

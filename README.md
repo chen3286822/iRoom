@@ -16,7 +16,46 @@ python3 -m server --host 0.0.0.0
 
 只在 Mac 上用时省略 `--host 0.0.0.0`。服务默认绑定回环地址；`0.0.0.0` 会监听所有 IPv4 接口。当前 HTTP 传输未加密，所有知道配对码的客户端都有完整读写权限。不要暴露公网、设置端口转发或在不可信网络上使用。配对码不用于保护磁盘文件。
 
-默认数据目录 `~/Library/Application Support/iRoom/`，包含 `home.sqlite3` 和媒体文件。可用 `--data 路径`、`--port 端口` 覆盖。备份前先按 Ctrl+C 停止服务，备份整个目录。删除记录、取消识别或上传中断后，已经成功上传的附件不会自动删除，避免误删仍被引用的模型或照片。
+默认数据目录 `~/Library/Application Support/iRoom/`（Linux 默认 `$XDG_DATA_HOME/iRoom` 或 `~/.local/share/iRoom`），包含 `home.sqlite3` 和媒体文件。可用 `--data 路径`、`--port 端口` 或环境变量 `IROOM_HOST`、`IROOM_PORT`、`IROOM_DATA`、`IROOM_PAIR_CODE` 覆盖（命令行参数优先）。备份前先按 Ctrl+C 停止服务，备份整个目录。删除记录、取消识别或上传中断后，已经成功上传的附件不会自动删除，避免误删仍被引用的模型或照片。
+
+## 部署到 NAS
+
+### 方式一：Docker Compose（推荐）
+
+适用于群晖 Container Manager、威联通 Container Station、飞牛 fnOS、绿联 UGOS、Unraid、TrueNAS 等支持 Docker 的 NAS（基础镜像为 `python:3.12-alpine`，支持 `linux/amd64` 与 `linux/arm64`）。
+
+1. 将项目文件复制到 NAS 上的目录（如 `/volume1/docker/iroom`）。
+2. 复制环境变量模板并按需修改：
+
+```sh
+cp .env.example .env
+```
+
+3. 启动服务：
+
+```sh
+docker compose up -d --build
+```
+
+4. 浏览器打开 `http://<NAS-IP>:8765`，iPhone App 填入同一个地址。若 `.env` 中未设置 `IROOM_PAIR_CODE`，可通过 `docker compose logs iroom` 查看重启后生成的随机配对码；建议在 `.env` 中固定为至少 8 位英文字母或数字。
+
+NAS 部署注意：
+
+- **数据目录**：`data/` 目录挂载到容器内 `/data`，建议放在 NAS 本地卷（ext4/btrfs）上，避免放在 NFS/SMB 远程挂载上运行 SQLite。备份前先 `docker compose stop`，再备份整个 `data/` 目录。
+- **权限**：服务默认以 `umask 0077` 写入文件。如需让数据文件归属 NAS 指定用户，可在 `docker-compose.yml` 中增加 `user: "UID:GID"` 并提前建好且授权对应 `data/` 目录。
+- **反向代理 / HTTPS**：若通过 Nginx Proxy Manager、Caddy 或群晖反向代理暴露 HTTPS（或仅限 Tailscale / VPN 访问），请将上传大小限制调大（如 Nginx 的 `client_max_body_size 512m;`），否则大体积 USDZ 上传会被代理拦截。
+- **本地 AI 服务**：`IROOM_AI_BASE` 当前仅允许 `https://` 或回环地址 `http://127.0.0.1` / `localhost`；若 AI 容器与 iRoom 不在同一网络命名空间，需通过 HTTPS 反代访问。
+- **安全**：仍不要直接向公网暴露未加密的 HTTP 端口。
+
+### 方式二：直接用 Python 运行
+
+如果 NAS 已安装 Python 3.9+，无需 Docker 也可直接运行（零第三方依赖）：
+
+```sh
+IROOM_HOST=0.0.0.0 IROOM_PORT=8765 IROOM_DATA=/path/to/data IROOM_PAIR_CODE=myRoom2026 python3 -m server
+```
+
+可用 systemd / 群晖任务计划保持后台运行。
 
 ## 典型流程
 

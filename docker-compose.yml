@@ -1,0 +1,22 @@
+services:
+  iroom:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: "${IROOM_BASE_IMAGE:-python:3.12-alpine}"
+    container_name: iroom
+    restart: unless-stopped
+    ports:
+      - "${IROOM_PORT:-8765}:${IROOM_PORT:-8765}"
+    volumes:
+      - "${IROOM_DATA_DIR:-./data}:/data"
+    environment:
+      IROOM_HOST: "0.0.0.0"
+      IROOM_PORT: "${IROOM_PORT:-8765}"
+      IROOM_DATA: "/data"
+      # 留空时每次重启会随机生成配对码（见容器日志）；建议设为至少 8 位英文字母或数字
+      IROOM_PAIR_CODE: "${IROOM_PAIR_CODE:-}"
+      # 可选 AI 配置（兼容 OpenAI Chat Completions；外部地址需 HTTPS）
+      IROOM_AI_BASE: "${IROOM_AI_BASE:-}"
+      IROOM_AI_MODEL: "${IROOM_AI_MODEL:-}"
+      IROOM_AI_KEY: "${IROOM_AI_KEY:-}"
