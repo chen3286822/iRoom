@@ -6,7 +6,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import Mock
 
-from server.geometry import stitch, suggest, validate
+from server.geometry import split, stitch, suggest, validate
 
 
 def pose(x, z, yaw=0, y=0.4):
@@ -282,6 +282,58 @@ class StitchTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             stitch(self.rooms, "living", "office", Mock(side_effect=TimeoutError()))
         self.assertEqual(before, self.rooms)
+
+
+class SplitTest(unittest.TestCase):
+    def test_split_rectangle_walls_door_and_furniture(self):
+        r = room("living", "scanA", ((0, 0), (6, 0), (6, 4), (0, 4)))
+        r["surfaces"] = [
+            surface("wall", 3, 0, yaw=0, width=6, key="southWall"),
+            surface("wall", 3, 4, yaw=0, width=6, key="northWall"),
+            surface("door", 3, 2, yaw=math.pi / 2, width=1.0, key="midDoor"),
+        ]
+        r["furniture"] = [
+            furniture("sofa", 1.2, 2.0, name="沙发", category="sofa"),
+            furniture("desk", 4.8, 2.0, name="书桌", category="table"),
+        ]
+        a, b = split(r, {"x": 3, "z": -0.5}, {"x": 3, "z": 4.5}, "客厅", "书房")
+        self.assertEqual(a["name"], "客厅")
+        self.assertEqual(b["name"], "书房")
+        self.assertEqual(a["group"], b["group"])
+        self.assertNotEqual(a["id"], b["id"])
+        self.assertEqual([f["id"] for f in a["furniture"]], ["sofa"])
+        self.assertEqual([f["id"] for f in b["furniture"]], ["desk"])
+        # 跨线的南/北墙应各自拆分，且切分线上的门洞应在两侧保留且 ID 唯一。
+        all_surface_ids = [s["id"] for s in a["surfaces"] + b["surfaces"]]
+        self.assertEqual(len(all_surface_ids), len(set(all_surface_ids)))
+        self.assertTrue(any(s["kind"] == "door" for s in a["surfaces"]))
+        self.assertTrue(any(s["kind"] == "door" for s in b["surfaces"]))
+        self.assertEqual(len([s for s in a["surfaces"] if s["kind"] == "wall"]), 2)
+        self.assertEqual(len([s for s in b["surfaces"] if s["kind"] == "wall"]), 2)
+        # 切分后的房间均满足几何校验
+        validate(a, {})
+        validate(b, {})
+
+    def test_split_concave_l_shape(self):
+        l_room = room("whole", "scanB", ((0, 0), (6, 0), (6, 2), (2, 2), (2, 5), (0, 5)))
+        l_room["furniture"] = [
+            furniture("f1", 1.0, 3.8),
+            furniture("f2", 4.5, 1.0),
+        ]
+        a, b = split(l_room, {"x": 0, "z": 2}, {"x": 2, "z": 2}, "走廊", "客厅")
+        self.assertEqual(len(a["furniture"]) + len(b["furniture"]), 2)
+        self.assertEqual({f["id"] for f in a["furniture"]}, {"f1"})
+        self.assertEqual({f["id"] for f in b["furniture"]}, {"f2"})
+        validate(a, {})
+        validate(b, {})
+
+    def test_split_rejects_invalid_cuts(self):
+        r = room()
+        for a, b in (({"x": 0, "z": 0}, {"x": 0.1, "z": 0}),
+                     ({"x": -2, "z": -1}, {"x": -2, "z": 5}),
+                     ({"x": 0.05, "z": -1}, {"x": 0.05, "z": 5})):
+            with self.subTest(a=a, b=b), self.assertRaises(ValueError):
+                split(r, a, b, "A", "B")
 
 
 if __name__ == "__main__":

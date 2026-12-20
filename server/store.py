@@ -99,6 +99,19 @@ class Store:
         elif action == "delete":
             rooms.remove(by_id(rooms, data["roomId"]))
             state["layouts"] = [p for p in plans if p["roomId"] != data["roomId"]]
+        elif action == "split":
+            original = by_id(rooms, data["roomId"])
+            name_a = text(data.get("nameA"))
+            name_b = text(data.get("nameB"))
+            room_a, room_b = geometry.split(original, data["a"], data["b"], name_a, name_b)
+            index = rooms.index(original)
+            pending = rooms.copy()
+            pending[index:index + 1] = [room_a, room_b]
+            validate_rooms(pending, self.media, rooms)
+            state["rooms"] = pending
+            for p in plans:
+                if p["roomId"] == original["id"]:
+                    p["archived"] = True
         elif action in ("layout", "suggest"):
             room = by_id(rooms, data["roomId"])
             if action == "layout":

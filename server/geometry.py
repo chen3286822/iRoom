@@ -3,6 +3,7 @@
 import copy
 import json
 import math
+import uuid
 from collections import deque
 from dataclasses import dataclass
 
@@ -668,3 +669,269 @@ def stitch(rooms, base_id, other_id, ask):
         if room.get("group") == other:
             transform.apply(room, base)
     return output
+
+
+def _poly_area(poly):
+    return abs(sum(_cross(a, b) for a, b in _edges(poly))) / 2
+
+
+def _poly_centroid(poly):
+    twice = sum(_cross(a, b) for a, b in _edges(poly))
+    if abs(twice) <= _EPS:
+        return sum(p[0] for p in poly) / len(poly), sum(p[1] for p in poly) / len(poly)
+    cx = sum((a[0] + b[0]) * _cross(a, b) for a, b in _edges(poly)) / (3 * twice)
+    cz = sum((a[1] + b[1]) * _cross(a, b) for a, b in _edges(poly)) / (3 * twice)
+    return cx, cz
+
+
+def _clean_ring(points):
+    ring = []
+    for p in points:
+        if not ring or math.dist(ring[-1], p) > 1e-4:
+            ring.append(p)
+    if len(ring) > 1 and math.dist(ring[-1], ring[0]) <= 1e-4:
+        ring.pop()
+    # 移除共线冗余中间点，避免微小抖动造成自交或零面积退化。
+    changed = True
+    while changed and len(ring) >= 3:
+        changed = False
+        n = len(ring)
+        for i in range(n):
+            a, b, c = ring[(i - 1) % n], ring[i], ring[(i + 1) % n]
+            ab, bc = _sub(b, a), _sub(c, b)
+            if abs(_cross(ab, bc)) <= 1e-5 * max(1.0, math.hypot(*ab) * math.hypot(*bc)) and _dot(ab, bc) >= 0:
+                ring.pop(i)
+                changed = True
+                break
+    return ring
+
+
+def _find_cut_chord(poly, a, b):
+    length = math.dist(a, b)
+    if length < 0.2:
+        raise ValueError("切分线太短，请拉长一些再确认")
+    d = _unit(_sub(b, a))
+    # 找无限直线与多边形边界的所有交点，并记录落在哪条边上。
+    hits = []
+    n = len(poly)
+    for i in range(n):
+        p, q = poly[i], poly[(i + 1) % n]
+        pq = _sub(q, p)
+        denom = _cross(d, pq)
+        if abs(denom) <= 1e-8:
+            continue
+        pa = _sub(p, a)
+        t = _cross(pa, pq) / denom
+        s = _cross(pa, d) / denom
+        if -1e-5 <= s <= 1.0 + 1e-5:
+            s = min(1.0, max(0.0, s))
+            pt = _add(p, _mul(pq, s))
+            hits.append((t, pt, i, s))
+    hits.sort(key=lambda item: item[0])
+    # 合并穿过同一顶点的重复交点。
+    unique = []
+    for item in hits:
+        if not unique or abs(item[0] - unique[-1][0]) > 1e-4:
+            unique.append(item)
+    if len(unique) < 2:
+        raise ValueError("切分线需要穿过房间内部两侧边界")
+    mid_t = length / 2
+    chords = []
+    for u, v in zip(unique, unique[1:]):
+        span = v[0] - u[0]
+        if span < 0.2:
+            continue
+        mid = _add(a, _mul(d, (u[0] + v[0]) / 2))
+        if _inside(mid, poly, boundary=False):
+            overlap = max(0.0, min(v[0], length) - max(u[0], 0.0))
+            dist_mid = 0.0 if u[0] <= mid_t <= v[0] else min(abs(mid_t - u[0]), abs(mid_t - v[0]))
+            chords.append((overlap > 0, -dist_mid, overlap, u, v))
+    if not chords:
+        raise ValueError("切分线没有穿过房间内部")
+    chords.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+    return chords[0][3], chords[0][4]
+
+
+def _insert_and_split(poly, u, v):
+    # 在多边形环上按边位置顺序插入两个端点（避免浮点误差影响环序）。
+    ring = list(poly)
+    points = []
+    for idx in range(len(ring)):
+        points.append(("p", idx, ring[idx]))
+        on_edge = []
+        for tag, hit in (("u", u), ("v", v)):
+            _, pt, edge, s = hit
+            if edge == idx:
+                if math.dist(pt, ring[idx]) <= 1e-4:
+                    on_edge.append((0.0, tag, ring[idx], True))
+                elif math.dist(pt, ring[(idx + 1) % len(ring)]) <= 1e-4:
+                    on_edge.append((1.0, tag, ring[(idx + 1) % len(ring)], True))
+                else:
+                    on_edge.append((s, tag, pt, False))
+        on_edge.sort(key=lambda row: row[0])
+        for _, tag, pt, snapped in on_edge:
+            points.append((tag, idx, pt))
+    # 找出 u 和 v 在扩展列表中的唯一位置。
+    u_pos = next(i for i, item in enumerate(points) if item[0] == "u")
+    v_pos = next(i for i, item in enumerate(points) if item[0] == "v")
+    if u_pos == v_pos:
+        raise ValueError("切分端点重合")
+    if u_pos > v_pos:
+        u_pos, v_pos = v_pos, u_pos
+    pts = [item[2] for item in points]
+    first = _clean_ring(pts[u_pos:v_pos + 1])
+    second = _clean_ring(pts[v_pos:] + pts[:u_pos + 1])
+    return first, second
+
+
+def _split_surface_segment(surface, p0, p1):
+    """若墙体明显跨越切分线，按交点拆成两段；返回 (side, segment_dict) 列表。"""
+    center, y, yaw = _pose(surface.get("pose"))
+    w, h, d = _size(surface, True)
+    axis = _rotate((1, 0), yaw)
+    chord = _sub(p1, p0)
+    chord_len = math.hypot(*chord)
+    if chord_len <= _EPS:
+        return []
+    e0 = _sub(center, _mul(axis, w / 2))
+    e1 = _add(center, _mul(axis, w / 2))
+    s0 = _cross(chord, _sub(e0, p0))
+    s1 = _cross(chord, _sub(e1, p0))
+    # 只有墙段两端明确落在切分线两侧，且交点落在切分弦范围内时才切墙。
+    if s0 * s1 < -(_EPS * chord_len) ** 2:
+        denom = _cross(chord, _sub(e1, e0))
+        if abs(denom) > 1e-8:
+            t = _cross(_sub(e0, p0), _sub(e1, e0)) / denom
+            alpha = _cross(_sub(e0, p0), chord) / denom
+            if -0.15 <= t <= 1.15 and 0.05 < alpha < 0.95:
+                split_pt = _add(e0, _mul(_sub(e1, e0), alpha))
+                parts = []
+                for start, end, side in ((e0, split_pt, 1 if s0 > 0 else -1), (split_pt, e1, 1 if s1 > 0 else -1)):
+                    seg_w = math.dist(start, end)
+                    if seg_w >= 0.08:
+                        mid = _mul(_add(start, end), 0.5)
+                        seg = copy.deepcopy(surface)
+                        seg["pose"] = dict(x=mid[0], y=y, z=mid[1], yaw=yaw)
+                        seg["size"] = dict(width=seg_w, height=h, depth=d)
+                        parts.append((side, seg))
+                if parts:
+                    return parts
+    return None
+
+
+def split(room, a, b, name_a, name_b):
+    """按 2D 切分线段将单个房间拆分为两个共享同一 group 的有效房间。"""
+    if not isinstance(room, dict):
+        raise ValueError("房间数据格式无效")
+    poly = _polygon(room)
+    pa, pb = _point(a), _point(b)
+    u, v = _find_cut_chord(poly, pa, pb)
+    p0, p1 = u[1], v[1]
+    raw_1, raw_2 = _insert_and_split(poly, u, v)
+    if len(raw_1) < 3 or len(raw_2) < 3:
+        raise ValueError("切分后轮廓顶点不足，请调整切分线")
+    poly_1 = _polygon({"polygon": [{"x": x, "z": z} for x, z in raw_1]})
+    poly_2 = _polygon({"polygon": [{"x": x, "z": z} for x, z in raw_2]})
+    if _poly_area(poly_1) < 0.25 or _poly_area(poly_2) < 0.25:
+        raise ValueError("切分后的房间面积过小（需大于 0.25 平方米）")
+
+    line_vec = _sub(pb, pa)
+    c1 = _poly_centroid(poly_1)
+    side_1 = _cross(line_vec, _sub(c1, pa))
+    if side_1 >= 0:
+        poly_a, poly_b = poly_1, poly_2
+    else:
+        poly_a, poly_b = poly_2, poly_1
+
+    def side_of(point):
+        in_a = _inside(point, poly_a, boundary=False)
+        in_b = _inside(point, poly_b, boundary=False)
+        if in_a and not in_b:
+            return 1
+        if in_b and not in_a:
+            return -1
+        cross_val = _cross(line_vec, _sub(point, pa))
+        if abs(cross_val) > _EPS:
+            return 1 if cross_val > 0 else -1
+        da = min(_distance(point, x, y) for x, y in _edges(poly_a))
+        db = min(_distance(point, x, y) for x, y in _edges(poly_b))
+        return 1 if da <= db else -1
+
+    chord_dir = _unit(_sub(p1, p0))
+    surf_a, surf_b = [], []
+    used_ids = {room["id"]}
+
+    def fresh_id(prefix=""):
+        while True:
+            uid = (prefix + uuid.uuid4().hex)[:64]
+            if uid not in used_ids:
+                used_ids.add(uid)
+                return uid
+
+    for surface in _objects(room, "surfaces"):
+        kind = surface.get("kind")
+        p, _, yaw = _pose(surface.get("pose"))
+        used_ids.add(surface["id"])
+        if kind in ("door", "opening", "window"):
+            axis = _rotate((1, 0), yaw)
+            if _distance(p, p0, p1) <= 0.25 and abs(_dot(axis, chord_dir)) >= 0.7:
+                copy_a = copy.deepcopy(surface)
+                copy_b = copy.deepcopy(surface)
+                copy_b["id"] = fresh_id()
+                surf_a.append(copy_a)
+                surf_b.append(copy_b)
+                continue
+        if kind == "wall":
+            pieces = _split_surface_segment(surface, p0, p1)
+            if pieces is not None:
+                assigned_a = False
+                assigned_b = False
+                for _, seg in pieces:
+                    seg_p, _, _ = _pose(seg.get("pose"))
+                    if side_of(seg_p) >= 0:
+                        if assigned_a:
+                            seg["id"] = fresh_id()
+                        assigned_a = True
+                        surf_a.append(seg)
+                    else:
+                        if assigned_b or assigned_a:
+                            seg["id"] = fresh_id()
+                        assigned_b = True
+                        surf_b.append(seg)
+                continue
+        if side_of(p) >= 0:
+            surf_a.append(copy.deepcopy(surface))
+        else:
+            surf_b.append(copy.deepcopy(surface))
+
+    furn_a, furn_b = [], []
+    for item in _objects(room, "furniture"):
+        p, _, _ = _pose(item.get("pose"))
+        if side_of(p) >= 0:
+            furn_a.append(copy.deepcopy(item))
+        else:
+            furn_b.append(copy.deepcopy(item))
+
+    room_a = dict(
+        id=room["id"],
+        name=name_a,
+        group=room["group"],
+        polygon=[{"x": x, "z": z} for x, z in poly_a],
+        surfaces=surf_a,
+        furniture=furn_a,
+        usdz=room.get("usdz"),
+        raw=room.get("raw"),
+        structure=room.get("structure"),
+    )
+    room_b = dict(
+        id=fresh_id(),
+        name=name_b,
+        group=room["group"],
+        polygon=[{"x": x, "z": z} for x, z in poly_b],
+        surfaces=surf_b,
+        furniture=furn_b,
+        usdz=room.get("usdz"),
+        raw=room.get("raw"),
+        structure=room.get("structure"),
+    )
+    return room_a, room_b

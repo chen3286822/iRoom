@@ -10,3 +10,4 @@
 - `POST /api/recognize` `{photo,kind:"furniture"|"items",consent:true}` → `{candidates:[{name,aliases:[字符串],attributes:[字符串],confidence:0..1}]}`；仅明确授权单张照片时调用外部服务，用户勾选修改后才提交 `/api/room`。
 - `POST /api/suggest` `{revision,roomId,goal,consent:false}` 规则生成 1–3 个布局；可选 consent=true 允许模型根据目标和候选摘要排序。`POST /api/layout` `{revision,roomId,title,poses:{家具ID:Pose}}` 保存手调方案。poses 仅含变化项，预览覆盖当前位姿。
 - `POST /api/apply` 或 `/api/archive` `{revision,layoutId}`，应用前重新校验，保留历史。`POST /api/stitch` `{revision,baseId,otherId,consent:true}` 使用 AI 选择两个不同组房间间的连接口并将 other 所在组整体变换到 base 组。授权仅包括匹配所需场景摘要，不发照片。
+- `POST /api/split` `{revision,roomId,a:{x,z},b:{x,z},nameA,nameB}` 按 2D 切分线段将单个房间拆分为同组的两个房间（自动归属家具、切分跨线墙体并保留切分线上的门洞），同时归档原房间已有布局方案。

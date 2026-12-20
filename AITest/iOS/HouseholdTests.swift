@@ -43,7 +43,7 @@ final class HouseholdTests: XCTestCase {
         let path = app.buttons.matching(NSPredicate(format: "label CONTAINS '第二层抽屉' AND label CONTAINS '护照'")).firstMatch
         XCTAssertTrue(path.waitForExistence(timeout: 6))
         path.tap()
-        let layout = app.buttons["改布局"]
+        let layout = app.buttons["优化摆放"]
         XCTAssertTrue(layout.waitForExistence(timeout: 4))
         checkScene(app, "home")
         layout.tap()

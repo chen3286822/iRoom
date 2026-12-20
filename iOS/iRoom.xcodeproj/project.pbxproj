@@ -1,181 +1,272 @@
 // !$*UTF8*$!
 {
 	archiveVersion = 1;
-	classes = {};
+	classes = {
+	};
 	objectVersion = 77;
 	objects = {
-		AB0000000000000000000001 = {
-			isa = PBXProject;
-			attributes = { BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 1620; };
-			buildConfigurationList = AB0000000000000000000010;
-			developmentRegion = zh-Hans;
-			knownRegions = (zh-Hans, en, Base);
-			mainGroup = AB0000000000000000000002;
-			preferredProjectObjectVersion = 77;
-			productRefGroup = AB0000000000000000000003;
-			projectDirPath = "";
-			projectRoot = "";
-			targets = (AB0000000000000000000006, AB0000000000000000000020);
+
+/* Begin PBXContainerItemProxy section */
+		AB0000000000000000000028 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AB0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AB0000000000000000000006;
+			remoteInfo = iRoom;
 		};
-		AB0000000000000000000002 = {
-			isa = PBXGroup;
-			children = (AB0000000000000000000004, AB0000000000000000000016, AB0000000000000000000021, AB0000000000000000000003);
-			sourceTree = "<group>";
-		};
-		AB0000000000000000000003 = {
-			isa = PBXGroup;
-			children = (AB0000000000000000000005, AB0000000000000000000022);
-			name = Products;
-			sourceTree = "<group>";
-		};
-		AB0000000000000000000004 = {
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		AB0000000000000000000005 /* iRoom.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = iRoom.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AB0000000000000000000016 /* App.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
+		AB0000000000000000000022 /* iRoomUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = iRoomUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		AB0000000000000000000004 /* iRoom */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = iRoom;
 			sourceTree = "<group>";
 		};
-		AB0000000000000000000005 = {
-			isa = PBXFileReference;
-			explicitFileType = wrapper.application;
-			includeInIndex = 0;
-			path = iRoom.app;
-			sourceTree = BUILT_PRODUCTS_DIR;
+		AB0000000000000000000021 /* ../AITest/iOS */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ../AITest/iOS;
+			sourceTree = "<group>";
 		};
-		AB0000000000000000000006 = {
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AB0000000000000000000008 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AB0000000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				AB0000000000000000000004 /* iRoom */,
+				AB0000000000000000000016 /* App.xcconfig */,
+				AB0000000000000000000021 /* ../AITest/iOS */,
+				AB0000000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AB0000000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AB0000000000000000000005 /* iRoom.app */,
+				AB0000000000000000000022 /* iRoomUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AB0000000000000000000006 /* iRoom */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = AB0000000000000000000011;
-			buildPhases = (AB0000000000000000000007, AB0000000000000000000008, AB0000000000000000000009);
-			buildRules = ();
-			dependencies = ();
-			fileSystemSynchronizedGroups = (AB0000000000000000000004);
+			buildConfigurationList = AB0000000000000000000011 /* Build configuration list for PBXNativeTarget "iRoom" */;
+			buildPhases = (
+				AB0000000000000000000007 /* Sources */,
+				AB0000000000000000000008 /* Frameworks */,
+				AB0000000000000000000009 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				AB0000000000000000000004 /* iRoom */,
+			);
 			name = iRoom;
 			productName = iRoom;
-			productReference = AB0000000000000000000005;
+			productReference = AB0000000000000000000005 /* iRoom.app */;
 			productType = "com.apple.product-type.application";
 		};
-		AB0000000000000000000007 = {isa = PBXSourcesBuildPhase; files = (); };
-		AB0000000000000000000008 = {isa = PBXFrameworksBuildPhase; files = (); };
-		AB0000000000000000000009 = {isa = PBXResourcesBuildPhase; files = (); };
-		AB0000000000000000000010 = {
-			isa = XCConfigurationList;
-			buildConfigurations = (AB0000000000000000000012, AB0000000000000000000013);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
+		AB0000000000000000000020 /* iRoomUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AB0000000000000000000024 /* Build configuration list for PBXNativeTarget "iRoomUITests" */;
+			buildPhases = (
+				AB0000000000000000000023 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AB0000000000000000000027 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				AB0000000000000000000021 /* ../AITest/iOS */,
+			);
+			name = iRoomUITests;
+			productName = iRoomUITests;
+			productReference = AB0000000000000000000022 /* iRoomUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
 		};
-		AB0000000000000000000011 = {
-			isa = XCConfigurationList;
-			buildConfigurations = (AB0000000000000000000014, AB0000000000000000000015);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AB0000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1620;
+			};
+			buildConfigurationList = AB0000000000000000000010 /* Build configuration list for PBXProject "iRoom" */;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				en,
+				Base,
+			);
+			mainGroup = AB0000000000000000000002;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = AB0000000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AB0000000000000000000006 /* iRoom */,
+				AB0000000000000000000020 /* iRoomUITests */,
+			);
 		};
-		AB0000000000000000000012 = {
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AB0000000000000000000009 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AB0000000000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AB0000000000000000000023 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AB0000000000000000000027 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AB0000000000000000000006 /* iRoom */;
+			targetProxy = AB0000000000000000000028 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AB0000000000000000000012 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				SDKROOT = iphoneos;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
-				ONLY_ACTIVE_ARCH = YES;
 				ENABLE_TESTABILITY = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = Debug;
 		};
-		AB0000000000000000000013 = {
+		AB0000000000000000000013 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				SDKROOT = iphoneos;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 			};
 			name = Release;
 		};
-		AB0000000000000000000014 = {
+		AB0000000000000000000014 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = AB0000000000000000000016;
-			buildSettings = {};
+			baseConfigurationReference = AB0000000000000000000016 /* App.xcconfig */;
+			buildSettings = {
+				DEVELOPMENT_TEAM = HFM3UH83C6;
+			};
 			name = Debug;
 		};
-		AB0000000000000000000015 = {
+		AB0000000000000000000015 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = AB0000000000000000000016;
-			buildSettings = {};
+			baseConfigurationReference = AB0000000000000000000016 /* App.xcconfig */;
+			buildSettings = {
+				DEVELOPMENT_TEAM = HFM3UH83C6;
+			};
 			name = Release;
 		};
-		AB0000000000000000000016 = {
-			isa = PBXFileReference;
-			lastKnownFileType = text.xcconfig;
-			path = App.xcconfig;
-			sourceTree = "<group>";
+		AB0000000000000000000025 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = local.iroom.Twin.UITests;
+				PRODUCT_NAME = iRoomUITests;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = iRoom;
+			};
+			name = Debug;
 		};
-		AB0000000000000000000020 = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = AB0000000000000000000024;
-			buildPhases = (AB0000000000000000000023);
-			buildRules = ();
-			dependencies = (AB0000000000000000000027);
-			fileSystemSynchronizedGroups = (AB0000000000000000000021);
-			name = iRoomUITests;
-			productName = iRoomUITests;
-			productReference = AB0000000000000000000022;
-			productType = "com.apple.product-type.bundle.ui-testing";
+		AB0000000000000000000026 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = local.iroom.Twin.UITests;
+				PRODUCT_NAME = iRoomUITests;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = iRoom;
+			};
+			name = Release;
 		};
-		AB0000000000000000000021 = {
-			isa = PBXFileSystemSynchronizedRootGroup;
-			path = ../AITest/iOS;
-			sourceTree = "<group>";
-		};
-		AB0000000000000000000022 = {
-			isa = PBXFileReference;
-			explicitFileType = wrapper.cfbundle;
-			includeInIndex = 0;
-			path = iRoomUITests.xctest;
-			sourceTree = BUILT_PRODUCTS_DIR;
-		};
-		AB0000000000000000000023 = {isa = PBXSourcesBuildPhase; files = (); };
-		AB0000000000000000000024 = {
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AB0000000000000000000010 /* Build configuration list for PBXProject "iRoom" */ = {
 			isa = XCConfigurationList;
-			buildConfigurations = (AB0000000000000000000025, AB0000000000000000000026);
+			buildConfigurations = (
+				AB0000000000000000000012 /* Debug */,
+				AB0000000000000000000013 /* Release */,
+			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		AB0000000000000000000025 = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ALWAYS_SEARCH_USER_PATHS = NO;
-				GENERATE_INFOPLIST_FILE = YES;
-				PRODUCT_BUNDLE_IDENTIFIER = local.iroom.Twin.UITests;
-				PRODUCT_NAME = iRoomUITests;
-				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
-				TEST_TARGET_NAME = iRoom;
-			};
-			name = Debug;
+		AB0000000000000000000011 /* Build configuration list for PBXNativeTarget "iRoom" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AB0000000000000000000014 /* Debug */,
+				AB0000000000000000000015 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
 		};
-		AB0000000000000000000026 = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ALWAYS_SEARCH_USER_PATHS = NO;
-				GENERATE_INFOPLIST_FILE = YES;
-				PRODUCT_BUNDLE_IDENTIFIER = local.iroom.Twin.UITests;
-				PRODUCT_NAME = iRoomUITests;
-				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
-				TEST_TARGET_NAME = iRoom;
-			};
-			name = Release;
+		AB0000000000000000000024 /* Build configuration list for PBXNativeTarget "iRoomUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AB0000000000000000000025 /* Debug */,
+				AB0000000000000000000026 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
 		};
-		AB0000000000000000000027 = {
-			isa = PBXTargetDependency;
-			target = AB0000000000000000000006;
-			targetProxy = AB0000000000000000000028;
-		};
-		AB0000000000000000000028 = {
-			isa = PBXContainerItemProxy;
-			containerPortal = AB0000000000000000000001;
-			proxyType = 1;
-			remoteGlobalIDString = AB0000000000000000000006;
-			remoteInfo = iRoom;
-		};
+/* End XCConfigurationList section */
 	};
-	rootObject = AB0000000000000000000001;
+	rootObject = AB0000000000000000000001 /* Project object */;
 }

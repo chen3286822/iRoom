@@ -8,6 +8,8 @@ struct RoomScene: UIViewRepresentable {
     @Binding var edits: [String: Pose]
     let editing: Bool
     let models: [String: URL]
+    var style: RoomDisplayMode = .wireframe
+    var hasTopControls: Bool = false
 
     func makeUIView(context: Context) -> RoomViewport {
         RoomViewport(scene: self)
@@ -53,9 +55,13 @@ final class RoomViewport: UIView {
         anchor.addChild(camera)
         camera.camera.fieldOfViewInDegrees = 48
         let sun = DirectionalLight()
-        sun.light.intensity = 1600
+        sun.light.intensity = 1800
         sun.look(at: .zero, from: [-3, 6, 4], relativeTo: nil)
         anchor.addChild(sun)
+        let fill = DirectionalLight()
+        fill.light.intensity = 900
+        fill.look(at: .zero, from: [4, 4, -3], relativeTo: nil)
+        anchor.addChild(fill)
 
         for label in [caption, hint] {
             label.font = .systemFont(ofSize: 12, weight: .medium)
@@ -96,16 +102,18 @@ final class RoomViewport: UIView {
             let size = label.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
             label.bounds.size = CGSize(width: min(maxWidth, size.width) + 16, height: size.height + 10)
             label.center = CGPoint(x: bounds.midX, y: label === caption ?
-                8 + label.bounds.midY : bounds.height - 8 - label.bounds.midY)
+                (scene.hasTopControls ? 48 : 8) + label.bounds.midY : bounds.height - 8 - label.bounds.midY)
         }
         updateCamera()
     }
 
     func render(_ input: RoomScene) {
         let rooms = input.rooms
-        let rebuild = structure.parent == nil || !scene.rooms.elementsEqual(rooms) {
+        let styleChanged = input.style != scene.style
+        let roomsChanged = structure.parent == nil || !scene.rooms.elementsEqual(rooms) {
             $0.id == $1.id && $0.polygon == $1.polygon && $0.surfaces == $1.surfaces
         }
+        let rebuild = roomsChanged || styleChanged
         let selectionChanged = selection != input.selected
         if rebuild || input.editing != scene.editing || selectionChanged {
             drag = nil
@@ -117,7 +125,7 @@ final class RoomViewport: UIView {
         if rebuild {
             structure.removeFromParent()
             structure = Entity()
-            for room in rooms { structure.addChild(SceneContent.structure(room)) }
+            for room in rooms { structure.addChild(SceneContent.structure(room, style: input.style)) }
             content.addChild(structure)
         }
 
@@ -139,11 +147,14 @@ final class RoomViewport: UIView {
             let pose = input.edits[item.id] ?? item.pose
             if drag?.node === node && (!item.movable || node.pose != pose) { drag = nil }
             node.move(to: pose)
+            node.setStyle(input.style)
             node.update(item, url: item.model.flatMap { input.models[$0] })
             node.highlight(item.id == selection)
         }
-        if rebuild {
+        if roomsChanged {
             frameRooms()
+        } else if styleChanged {
+            updateCamera()
         } else if selectionChanged, let node = selectedNode {
             let point = view.project(node.pose.scenePosition)
             if point.map({ bounds.insetBy(dx: 16, dy: 48).contains($0) }) != true {
@@ -159,6 +170,7 @@ final class RoomViewport: UIView {
         turn.isEnabled = scene.editing && node?.furniture.movable == true
         if let node {
             let fixed = node.furniture.movable ? "" : " · 固定"
+            caption.isHidden = false
             caption.text = "\(node.furniture.name) · \(node.status)\(fixed)"
             if frameSubscription == nil {
                 frameSubscription = view.scene.subscribe(to: SceneEvents.Update.self) { [weak self] _ in
@@ -169,7 +181,8 @@ final class RoomViewport: UIView {
             frameSubscription?.cancel()
             frameSubscription = nil
             pin.isHidden = true
-            caption.text = "深青线框为结构轮廓 · 实物为实拍重建"
+            caption.isHidden = scene.hasTopControls
+            caption.text = scene.style == .solid ? "柔和白模 · 实拍家具优先显示" : "深青线框为结构轮廓 · 实物为实拍重建"
         }
         hint.text = scene.editing ?
             "拖动可移动家具 · 双指扭转已选家具\n拖动空白处转视角 · 捏合缩放 · 双击复位" :

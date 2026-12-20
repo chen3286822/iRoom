@@ -94,15 +94,21 @@ struct HomeView: View {
     @State private var scanning = false
     @State private var searching = false
     @State private var stitching = false
+    @State private var splitting = false
     @State private var layout = false
     @State private var whole = false
     @State private var uploading = false
+    @State private var displayMode: RoomDisplayMode = .wireframe
     @State private var error: String?
 
     private var room: Room? { home.rooms.first { $0.id == roomID } ?? home.rooms.first }
     private var visible: [Room] {
         guard let room else { return [] }
         return whole ? home.rooms.filter { $0.group == room.group } : [room]
+    }
+    private var splitHintCount: Int {
+        guard let room, !whole else { return 0 }
+        return SplitGeometry.autoSuggestions(for: room).count
     }
 
     var body: some View {
@@ -125,32 +131,39 @@ struct HomeView: View {
                     }
                     if let room {
                         roomPicker(room)
-                        Group {
-                            // 让布局、扫描和家具重建独占 RealityKit 渲染窗口。
-                            if layout || scanning || editor != nil {
-                                Color.clear
-                            } else {
-                                RoomScene(rooms: visible, selected: $selected, edits: .constant([:]),
-                                          editing: false, models: house.models)
+                        previewCard(room)
+                        if splitHintCount > 0 {
+                            Button { splitting = true } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "scissors")
+                                        .foregroundStyle(.tint)
+                                    Text("检测到 \(splitHintCount) 处可能连通的区域，点此拆分")
+                                        .font(.footnote.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(.background, in: RoundedRectangle(cornerRadius: 14))
                             }
-                        }.frame(height: 310).clipShape(RoundedRectangle(cornerRadius: 22))
+                        }
                         HStack {
                             Text("\(visible.flatMap(\.furniture).count) 件家具").font(.headline)
                             Spacer()
-                            Button { layout = true } label: {
-                                Label("改布局", systemImage: "move.3d")
-                            }.buttonStyle(.bordered).disabled(whole)
                         }
                         furnitureList
                     } else {
                         ContentUnavailableView("还没有房间", systemImage: "viewfinder",
                                                description: Text("从一间房开始，沿墙缓慢移动手机。"))
                             .frame(minHeight: 280)
+                        Button { scanning = true } label: {
+                            Label("扫描房间", systemImage: "viewfinder").frame(maxWidth: .infinity)
+                        }.buttonStyle(.borderedProminent).controlSize(.large)
+                            .disabled(!house.pending.isEmpty || uploading)
                     }
-                    Button { scanning = true } label: {
-                        Label("扫描房间", systemImage: "viewfinder").frame(maxWidth: .infinity)
-                    }.buttonStyle(.borderedProminent).controlSize(.large)
-                        .disabled(!house.pending.isEmpty || uploading)
                 }.padding()
             }
             .background(Color(uiColor: .systemGroupedBackground))
@@ -158,6 +171,10 @@ struct HomeView: View {
             .toolbar {
                 Menu {
                     Button("刷新数据", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                    Button("扫描新房间", systemImage: "plus.viewfinder") { scanning = true }
+                        .disabled(!house.pending.isEmpty || uploading)
+                    Button("拆分房间", systemImage: "scissors") { splitting = true }
+                        .disabled(room == nil || whole)
                     Button("AI 拼合房间", systemImage: "square.on.square") { stitching = true }
                         .disabled(Set(home.rooms.map(\.group)).count < 2)
                     Button("断开配对", systemImage: "wifi.slash", role: .destructive) { house.unpair() }
@@ -192,6 +209,15 @@ struct HomeView: View {
                     selected = nil
                 }
             }
+            .sheet(isPresented: $splitting) {
+                if let room {
+                    SplitRoomView(room: room, revision: home.revision) { id in
+                        roomID = id
+                        whole = true
+                        selected = nil
+                    }
+                }
+            }
             .sheet(isPresented: $layout) {
                 if let room { LayoutView(room: room, home: home) }
             }
@@ -199,18 +225,91 @@ struct HomeView: View {
         }
     }
 
-    private func roomPicker(_ current: Room) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack {
-                ForEach(home.rooms) { r in
-                    Button(r.name) { roomID = r.id; whole = false; selected = nil }
-                        .buttonStyle(.bordered).buttonBorderShape(.capsule)
-                        .tint(current.id == r.id && !whole ? Color.accentColor : Color.secondary)
-                }
-                if home.rooms.filter({ $0.group == current.group }).count > 1 {
-                    Button("整组查看") { whole = true; selected = nil }.buttonStyle(.bordered)
+    private func previewCard(_ room: Room) -> some View {
+        ZStack(alignment: .top) {
+            Group {
+                // 让布局、扫描、拆分和家具重建独占 RealityKit 渲染窗口。
+                if layout || scanning || editor != nil || splitting {
+                    Color(uiColor: SceneContent.background)
+                } else if displayMode == .floorplan {
+                    FloorplanView(rooms: visible, selected: $selected, hasTopControls: true)
+                } else {
+                    RoomScene(rooms: visible, selected: $selected, edits: .constant([:]),
+                              editing: false, models: house.models, style: displayMode,
+                              hasTopControls: true)
                 }
             }
+
+            HStack(spacing: 8) {
+                // 显示模式切换胶囊
+                HStack(spacing: 2) {
+                    ForEach(RoomDisplayMode.allCases) { mode in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                displayMode = mode
+                            }
+                        } label: {
+                            Text(mode.rawValue)
+                                .font(.caption.weight(displayMode == mode ? .semibold : .medium))
+                                .foregroundStyle(displayMode == mode ? .white : Color(uiColor: SceneContent.ink))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(displayMode == mode ? Color.accentColor : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color(uiColor: SceneContent.ink).opacity(0.08)))
+
+                Spacer()
+
+                // 移到预览卡片内的「优化摆放」入口
+                Button { layout = true } label: {
+                    Label("优化摆放", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(whole ? Color.secondary : Color.accentColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(whole ? Color.secondary.opacity(0.15) : Color.accentColor.opacity(0.32)))
+                }
+                .buttonStyle(.plain)
+                .disabled(whole)
+            }
+            .padding(10)
+        }
+        .frame(height: 320)
+        .clipShape(RoundedRectangle(cornerRadius: 22))
+    }
+
+    private func roomPicker(_ current: Room) -> some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(home.rooms) { r in
+                        Button(r.name) { roomID = r.id; whole = false; selected = nil }
+                            .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                            .tint(current.id == r.id && !whole ? Color.accentColor : Color.secondary)
+                    }
+                    if home.rooms.filter({ $0.group == current.group }).count > 1 {
+                        Button("整组查看") { whole = true; selected = nil }
+                            .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                            .tint(whole ? Color.accentColor : Color.secondary)
+                    }
+                }
+            }
+            Button { scanning = true } label: {
+                Image(systemName: "plus")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Color.accentColor, in: Circle())
+            }
+            .accessibilityLabel("扫描房间")
+            .disabled(!house.pending.isEmpty || uploading)
+            .opacity((!house.pending.isEmpty || uploading) ? 0.45 : 1)
         }
     }
 

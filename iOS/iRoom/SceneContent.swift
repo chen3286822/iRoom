@@ -1,6 +1,39 @@
 import Combine
 import RealityKit
+import SwiftUI
 import UIKit
+
+enum RoomDisplayMode: String, CaseIterable, Identifiable {
+    case wireframe = "线框"
+    case solid = "白模"
+    case floorplan = "2D"
+    var id: String { rawValue }
+}
+
+enum FurniturePalette {
+    static func color(for category: String) -> UIColor {
+        switch category {
+        case "sofa", "bed":
+            return UIColor(red: 0.56, green: 0.69, blue: 0.78, alpha: 1) // 柔和雾蓝
+        case "table":
+            return UIColor(red: 0.82, green: 0.73, blue: 0.60, alpha: 1) // 浅胡桃木
+        case "chair":
+            return UIColor(red: 0.60, green: 0.76, blue: 0.72, alpha: 1) // 浅青灰
+        case "storage":
+            return UIColor(red: 0.79, green: 0.81, blue: 0.74, alpha: 1) // 暖鼠尾草
+        case "refrigerator", "washerDryer", "oven", "dishwasher", "television":
+            return UIColor(red: 0.68, green: 0.73, blue: 0.76, alpha: 1) // 冷银灰
+        case "sink", "toilet", "bathtub", "stove":
+            return UIColor(red: 0.85, green: 0.87, blue: 0.88, alpha: 1) // 陶瓷白灰
+        default:
+            return UIColor(red: 0.76, green: 0.80, blue: 0.79, alpha: 1)
+        }
+    }
+
+    static func swiftUIColor(for category: String) -> Color {
+        Color(uiColor: color(for: category))
+    }
+}
 
 @MainActor
 enum SceneContent {
@@ -19,8 +52,17 @@ enum SceneContent {
         return entity
     }
 
-    static func structure(_ room: Room) -> Entity {
+    static func block(_ size: SIMD3<Float>, at center: SIMD3<Float>, color: UIColor) -> ModelEntity {
+        let mesh = MeshResource.generateBox(width: size.x, height: size.y, depth: size.z, cornerRadius: min(0.025, min(size.x, min(size.y, size.z)) * 0.12))
+        let material = SimpleMaterial(color: color, roughness: 0.85, isMetallic: false)
+        let entity = ModelEntity(mesh: mesh, materials: [material])
+        entity.position = center
+        return entity
+    }
+
+    static func structure(_ room: Room, style: RoomDisplayMode = .wireframe) -> Entity {
         let root = Entity()
+        let solid = style == .solid
         let height = room.floorHeight
         let indices = room.floorTriangles
         if !indices.isEmpty {
@@ -29,8 +71,13 @@ enum SceneContent {
             floor.normals = .init(Array(repeating: [0, 1, 0], count: room.polygon.count))
             floor.primitives = .triangles(indices)
             if let mesh = try? MeshResource.generate(from: [floor]) {
-                let stone = UIColor(red: 0.86, green: 0.91, blue: 0.89, alpha: 1)
-                root.addChild(ModelEntity(mesh: mesh, materials: [UnlitMaterial(color: stone)]))
+                let stone = solid
+                    ? UIColor(red: 0.90, green: 0.92, blue: 0.91, alpha: 1)
+                    : UIColor(red: 0.86, green: 0.91, blue: 0.89, alpha: 1)
+                let mat: RealityKit.Material = solid
+                    ? SimpleMaterial(color: stone, roughness: 0.95, isMetallic: false)
+                    : UnlitMaterial(color: stone)
+                root.addChild(ModelEntity(mesh: mesh, materials: [mat]))
             }
         }
 
@@ -44,8 +91,18 @@ enum SceneContent {
                 let depth = max(0.075, size.z)
                 for panel in surface.wallPanels(excluding: apertures) {
                     let width = Float(panel.width), x = Float(panel.midX)
-                    node.addChild(bar([width, Float(panel.height), depth], at: [x, Float(panel.midY), 0],
-                                      color: ink, opacity: 0.14))
+                    if solid {
+                        let wallColor = UIColor(red: 0.82, green: 0.88, blue: 0.87, alpha: 0.45)
+                        var mat = SimpleMaterial(color: wallColor, roughness: 0.9, isMetallic: false)
+                        mat.color = .init(tint: wallColor)
+                        let wallEntity = ModelEntity(mesh: unit, materials: [mat])
+                        wallEntity.scale = [width, Float(panel.height), depth]
+                        wallEntity.position = [x, Float(panel.midY), 0]
+                        node.addChild(wallEntity)
+                    } else {
+                        node.addChild(bar([width, Float(panel.height), depth], at: [x, Float(panel.midY), 0],
+                                          color: ink, opacity: 0.14))
+                    }
                     if panel.minY < -surface.size.height / 2 + 0.01 {
                         node.addChild(bar([width, 0.045, depth], at: [x, Float(panel.minY) + 0.023, 0],
                                           color: ink))
@@ -79,10 +136,12 @@ final class FurnitureNode {
     private(set) var pose: Pose
     private(set) var status = "未重建"
     private var outline = [ModelEntity]()
+    private var solidBox: ModelEntity
     private var model: Entity?
     private var source: URL?
     private var request: AnyCancellable?
     private var selected = false
+    private var style: RoomDisplayMode = .wireframe
     var onModelChange: (() -> Void)?
 
     init(_ furniture: Furniture) {
@@ -94,7 +153,11 @@ final class FurnitureNode {
         root.position = pose.scenePosition
         root.orientation = pose.sceneOrientation
 
-        // 扫描框只绘制十二条边，不用实体方块或照片代替实拍模型。
+        solidBox = SceneContent.block(size, at: .zero, color: FurniturePalette.color(for: furniture.category))
+        solidBox.isEnabled = false
+        root.addChild(solidBox)
+
+        // 扫描框绘制十二条边，用于线框模式和选中高亮。
         for axis in 0..<3 {
             let u = (axis + 1) % 3, v = (axis + 2) % 3
             var bar = SIMD3<Float>(repeating: 0.018)
@@ -122,13 +185,23 @@ final class FurnitureNode {
     func highlight(_ value: Bool) {
         guard selected != value else { return }
         selected = value
-        updateOutline()
+        updateAppearance()
     }
 
-    private func updateOutline() {
+    func setStyle(_ value: RoomDisplayMode) {
+        guard style != value else { return }
+        style = value
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        let isSolid = style == .solid
+        let hasModel = model != nil
+        solidBox.isEnabled = isSolid && !hasModel
         let material = UnlitMaterial(color: selected ? SceneContent.accent : SceneContent.ink)
+        let showEdges = selected || (!hasModel && !isSolid)
         for edge in outline {
-            edge.isEnabled = selected || model == nil
+            edge.isEnabled = showEdges
             edge.model?.materials = [material]
         }
     }
@@ -143,7 +216,7 @@ final class FurnitureNode {
         request?.cancel()
         model?.removeFromParent()
         model = nil
-        updateOutline()
+        updateAppearance()
         guard let url, url.isFileURL else {
             status = furniture.model == nil ? "未重建" : "模型未就绪"
             return
@@ -176,6 +249,6 @@ final class FurnitureNode {
         root.addChild(container)
         model = container
         status = "实拍重建"
-        updateOutline()
+        updateAppearance()
     }
 }

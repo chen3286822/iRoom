@@ -197,6 +197,23 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("护照", self.model.calls[-1][1])
         self.assertTrue(self.call("search?q=" + quote("护照"))["hits"])
 
+    def test_split_room_and_archive_layouts(self):
+        s = self.call("rooms", dict(revision=0, rooms=[sample("whole")]))
+        original_room = s["rooms"][0]
+        s = self.call("layout", dict(revision=s["revision"], roomId="whole", title="旧方案",
+                                     poses={"wholeDesk": dict(x=3.8, y=0.375, z=2.0, yaw=0)}))
+        self.assertFalse(s["layouts"][0]["archived"])
+        s = self.call("split", dict(
+            revision=s["revision"], roomId="whole",
+            a=dict(x=2.5, z=-0.5), b=dict(x=2.5, z=4.5),
+            nameA="东区", nameB="西区",
+        ))
+        self.assertEqual(len(s["rooms"]), 2)
+        self.assertEqual(s["rooms"][0]["group"], original_room["group"])
+        self.assertEqual(s["rooms"][1]["group"], original_room["group"])
+        self.assertEqual({r["name"] for r in s["rooms"]}, {"东区", "西区"})
+        self.assertTrue(s["layouts"][0]["archived"])
+
     def test_conflicting_writes(self):
         def insert(i):
             try:
