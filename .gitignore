@@ -9,3 +9,4 @@ DerivedData/
 .venv/
 *.sqlite3*
 *.usdz
+!iOS/iRoom/Interior/*.usdz

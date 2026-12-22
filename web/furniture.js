@@ -19,6 +19,7 @@ function createMaterialLibrary(gl) {
   }
 
   function upload(canvas, repeat = true) {
+    if (!gl) return canvas;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);

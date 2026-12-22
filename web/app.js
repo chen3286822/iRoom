@@ -846,7 +846,7 @@
       div("stack tight", el("h4", "", "属性"), el("p", "", f.attributes.join("、") || "未设置")),
       button("审核标签", editLabels, "primary", "edit")));
     const media = div("block stack", el("h3", "", "实拍与重建"),
-      f.model ? download(f.model, "实拍重建模型 · USDZ", "usdz") : note("暂无实拍模型。请使用 iPhone 绕拍家具并完成重建。"),
+      f.sampleAsset ? note("漫游中展示内置家具模型。") : f.model ? download(f.model, "实拍重建模型 · USDZ", "usdz") : note("暂无实拍模型。请使用 iPhone 绕拍家具并完成重建。"),
       f.photo ? download(f.photo, "家具照片 · JPEG", "jpg") : null,
       aiButton("单张照片识别标签"),
       meta(state.ai ? "识别前需单次授权，候选标签需人工确认。" : aiOff));

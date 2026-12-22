@@ -50,15 +50,25 @@ struct Furniture: Codable, Identifiable, Equatable {
     var movable = true
     var aliases: [String] = []
     var attributes: [String] = []
+    var sampleAsset: String?
+    var sampleYaw: Double?
     var model: String?
     var photo: String?
     var containers: [Compartment] = []
+}
+
+struct SampleDecor: Codable, Equatable {
+    var asset: String
+    var x, y, z, scale: Float
 }
 
 struct Room: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var group: String
+    var sampleSpawn: Point?
+    var sampleTarget: Point?
+    var sampleDecor: [SampleDecor]?
     var polygon: [Point]
     var surfaces: [Surface]
     var furniture: [Furniture]

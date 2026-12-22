@@ -39,7 +39,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                         "img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'")
+                         "connect-src 'self' blob:; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
 
     def respond(self, result, code=200):

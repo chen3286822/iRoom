@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>iRoom · 示例家庭漫游</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    #viewport { position:fixed; inset:0; border:0; min-height:0 }
+    #walk-hud { inset:auto 3vw 4vh; align-items:center }
+    #rooms { padding:6px; background:#fffefae8; display:flex; border-radius:22px; flex-wrap:wrap; gap:3px }
+    #rooms button { box-shadow:none; border:0; padding:9px 14px; background:transparent; font-size:14px }
+    #rooms button[aria-pressed=true] { background:var(--pine) }
+    #intro { position:absolute; top:3vh; left:3vw; padding:13px 20px; background:#fffefaf2; border-radius:17px; pointer-events:none }
+    #intro strong { font-size:19px; color:var(--pine) }
+    #intro span { margin-left:12px; font-size:15px; font-weight:600 }
+    #renderer { display:block; font-size:12px; color:#42645a; margin-top:5px }
+    #switch { font-size:12px; color:var(--pine); pointer-events:auto; text-decoration:underline }
+    #renderer[aria-busy=true]::before { content:""; display:inline-block; width:9px; height:9px;
+      margin-right:7px; border:2px solid #cadad5; border-top-color:var(--pine);
+      border-radius:50%; animation:spin 1s linear infinite; vertical-align:-2px }
+    @keyframes spin { to { transform:rotate(360deg) } }
+    #hint { font-size:13px; margin-top:4px; color:#52615c }
+    @media(max-width:880px) {
+      #walk-hud { align-items:flex-start; flex-direction:column }
+      #rooms button { padding:7px 9px; font-size:12px }
+      #hint { display:none }
+      #intro { padding:9px 12px }
+    }
+  </style>
+  <script defer src="/furniture.js"></script>
+  <script defer src="/scene.js"></script>
+  <script defer src="/remote.js"></script>
+  <script defer src="/tour.js"></script>
+</head>
+<body>
+<main id="viewport" class="walking">
+  <canvas id="scene" aria-label="第一人称漫游"></canvas>
+  <div id="intro"><strong>iRoom</strong><span id="room">正在载入示例家庭</span>
+    <div id="renderer" role="status" aria-busy="true">正在连接…</div>
+    <a id="switch" href="?render=server">切换到服务端渲染</a>
+    <div id="hint">拖动环视 · WASD 移动 · Q / E 转向 · 点击家具查看名称</div>
+  </div>
+  <div id="walk-hud">
+    <div class="walk-pad"></div>
+    <nav id="rooms" aria-label="切换房间"></nav>
+  </div>
+</main>
+</body>
+</html>
