@@ -129,29 +129,34 @@ function findSpawnPoint(room) {
   const xs = room.polygon.map(p => p.x), zs = room.polygon.map(p => p.z);
   const minX = Math.min(...xs), maxX = Math.max(...xs);
   const minZ = Math.min(...zs), maxZ = Math.max(...zs);
-  function isClear(x, z) {
+  function isClear(x, z, pad = 0.38) {
     if (!pointInPoly(room.polygon, x, z)) return false;
     for (const f of room.furniture) {
       const dx = x - f.pose.x, dz = z - f.pose.z;
       const c = Math.cos(f.pose.yaw), s = Math.sin(f.pose.yaw);
       const lx = dx * c - dz * s, lz = dx * s + dz * c;
-      if (Math.abs(lx) < f.size.width / 2 + 0.25 && Math.abs(lz) < f.size.depth / 2 + 0.25) return false;
+      if (Math.abs(lx) < f.size.width / 2 + pad && Math.abs(lz) < f.size.depth / 2 + pad) return false;
     }
     return true;
   }
   let best = { x: center.x, z: center.z, y: floor + 1.6 };
-  if (isClear(center.x, center.z)) return best;
-  let bestDist = Infinity;
-  for (let gx = minX + 0.35; gx <= maxX - 0.35; gx += 0.3) {
-    for (let gz = minZ + 0.35; gz <= maxZ - 0.35; gz += 0.3) {
-      if (isClear(gx, gz)) {
-        const d = Math.hypot(gx - center.x, gz - center.z);
-        if (d < bestDist) {
-          bestDist = d;
-          best = { x: gx, z: gz, y: floor + 1.6 };
+  if (isClear(center.x, center.z, 0.38)) return best;
+  for (const pad of [0.38, 0.25]) {
+    let bestDist = Infinity;
+    let found = false;
+    for (let gx = minX + 0.35; gx <= maxX - 0.35; gx += 0.28) {
+      for (let gz = minZ + 0.35; gz <= maxZ - 0.35; gz += 0.28) {
+        if (isClear(gx, gz, pad)) {
+          const d = Math.hypot(gx - center.x, gz - center.z);
+          if (d < bestDist) {
+            bestDist = d;
+            best = { x: gx, z: gz, y: floor + 1.6 };
+            found = true;
+          }
         }
       }
     }
+    if (found) return best;
   }
   return best;
 }
@@ -163,8 +168,418 @@ function mixHex(a, b, t) {
   return "#" + [0, 1, 2].map(i => Math.round(pa[i] + (pb[i] - pa[i]) * k).toString(16).padStart(2, "0")).join("");
 }
 
+function hexRgb(hex) {
+  return [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+}
+
+// 耳切法剖分任意简单多边形（含 L 型等凹房间），返回顶点索引三元组。
+function earClip(poly) {
+  const n = poly.length;
+  if (n < 3) return [];
+  const cross = (i, j, k) => (poly[j].x - poly[i].x) * (poly[k].z - poly[i].z) -
+    (poly[j].z - poly[i].z) * (poly[k].x - poly[i].x);
+  const ring = poly.map((_, i) => i);
+  let area = 0;
+  for (let i = 1; i < n - 1; i++) area += cross(0, i, i + 1);
+  if (area > 0) ring.reverse();
+  const tris = [];
+  const eps = 1e-8;
+  while (ring.length >= 3) {
+    const len = ring.length;
+    let cut = false;
+    for (let i = 0; i < len; i++) {
+      const a = ring[(i + len - 1) % len], b = ring[i], c = ring[(i + 1) % len];
+      const turn = cross(a, b, c);
+      if (Math.abs(turn) <= eps) {
+        ring.splice(i, 1);
+        cut = true;
+        break;
+      }
+      if (turn >= 0) continue;
+      let blocked = false;
+      for (const p of ring) {
+        if (p !== a && p !== b && p !== c &&
+            cross(a, b, p) <= eps && cross(b, c, p) <= eps && cross(c, a, p) <= eps) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) {
+        tris.push(a, b, c);
+        ring.splice(i, 1);
+        cut = true;
+        break;
+      }
+    }
+    if (!cut) return [];
+  }
+  return tris;
+}
+
+// 精确 3D 射线与旋转包围盒（OBB）求交，用于 WebGL 漫游模式点选家具。
+function pickFurniture3D(px, py, w, h, walk, rooms, active, poses) {
+  const focal = (h / 2) / Math.tan(Math.PI / 6);
+  const cx = (px - w / 2) / focal;
+  const cy_s = -(py - h / 2) / focal;
+  const cz = 1;
+  const cp = Math.cos(walk.pitch), sp = Math.sin(walk.pitch);
+  const hy = cy_s * cp + cz * sp;
+  const hz = -cy_s * sp + cz * cp;
+  const cy = Math.cos(walk.yaw), sy = Math.sin(walk.yaw);
+  const dx = cx * cy - hz * sy;
+  const dz = -cx * sy - hz * cy;
+  const dy = hy;
+  const len = Math.hypot(dx, dy, dz) || 1;
+  const rd = { x: dx / len, y: dy / len, z: dz / len };
+  const ro = { x: walk.x, y: walk.y, z: walk.z };
+
+  let best = null, bestT = Infinity;
+  for (const r of rooms) {
+    const floor = roomFloor(r);
+    for (const f of r.furniture) {
+      const moved = r === active && poses && Object.hasOwn(poses, f.id);
+      const pose = moved ? poses[f.id] : f.pose;
+      const baseY = Math.max(floor, pose.y - f.size.height / 2);
+      const centerY = baseY + f.size.height / 2;
+      const c = Math.cos(pose.yaw), s = Math.sin(pose.yaw);
+      const ox = ro.x - pose.x, oy = ro.y - centerY, oz = ro.z - pose.z;
+      const lo = [ox * c - oz * s, oy, ox * s + oz * c];
+      const ld = [rd.x * c - rd.z * s, rd.y, rd.x * s + rd.z * c];
+      const half = [f.size.width / 2, f.size.height / 2, f.size.depth / 2];
+      let tmin = 0.08, tmax = bestT;
+      let hit = true;
+      for (let i = 0; i < 3; i++) {
+        if (Math.abs(ld[i]) < 1e-6) {
+          if (lo[i] < -half[i] || lo[i] > half[i]) { hit = false; break; }
+        } else {
+          let t1 = (-half[i] - lo[i]) / ld[i];
+          let t2 = (half[i] - lo[i]) / ld[i];
+          if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+          tmin = Math.max(tmin, t1);
+          tmax = Math.min(tmax, t2);
+          if (tmin > tmax) { hit = false; break; }
+        }
+      }
+      if (hit && tmin < bestT) {
+        bestT = tmin;
+        best = { room: r, f };
+      }
+    }
+  }
+  return best;
+}
+
+// 零依赖 WebGL 1.0 硬件深度缓冲渲染器：彻底消除多房间墙体/大件家具穿插闪烁。
+function createWebGLWalk(overlayCanvas) {
+  const parent = overlayCanvas.parentElement;
+  if (!parent || typeof document.createElement !== "function") return null;
+  const glCanvas = document.createElement("canvas");
+  glCanvas.className = "walk-gl";
+  glCanvas.hidden = true;
+  if (typeof glCanvas.setAttribute === "function") glCanvas.setAttribute("aria-hidden", "true");
+  const gl = glCanvas.getContext && (glCanvas.getContext("webgl", { antialias: true, alpha: false }) ||
+    glCanvas.getContext("experimental-webgl", { antialias: true, alpha: false }));
+  if (!gl) return null;
+  if (typeof parent.insertBefore === "function") parent.insertBefore(glCanvas, overlayCanvas);
+  else if (typeof parent.append === "function") parent.append(glCanvas);
+
+  const vertSrc = `
+    attribute vec3 aPos;
+    attribute vec3 aNorm;
+    attribute vec4 aCol;
+    uniform vec3 uCamPos;
+    uniform vec2 uYaw;
+    uniform vec2 uPitch;
+    uniform float uAspect;
+    uniform float uFogLit;
+    varying vec4 vCol;
+    varying vec3 vNorm;
+    varying float vDist;
+    varying float vLit;
+    void main() {
+      vec3 r = aPos - uCamPos;
+      float hx = r.x * uYaw.x - r.z * uYaw.y;
+      float hz = -r.x * uYaw.y - r.z * uYaw.x;
+      float vy = r.y * uPitch.x - hz * uPitch.y;
+      float vz = r.y * uPitch.y + hz * uPitch.x;
+      float f = 1.7320508; // 1 / tan(30 deg), 60 deg vertical FOV
+      float near = 0.08;
+      float far = 60.0;
+      float cx = hx * (f / uAspect);
+      float cy = vy * f;
+      float cz = vz * ((far + near) / (far - near)) - (2.0 * far * near) / (far - near);
+      gl_Position = vec4(cx, cy, cz, vz);
+      vCol = aCol;
+      vNorm = aNorm;
+      vDist = length(r);
+      vLit = uFogLit;
+    }
+  `;
+  const fragSrc = `
+    precision mediump float;
+    varying vec4 vCol;
+    varying vec3 vNorm;
+    varying float vDist;
+    varying float vLit;
+    void main() {
+      vec3 n = normalize(vNorm + vec3(0.0, 0.0001, 0.0));
+      vec3 sunDir = normalize(vec3(0.45, 0.80, 0.35));
+      vec3 fillDir = normalize(vec3(-0.55, 0.35, -0.45));
+      float d1 = abs(dot(n, sunDir));
+      float d2 = abs(dot(n, fillDir));
+      float shade = mix(1.0, 0.72 + 0.22 * d1 + 0.14 * d2, vLit);
+      vec3 col = vCol.rgb * shade;
+      float fog = clamp((vDist - 5.0) / 18.0, 0.0, 0.36);
+      vec3 fogCol = vec3(0.925, 0.945, 0.925);
+      gl_FragColor = vec4(mix(col, fogCol, fog * vLit), vCol.a);
+    }
+  `;
+
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return null;
+    return sh;
+  }
+  const vs = compile(gl.VERTEX_SHADER, vertSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fragSrc);
+  if (!vs || !fs) return null;
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+
+  const locPos = gl.getAttribLocation(prog, "aPos");
+  const locNorm = gl.getAttribLocation(prog, "aNorm");
+  const locCol = gl.getAttribLocation(prog, "aCol");
+  const uCamPos = gl.getUniformLocation(prog, "uCamPos");
+  const uYaw = gl.getUniformLocation(prog, "uYaw");
+  const uPitch = gl.getUniformLocation(prog, "uPitch");
+  const uAspect = gl.getUniformLocation(prog, "uAspect");
+  const uFogLit = gl.getUniformLocation(prog, "uFogLit");
+
+  const opaqueBuf = gl.createBuffer();
+  const lineBuf = gl.createBuffer();
+  const transBuf = gl.createBuffer();
+  let opaqueCount = 0, lineCount = 0, transCount = 0;
+  let lastKey = "";
+
+  function pushVert(arr, x, y, z, nx, ny, nz, r, g, b, a) {
+    arr.push(x, y, z, nx, ny, nz, r, g, b, a);
+  }
+  function pushQuad(arr, p0, p1, p2, p3, n, rgb, a = 1) {
+    pushVert(arr, p0[0], p0[1], p0[2], n[0], n[1], n[2], rgb[0], rgb[1], rgb[2], a);
+    pushVert(arr, p1[0], p1[1], p1[2], n[0], n[1], n[2], rgb[0], rgb[1], rgb[2], a);
+    pushVert(arr, p2[0], p2[1], p2[2], n[0], n[1], n[2], rgb[0], rgb[1], rgb[2], a);
+    pushVert(arr, p0[0], p0[1], p0[2], n[0], n[1], n[2], rgb[0], rgb[1], rgb[2], a);
+    pushVert(arr, p2[0], p2[1], p2[2], n[0], n[1], n[2], rgb[0], rgb[1], rgb[2], a);
+    pushVert(arr, p3[0], p3[1], p3[2], n[0], n[1], n[2], rgb[0], rgb[1], rgb[2], a);
+  }
+  function pushEdge(arr, a, b, rgb, alpha = 1) {
+    pushVert(arr, a[0], a[1], a[2], 0, 1, 0, rgb[0], rgb[1], rgb[2], alpha);
+    pushVert(arr, b[0], b[1], b[2], 0, 1, 0, rgb[0], rgb[1], rgb[2], alpha);
+  }
+  // 任意旋转矩形盒（用于实体墙、门框、踢脚线和家具）。
+  function pushBox(tris, lines, c, size, yaw, fillRgb, edgeRgb, alpha = 1, withEdges = true) {
+    const hw = size[0] / 2, hh = size[1] / 2, hd = size[2] / 2;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const pt = (lx, ly, lz) => [c[0] + lx * cy + lz * sy, c[1] + ly, c[2] - lx * sy + lz * cy];
+    const p000 = pt(-hw, -hh, -hd), p100 = pt(hw, -hh, -hd), p101 = pt(hw, -hh, hd), p001 = pt(-hw, -hh, hd);
+    const p010 = pt(-hw, hh, -hd), p110 = pt(hw, hh, -hd), p111 = pt(hw, hh, hd), p011 = pt(-hw, hh, hd);
+    pushQuad(tris, p001, p101, p111, p011, [sy, 0, cy], fillRgb, alpha);       // +z
+    pushQuad(tris, p100, p000, p010, p110, [-sy, 0, -cy], fillRgb, alpha);     // -z
+    pushQuad(tris, p101, p100, p110, p111, [cy, 0, -sy], fillRgb, alpha);      // +x
+    pushQuad(tris, p000, p001, p011, p010, [-cy, 0, sy], fillRgb, alpha);      // -x
+    pushQuad(tris, p011, p111, p110, p010, [0, 1, 0], fillRgb, alpha);         // +y
+    pushQuad(tris, p000, p100, p101, p001, [0, -1, 0], fillRgb, alpha);        // -y
+    if (withEdges && edgeRgb) {
+      const e = [
+        [p000, p100], [p100, p101], [p101, p001], [p001, p000],
+        [p010, p110], [p110, p111], [p111, p011], [p011, p010],
+        [p000, p010], [p100, p110], [p101, p111], [p001, p011]
+      ];
+      for (const [a, b] of e) pushEdge(lines, a, b, edgeRgb, alpha);
+    }
+  }
+
+  function rebuild(rooms, active, selected, poses, currentRoom) {
+    const opaque = [], lines = [], trans = [];
+    const wallRgb = hexRgb("#eaeee7");
+    const wallEdgeRgb = hexRgb("#adbcb0");
+    const baseboardRgb = hexRgb("#b7ab97");
+    const winTrimRgb = hexRgb("#5f9eb5");
+    const doorTrimRgb = hexRgb("#a96d3d");
+    const glassRgb = hexRgb("#9ecfe0");
+    const ceilRgb = hexRgb("#f7f9f5");
+    const floorCurRgb = hexRgb("#f2e7d3");
+    const floorOtherRgb = hexRgb("#eae2d4");
+    const gridRgb = hexRgb("#c8b69b");
+
+    for (const r of rooms) {
+      const floorY = roomFloor(r);
+      const tris = earClip(r.polygon);
+      const fRgb = r === currentRoom ? floorCurRgb : floorOtherRgb;
+      for (let i = 0; i < tris.length; i += 3) {
+        const a = r.polygon[tris[i]], b = r.polygon[tris[i + 1]], c = r.polygon[tris[i + 2]];
+        pushVert(opaque, a.x, floorY, a.z, 0, 1, 0, fRgb[0], fRgb[1], fRgb[2], 1);
+        pushVert(opaque, b.x, floorY, b.z, 0, 1, 0, fRgb[0], fRgb[1], fRgb[2], 1);
+        pushVert(opaque, c.x, floorY, c.z, 0, 1, 0, fRgb[0], fRgb[1], fRgb[2], 1);
+      }
+      // 轻柔地面参考网格（略高于地板 2mm，避免深度竞争）
+      const xs = r.polygon.map(p => p.x), zs = r.polygon.map(p => p.z);
+      const x0 = Math.min(...xs), x1 = Math.max(...xs), z0 = Math.min(...zs), z1 = Math.max(...zs);
+      for (let gx = Math.ceil(x0); gx < x1; gx += 1) {
+        pushEdge(lines, [gx, floorY + 0.002, z0], [gx, floorY + 0.002, z1], gridRgb, 0.55);
+      }
+      for (let gz = Math.ceil(z0); gz < z1; gz += 1) {
+        pushEdge(lines, [x0, floorY + 0.002, gz], [x1, floorY + 0.002, gz], gridRgb, 0.55);
+      }
+      const wall = r.surfaces.find(s => s.kind === "wall");
+      const ceilY = wall ? wall.pose.y + wall.size.height / 2 : floorY + 2.8;
+      for (let i = 0; i < tris.length; i += 3) {
+        const a = r.polygon[tris[i]], b = r.polygon[tris[i + 1]], c = r.polygon[tris[i + 2]];
+        pushVert(trans, a.x, ceilY, a.z, 0, -1, 0, ceilRgb[0], ceilRgb[1], ceilRgb[2], 0.36);
+        pushVert(trans, b.x, ceilY, b.z, 0, -1, 0, ceilRgb[0], ceilRgb[1], ceilRgb[2], 0.36);
+        pushVert(trans, c.x, ceilY, c.z, 0, -1, 0, ceilRgb[0], ceilRgb[1], ceilRgb[2], 0.36);
+      }
+
+      // 实体墙体（带 3cm 基础厚度，避免相邻房间共面闪烁，并展现真实门洞厚度）
+      const aps = r.surfaces.filter(s => s.kind !== "wall");
+      for (const s of r.surfaces) {
+        if (s.kind === "wall") {
+          const depth = Math.max(0.032, s.size.depth);
+          for (const p of wallPanels(s, aps)) {
+            const w = p.x1 - p.x0, h = p.y1 - p.y0;
+            const center = surfaceToWorld(s, (p.x0 + p.x1) / 2, (p.y0 + p.y1) / 2, 0);
+            pushBox(opaque, lines, [center.x, center.y, center.z], [w, h, depth], s.pose.yaw, wallRgb, wallEdgeRgb, 1, true);
+            if (p.y0 < -s.size.height / 2 + 0.04) {
+              const bc = surfaceToWorld(s, (p.x0 + p.x1) / 2, p.y0 + 0.045, 0);
+              pushBox(opaque, lines, [bc.x, bc.y, bc.z], [w, 0.09, depth + 0.012], s.pose.yaw, baseboardRgb, null, 1, false);
+            }
+          }
+        } else {
+          const isWin = s.kind === "window";
+          const trimRgb = isWin ? winTrimRgb : doorTrimRgb;
+          const hw = s.size.width / 2, hh = s.size.height / 2;
+          const bar = 0.055, dep = Math.max(0.055, s.size.depth + 0.02);
+          for (const side of [-1, 1]) {
+            const sc = surfaceToWorld(s, side * (hw - bar / 2), 0, 0);
+            pushBox(opaque, lines, [sc.x, sc.y, sc.z], [bar, s.size.height, dep], s.pose.yaw, trimRgb, null, 1, false);
+          }
+          if (s.kind !== "opening") {
+            const tc = surfaceToWorld(s, 0, hh - bar / 2, 0);
+            pushBox(opaque, lines, [tc.x, tc.y, tc.z], [s.size.width, bar, dep], s.pose.yaw, trimRgb, null, 1, false);
+          }
+          if (isWin) {
+            const bc = surfaceToWorld(s, 0, -hh + bar / 2, 0);
+            pushBox(opaque, lines, [bc.x, bc.y, bc.z], [s.size.width, bar, dep], s.pose.yaw, trimRgb, null, 1, false);
+            const p0 = surfaceToWorld(s, -hw + bar, -hh + bar, 0);
+            const p1 = surfaceToWorld(s, hw - bar, -hh + bar, 0);
+            const p2 = surfaceToWorld(s, hw - bar, hh - bar, 0);
+            const p3 = surfaceToWorld(s, -hw + bar, hh - bar, 0);
+            const n = [Math.sin(s.pose.yaw), 0, Math.cos(s.pose.yaw)];
+            pushQuad(trans, [p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z], [p2.x, p2.y, p2.z], [p3.x, p3.y, p3.z], n, glassRgb, 0.30);
+          }
+        }
+      }
+
+      // 实心家具盒 + 锐利外轮廓线
+      for (const f of r.furniture) {
+        const moved = r === active && poses && Object.hasOwn(poses, f.id);
+        const pose = moved ? poses[f.id] : f.pose;
+        const chosen = f === selected;
+        const fillRgb = hexRgb(chosen || moved ? "#e79859" : (f.movable ? "#8ebea7" : "#c6b7a2"));
+        const edgeRgb = hexRgb(chosen || moved ? "#8c3c1b" : (f.movable ? "#3f6656" : "#6f604b"));
+        const baseY = Math.max(floorY, pose.y - f.size.height / 2);
+        const cy = baseY + f.size.height / 2;
+        pushBox(opaque, lines, [pose.x, cy, pose.z], [f.size.width, f.size.height, f.size.depth], pose.yaw, fillRgb, edgeRgb, 1, true);
+      }
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, opaqueBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(opaque), gl.STATIC_DRAW);
+    opaqueCount = opaque.length / 10;
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lines), gl.STATIC_DRAW);
+    lineCount = lines.length / 10;
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, transBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(trans), gl.STATIC_DRAW);
+    transCount = trans.length / 10;
+  }
+
+  function bindStride(buf) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const stride = 40;
+    gl.enableVertexAttribArray(locPos);
+    gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(locNorm);
+    gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, stride, 12);
+    gl.enableVertexAttribArray(locCol);
+    gl.vertexAttribPointer(locCol, 4, gl.FLOAT, false, stride, 24);
+  }
+
+  return {
+    show(on) {
+      glCanvas.hidden = !on;
+    },
+    render(w, h, ratio, rooms, active, selected, poses, currentRoom, walk) {
+      glCanvas.hidden = false;
+      const pw = Math.round(w * ratio), ph = Math.round(h * ratio);
+      if (glCanvas.width !== pw || glCanvas.height !== ph) {
+        glCanvas.width = pw;
+        glCanvas.height = ph;
+      }
+      const key = `${rooms.map(r => r.id).join(",")}|${active?.id || ""}|${selected?.id || ""}|${currentRoom?.id || ""}|${poses ? JSON.stringify(poses) : ""}`;
+      if (key !== lastKey) {
+        lastKey = key;
+        rebuild(rooms, active, selected, poses, currentRoom);
+      }
+      gl.viewport(0, 0, pw, ph);
+      gl.clearColor(0.89, 0.93, 0.91, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.useProgram(prog);
+      gl.uniform3f(uCamPos, walk.x, walk.y, walk.z);
+      gl.uniform2f(uYaw, Math.cos(walk.yaw), Math.sin(walk.yaw));
+      gl.uniform2f(uPitch, Math.cos(walk.pitch), Math.sin(walk.pitch));
+      gl.uniform1f(uAspect, Math.max(0.1, w / Math.max(1, h)));
+
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+
+      // 不透明实体使用 polygonOffset 退后半格，让边框线段锐利清晰不闪烁。
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.0, 1.0);
+      gl.uniform1f(uFogLit, 1.0);
+      bindStride(opaqueBuf);
+      gl.drawArrays(gl.TRIANGLES, 0, opaqueCount);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+
+      gl.uniform1f(uFogLit, 0.0);
+      bindStride(lineBuf);
+      gl.drawArrays(gl.LINES, 0, lineCount);
+
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.uniform1f(uFogLit, 0.6);
+      bindStride(transBuf);
+      gl.drawArrays(gl.TRIANGLES, 0, transCount);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    },
+    invalidate() { lastKey = ""; }
+  };
+}
+
 function makeScene(canvas, select, onWalkState) {
   const ctx = canvas.getContext("2d");
+  const glWalk = createWebGLWalk(canvas);
   let rooms = [], active, selected, poses, hits = [];
   let angle, elevation, zoom, dx, dy, top, viewMode = "orbit", drag, pending;
   // 第一人称漫游相机状态（eye height 约 1.6m，yaw=0 朝向 -Z）。
@@ -365,13 +780,13 @@ function makeScene(canvas, select, onWalkState) {
     return out;
   }
 
-  function drawFirstPerson(w, h) {
+  function drawFirstPerson(w, h, ratio = 1) {
     hits = [];
     miniBox = null;
     if (!walk.initialized || !rooms.length) initWalk(active || rooms[0]);
     const cy = Math.cos(walk.yaw), sy = Math.sin(walk.yaw);
     const cp = Math.cos(walk.pitch), sp = Math.sin(walk.pitch);
-    const near = 0.12;
+    const near = 0.08;
     const focal = (h / 2) / Math.tan(Math.PI / 6); // 60° 垂直视野
 
     function toCam(p) {
@@ -387,6 +802,12 @@ function makeScene(canvas, select, onWalkState) {
 
     function projectCam(p) {
       return [w / 2 + (p.x / p.z) * focal, h / 2 - (p.y / p.z) * focal];
+    }
+
+    const currentRoom = locateWalkRoom();
+    const renderedGL = !!glWalk;
+    if (renderedGL) {
+      glWalk.render(w, h, ratio, rooms, active, selected, poses, currentRoom, walk);
     }
 
     function drawPoly3D(worldPts, fill, stroke, line = 1, alpha = 1, meta = null) {
@@ -416,6 +837,7 @@ function makeScene(canvas, select, onWalkState) {
       return screen;
     }
 
+    if (!renderedGL) {
     // 天空 / 天花板背景梯度
     const horizon = Math.max(0, Math.min(h, h / 2 + Math.tan(walk.pitch) * focal));
     const sky = ctx.createLinearGradient(0, 0, 0, Math.max(1, horizon));
@@ -428,8 +850,6 @@ function makeScene(canvas, select, onWalkState) {
     ground.addColorStop(1, "#d5cbb8");
     ctx.fillStyle = ground;
     ctx.fillRect(0, Math.max(0, horizon), w, h - Math.max(0, horizon));
-
-    const currentRoom = locateWalkRoom();
 
     // 先绘制地面与天花板轮廓线（避免深度排序穿插）
     for (const r of rooms) {
@@ -474,23 +894,74 @@ function makeScene(canvas, select, onWalkState) {
       drawPoly3D(ceilPts, "#f9faf6", "#cdd8d0", 0.8, 0.42);
     }
 
-    // 收集所有墙面、门窗、家具面并按深度由远及近排序
+    // 收集所有墙面、门窗、家具面，先做近裁剪与背面剔除，再按裁剪后质心距离由远及近排序
     const faces = [];
     const fogColor = "#eef2ec";
 
-    function pushQuad(worldPts, baseColor, strokeColor, line = 1, alpha = 1, meta = null, shade = 0) {
+    function lerp3(a, b, t) {
+      return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t };
+    }
+
+    function pushQuad(worldPts, baseColor, strokeColor, line = 1, alpha = 1, meta = null, shade = 0, edgeMask = null) {
       const camPts = worldPts.map(toCam);
-      const maxZ = Math.max(...camPts.map(p => p.z));
-      if (maxZ < near) return;
-      const avgZ = camPts.reduce((s, p) => s + Math.max(0, p.z), 0) / camPts.length;
-      const fog = Math.min(0.45, Math.max(0, (avgZ - 3.5) / 14));
+      const clipped = clipNear(camPts, near);
+      if (clipped.length < 3) return;
+      const n = clipped.length;
+      let cx = 0, cy = 0, cz = 0;
+      for (let i = 0; i < n; i++) {
+        cx += clipped[i].x;
+        cy += clipped[i].y;
+        cz += clipped[i].z;
+      }
+      cx /= n; cy /= n; cz /= n;
+      const dist = Math.hypot(cx, cy, cz);
+      const fog = Math.min(0.42, Math.max(0, (dist - 4.0) / 14));
       let color = baseColor;
       if (color && color.startsWith("#") && color.length === 7) {
         if (shade > 0) color = mixHex(color, "#ffffff", shade);
         else if (shade < 0) color = mixHex(color, "#253b34", -shade);
         color = mixHex(color, fogColor, fog);
       }
-      faces.push({ avgZ, worldPts, color, strokeColor, line, alpha, meta });
+      const screen = clipped.map(projectCam);
+      if (!screen.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))) return;
+      const edges = [];
+      if (strokeColor && edgeMask) {
+        for (let i = 0; i < 4; i++) {
+          if (!edgeMask[i]) continue;
+          const seg = clipNear([camPts[i], camPts[(i + 1) % 4]], near);
+          if (seg.length === 2) {
+            const p0 = projectCam(seg[0]), p1 = projectCam(seg[1]);
+            if (Number.isFinite(p0[0] + p0[1] + p1[0] + p1[1])) edges.push([p0, p1]);
+          }
+        }
+      }
+      faces.push({
+        dist,
+        screen,
+        color,
+        strokeColor: edgeMask ? null : strokeColor,
+        edgeStroke: edgeMask ? strokeColor : null,
+        edges,
+        line,
+        alpha,
+        meta
+      });
+    }
+
+    // 细分矩形面，消除长墙/大柜体与近处家具的画家算法穿插，并通过 edgeMask 仅绘制真实外边框。
+    function pushSubQuad(p0, p1, p2, p3, uSteps, vSteps, baseColor, strokeColor, line, alpha, meta, shade) {
+      for (let u = 0; u < uSteps; u++) {
+        const u0 = u / uSteps, u1 = (u + 1) / uSteps;
+        const b0 = lerp3(p0, p1, u0), b1 = lerp3(p0, p1, u1);
+        const t0 = lerp3(p3, p2, u0), t1 = lerp3(p3, p2, u1);
+        for (let v = 0; v < vSteps; v++) {
+          const v0 = v / vSteps, v1 = (v + 1) / vSteps;
+          const q0 = lerp3(b0, t0, v0), q1 = lerp3(b1, t1, v0);
+          const q2 = lerp3(b1, t1, v1), q3 = lerp3(b0, t0, v1);
+          const mask = [v === 0, u === uSteps - 1, v === vSteps - 1, u === 0];
+          pushQuad([q0, q1, q2, q3], baseColor, strokeColor, line, alpha, meta, shade, mask);
+        }
+      }
     }
 
     for (const r of rooms) {
@@ -502,26 +973,23 @@ function makeScene(canvas, select, onWalkState) {
           const facing = Math.abs(nrm.x * 0.65 + nrm.z * 0.76);
           const wallColor = mixHex("#dce4dc", "#eef1eb", facing * 0.55);
           for (const p of panels) {
-            // 将宽墙细分成约 1.4m 的竖片，显著提升长墙与家具间的遮挡排序精度。
-            const span = p.x1 - p.x0;
-            const steps = Math.max(1, Math.ceil(span / 1.4));
-            const dx = span / steps;
-            for (let i = 0; i < steps; i++) {
-              const x0 = p.x0 + dx * i, x1 = x0 + dx;
-              pushQuad([
-                surfaceToWorld(s, x0, p.y0, 0),
-                surfaceToWorld(s, x1, p.y0, 0),
-                surfaceToWorld(s, x1, p.y1, 0),
-                surfaceToWorld(s, x0, p.y1, 0)
-              ], wallColor, "#bac7bc", 0.7, 0.96);
-              if (p.y0 < -s.size.height / 2 + 0.04) {
-                pushQuad([
-                  surfaceToWorld(s, x0, p.y0, 0.008),
-                  surfaceToWorld(s, x1, p.y0, 0.008),
-                  surfaceToWorld(s, x1, p.y0 + 0.09, 0.008),
-                  surfaceToWorld(s, x0, p.y0 + 0.09, 0.008)
-                ], "#b7ab97", null, 0, 1);
-              }
+            const uSteps = Math.max(1, Math.ceil((p.x1 - p.x0) / 0.65));
+            const vSteps = Math.max(1, Math.ceil((p.y1 - p.y0) / 1.0));
+            pushSubQuad(
+              surfaceToWorld(s, p.x0, p.y0, 0),
+              surfaceToWorld(s, p.x1, p.y0, 0),
+              surfaceToWorld(s, p.x1, p.y1, 0),
+              surfaceToWorld(s, p.x0, p.y1, 0),
+              uSteps, vSteps, wallColor, "#b6c4b8", 0.8, 1, null, 0
+            );
+            if (p.y0 < -s.size.height / 2 + 0.04) {
+              pushSubQuad(
+                surfaceToWorld(s, p.x0, p.y0, 0.008),
+                surfaceToWorld(s, p.x1, p.y0, 0.008),
+                surfaceToWorld(s, p.x1, p.y0 + 0.09, 0.008),
+                surfaceToWorld(s, p.x0, p.y0 + 0.09, 0.008),
+                uSteps, 1, "#b7ab97", null, 0, 1, null, 0
+              );
             }
           }
         } else {
@@ -530,10 +998,10 @@ function makeScene(canvas, select, onWalkState) {
           const trim = isWin ? "#5f9eb5" : "#aa6e3e";
           const bar = 0.06;
           // 左、右门窗框
-          pushQuad([surfaceToWorld(s, -hw, -hh, 0), surfaceToWorld(s, -hw + bar, -hh, 0),
-            surfaceToWorld(s, -hw + bar, hh, 0), surfaceToWorld(s, -hw, hh, 0)], trim, "#7b5a3d", 0.6, 1);
-          pushQuad([surfaceToWorld(s, hw - bar, -hh, 0), surfaceToWorld(s, hw, -hh, 0),
-            surfaceToWorld(s, hw, hh, 0), surfaceToWorld(s, hw - bar, hh, 0)], trim, "#7b5a3d", 0.6, 1);
+          pushSubQuad(surfaceToWorld(s, -hw, -hh, 0), surfaceToWorld(s, -hw + bar, -hh, 0),
+            surfaceToWorld(s, -hw + bar, hh, 0), surfaceToWorld(s, -hw, hh, 0), 1, 2, trim, "#7b5a3d", 0.6, 1, null, 0);
+          pushSubQuad(surfaceToWorld(s, hw - bar, -hh, 0), surfaceToWorld(s, hw, -hh, 0),
+            surfaceToWorld(s, hw, hh, 0), surfaceToWorld(s, hw - bar, hh, 0), 1, 2, trim, "#7b5a3d", 0.6, 1, null, 0);
           if (s.kind !== "opening") {
             pushQuad([surfaceToWorld(s, -hw, hh - bar, 0), surfaceToWorld(s, hw, hh - bar, 0),
               surfaceToWorld(s, hw, hh, 0), surfaceToWorld(s, -hw, hh, 0)], trim, "#7b5a3d", 0.6, 1);
@@ -541,8 +1009,8 @@ function makeScene(canvas, select, onWalkState) {
           if (isWin) {
             pushQuad([surfaceToWorld(s, -hw, -hh, 0), surfaceToWorld(s, hw, -hh, 0),
               surfaceToWorld(s, hw, -hh + bar, 0), surfaceToWorld(s, -hw, -hh + bar, 0)], trim, "#7b5a3d", 0.6, 1);
-            pushQuad([surfaceToWorld(s, -hw, -hh, 0), surfaceToWorld(s, hw, -hh, 0),
-              surfaceToWorld(s, hw, hh, 0), surfaceToWorld(s, -hw, hh, 0)], "#b4dce8", "#7db1c4", 1, 0.34);
+            pushSubQuad(surfaceToWorld(s, -hw, -hh, 0), surfaceToWorld(s, hw, -hh, 0),
+              surfaceToWorld(s, hw, hh, 0), surfaceToWorld(s, -hw, hh, 0), 2, 1, "#b4dce8", "#7db1c4", 1, 0.34, null, 0);
           }
         }
       }
@@ -558,32 +1026,88 @@ function makeScene(canvas, select, onWalkState) {
         const topY = baseY + f.size.height;
         const pts = footprint(pose, f.size);
         const meta = { room: r, f };
-        // 顶面与四侧面
-        pushQuad(pts.map(p => ({ x: p.x, y: topY, z: p.z })), baseColor, edgeColor, chosen ? 1.8 : 0.9, 1, meta, 0.14);
+        const wSteps = Math.max(1, Math.ceil(f.size.width / 0.52));
+        const dSteps = Math.max(1, Math.ceil(f.size.depth / 0.52));
+        const hSteps = Math.max(1, Math.ceil(f.size.height / 0.62));
+        // 顶面：仅当相机高于顶面时可见（背面剔除）
+        if (walk.y > topY) {
+          pushSubQuad(
+            { x: pts[0].x, y: topY, z: pts[0].z },
+            { x: pts[1].x, y: topY, z: pts[1].z },
+            { x: pts[2].x, y: topY, z: pts[2].z },
+            { x: pts[3].x, y: topY, z: pts[3].z },
+            wSteps, dSteps, baseColor, edgeColor, chosen ? 1.8 : 0.9, 1, meta, 0.14
+          );
+        }
+        // 四个侧面：仅当外法线朝向相机时绘制（背面剔除）
         for (let i = 0; i < 4; i++) {
           const j = (i + 1) % 4;
-          pushQuad([
+          const nx = pts[j].z - pts[i].z, nz = -(pts[j].x - pts[i].x);
+          const mx = (pts[i].x + pts[j].x) / 2, mz = (pts[i].z + pts[j].z) / 2;
+          if ((walk.x - mx) * nx + (walk.z - mz) * nz <= 0) continue;
+          pushSubQuad(
             { x: pts[i].x, y: baseY, z: pts[i].z },
             { x: pts[j].x, y: baseY, z: pts[j].z },
             { x: pts[j].x, y: topY, z: pts[j].z },
-            { x: pts[i].x, y: topY, z: pts[i].z }
-          ], baseColor, edgeColor, chosen ? 1.6 : 0.85, 1, meta, i % 2 ? -0.10 : -0.22);
+            { x: pts[i].x, y: topY, z: pts[i].z },
+            i % 2 ? dSteps : wSteps, hSteps,
+            baseColor, edgeColor, chosen ? 1.6 : 0.85, 1, meta, i % 2 ? -0.10 : -0.22
+          );
         }
       }
     }
 
-    faces.sort((a, b) => b.avgZ - a.avgZ);
+    faces.sort((a, b) => b.dist - a.dist);
     for (const face of faces) {
-      drawPoly3D(face.worldPts, face.color, face.strokeColor, face.line, face.alpha, face.meta);
+      const screen = face.screen;
+      ctx.save();
+      if (face.alpha < 1) ctx.globalAlpha = face.alpha;
+      ctx.beginPath();
+      ctx.moveTo(screen[0][0], screen[0][1]);
+      for (let i = 1; i < screen.length; i++) ctx.lineTo(screen[i][0], screen[i][1]);
+      ctx.closePath();
+      if (face.color) {
+        ctx.fillStyle = face.color;
+        ctx.fill();
+        // 对细分面补一条同色细描边，避免子片之间出现抗锯齿细缝。
+        if (!face.strokeColor && face.alpha === 1) {
+          ctx.strokeStyle = face.color;
+          ctx.lineWidth = 0.6;
+          ctx.stroke();
+        }
+      }
+      if (face.strokeColor) {
+        ctx.strokeStyle = face.strokeColor;
+        ctx.lineWidth = face.line;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+      }
+      if (face.edgeStroke && face.edges.length) {
+        ctx.strokeStyle = face.edgeStroke;
+        ctx.lineWidth = face.line;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        for (const [p0, p1] of face.edges) {
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.lineTo(p1[0], p1[1]);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+      if (face.meta) hits.push({ outline: screen, ...face.meta });
     }
+    } // end if (!renderedGL)
 
-    // 选中家具的 3D 锚点标签
+    // 选中家具的 3D 锚点标签（仅在同一房间或无实墙遮挡时显示，避免标签穿墙飘浮）
     if (selected) {
       for (const r of rooms) {
         const f = r.furniture.find(item => item.id === selected.id);
         if (!f) continue;
         const moved = r === active && poses && Object.hasOwn(poses, f.id);
         const pose = moved ? poses[f.id] : f.pose;
+        const blocked = r !== currentRoom && solidWallsForCollision().some(([ax, az, bx, bz]) =>
+          segCrosses({ x: walk.x, z: walk.z }, { x: pose.x, z: pose.z }, { x: ax, z: az }, { x: bx, z: bz }));
+        if (blocked) break;
         const p = toCam({ x: pose.x, y: pose.y + f.size.height / 2 + 0.25, z: pose.z });
         if (p.z > near + 0.1) {
           const [tx, ty] = projectCam(p);
@@ -714,9 +1238,10 @@ function makeScene(canvas, select, onWalkState) {
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     ctx.clearRect(0, 0, w, h);
     if (viewMode === "walk") {
-      drawFirstPerson(w, h);
+      drawFirstPerson(w, h, ratio);
       return;
     }
+    if (glWalk) glWalk.show(false);
 
     const a = top ? 0 : angle;
     const c = Math.cos(a), s = Math.sin(a);
@@ -940,6 +1465,11 @@ function makeScene(canvas, select, onWalkState) {
       schedule();
       return;
     }
+    if (viewMode === "walk" && glWalk) {
+      const hit = pickFurniture3D(px, py, canvas.clientWidth, canvas.clientHeight, walk, rooms, active, poses);
+      if (hit) select(hit.room, hit.f);
+      return;
+    }
     for (let i = hits.length - 1; i >= 0; i--) {
       const { outline, room, f } = hits[i];
       if (contains(outline, px, py)) {
@@ -994,6 +1524,7 @@ function makeScene(canvas, select, onWalkState) {
           notifyWalk();
         }
       } else {
+        if (glWalk) glWalk.show(false);
         stopWalkLoop();
         keys.clear();
         holdMove = { forward: 0, right: 0, turn: 0 };
@@ -1022,6 +1553,10 @@ function makeScene(canvas, select, onWalkState) {
     isCollisionEnabled: () => walk.collide,
     getWalkRoom: locateWalkRoom,
     clear() {
+      if (glWalk) {
+        glWalk.show(false);
+        glWalk.invalidate();
+      }
       stopWalkLoop();
       keys.clear();
       holdMove = { forward: 0, right: 0, turn: 0 };

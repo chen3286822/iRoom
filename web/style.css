@@ -19,7 +19,8 @@
 * { box-sizing: border-box }
 [hidden], .symbols { display: none !important }
 body, figure, p, h1, h2, h3, h4 { margin: 0 }
-body { min-height: 100vh }
+body { min-height: 100vh; color: var(--ink); background: var(--base) }
+h1, h2, h3, h4 { color: var(--ink) }
 h1 { font-size: clamp(28px, 3vw, 40px); letter-spacing: -.04em; line-height: 1.3 }
 h2 { font-size: 21px; letter-spacing: -.03em }
 h3 { font-size: 16px }
@@ -137,6 +138,7 @@ figcaption { text-align: center; font-size: 11px; letter-spacing: .18em; color: 
   background-size: 17px 17px;
 }
 #scene { width: 100%; height: 100%; position: absolute; inset: 0; touch-action: none; cursor: grab }
+.walk-gl { width: 100%; height: 100%; position: absolute; inset: 0; pointer-events: none }
 #scene:active { cursor: grabbing }
 #view-options, #compare, #zoom, .stamp { position: absolute; z-index: 1 }
 #view-options { top: 14px; left: 14px; right: 14px; display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; pointer-events: none }
@@ -239,7 +241,7 @@ dialog .entry .icon { margin-top: 2px }
 #viewport.walking #scene { cursor: crosshair }
 #viewport.walking #scene:active { cursor: grabbing }
 #walk-hud {
-  position: absolute; inset: auto 14px 38px 14px; z-index: 2;
+  position: absolute; inset: auto 62px 38px 14px; z-index: 2;
   display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
   pointer-events: none;
 }
@@ -251,17 +253,17 @@ dialog .entry .icon { margin-top: 2px }
 }
 .walk-pad button {
   padding: 0; width: 34px; height: 34px; border-radius: 9px; font-size: 13px;
-  font-weight: 650; border: 1px solid #d7e0d7; background: #f8faf6;
+  font-weight: 650; border: 1px solid #d7e0d7; background: #f8faf6; color: var(--ink);
   user-select: none; touch-action: none;
 }
 .walk-pad button:active { background: var(--pine); color: #fff; border-color: var(--pine) }
 .walk-bar {
   display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px;
-  max-width: min(70%, 420px);
+  max-width: min(72%, 460px);
 }
 .walk-pill {
   padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
-  background: #fffefae8; border: 1px solid var(--line); box-shadow: 0 2px 8px #20453812;
+  background: #fffefae8; color: var(--ink); border: 1px solid var(--line); box-shadow: 0 2px 8px #20453812;
 }
 .walk-pill[aria-pressed=true] { background: var(--pine); color: #fff; border-color: var(--pine) }
 .walk-room-badge {
@@ -280,6 +282,6 @@ dialog .entry .icon { margin-top: 2px }
 .compose-status.bad { background: #fbebe7; color: var(--red) }
 @media (max-width: 780px) {
   .walk-room-badge { top: 58px }
-  #walk-hud { bottom: 34px; left: 10px; right: 10px }
+  #walk-hud { bottom: 34px; left: 10px; right: 56px }
 }
 
