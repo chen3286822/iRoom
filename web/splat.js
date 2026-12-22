@@ -31,7 +31,7 @@ void main() {
   float lim = 1.35 * clip.w;
   if (abs(clip.x) > lim || abs(clip.y) > lim) return;
 
-  vec4 q = (aRot - 128.0) / 128.0;
+  vec4 q = aRot;
   float ql = max(1e-6, length(q));
   q /= ql;
   float w = q.x, x = q.y, y = q.z, z = q.w;
@@ -58,19 +58,22 @@ void main() {
   float b = dot(t0, cov3D * t1);
   float d = dot(t1, cov3D * t1) + 0.3;
   float mid = 0.5 * (a + d);
-  float disc = sqrt(max(0.1, mid * mid - (a * d - b * b)));
+  float disc = sqrt(max(0.0, mid * mid - (a * d - b * b)));
   float lam1 = mid + disc;
-  float lam2 = max(0.1, mid - disc);
-  vec2 v1 = (abs(b) > 1e-6 || a < d) ? normalize(vec2(b, lam1 - a)) : vec2(1.0, 0.0);
+  float lam2 = max(0.05, mid - disc);
+  vec2 evRaw = vec2(b, lam1 - a);
+  float evLen = length(evRaw);
+  vec2 v1 = (evLen > 1e-6) ? (evRaw / evLen) : vec2(1.0, 0.0);
   vec2 v2 = vec2(-v1.y, v1.x);
 
-  float r1 = min(512.0, sqrt(lam1) * 2.8);
-  float r2 = min(512.0, sqrt(lam2) * 2.8);
+  float r1 = min(220.0, sqrt(lam1) * 2.6);
+  float r2 = min(220.0, sqrt(lam2) * 2.6);
+  if (r1 < 0.35 && r2 < 0.35) return;
   vec2 offsetPx = aQuad.x * v1 * r1 + aQuad.y * v2 * r2;
   vec2 ndc = clip.xy / clip.w + offsetPx * vec2(2.0 / uViewport.x, 2.0 / uViewport.y);
   gl_Position = vec4(ndc, clip.z / clip.w, 1.0);
-  vColor = aColor / 255.0;
-  vLocal = aQuad * 2.8;
+  vColor = aColor;
+  vLocal = aQuad * 2.6;
 }
 `;
 
@@ -81,12 +84,26 @@ in vec2 vLocal;
 out vec4 outColor;
 void main() {
   float r2 = dot(vLocal, vLocal);
-  if (r2 > 7.84) discard;
+  if (r2 > 6.76) discard;
   float alpha = min(0.99, vColor.a * exp(-0.5 * r2));
   if (alpha < 1.0 / 255.0) discard;
   outColor = vec4(vColor.rgb * alpha, alpha);
 }
 `;
+
+const F16_LUT = new Float32Array(65536);
+(function initF16LUT() {
+  for (let h = 0; h < 65536; h++) {
+    const s = (h & 0x8000) >> 15;
+    const e = (h & 0x7c00) >> 10;
+    const f = h & 0x03ff;
+    let val;
+    if (e === 0) val = (f / 1024) * Math.pow(2, -14);
+    else if (e === 31) val = f ? NaN : Infinity;
+    else val = (1 + f / 1024) * Math.pow(2, e - 15);
+    F16_LUT[h] = s ? -val : val;
+  }
+})();
 
 function compile(gl, type, src) {
   const s = gl.createShader(type);
@@ -97,7 +114,7 @@ function compile(gl, type, src) {
 }
 
 function buildViewProj(walk, aspect) {
-  const fovY = 64 * Math.PI / 180;
+  const fovY = (aspect < 1 ? 80 : 62) * Math.PI / 180;
   const f = 1 / Math.tan(fovY / 2);
   const near = 0.08, far = 60;
   const proj = new Float32Array([
@@ -149,17 +166,19 @@ export function createSplatRenderer(canvas, mediaLoader) {
 
   const instBuf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+  // Expanded float32 layout (56B/splat): pos(3f) + scale(3f) + color(4f) + rot(4f)
+  const STRIDE = 56;
   gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 0);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, STRIDE, 0);
   gl.vertexAttribDivisor(1, 1);
   gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 32, 12);
+  gl.vertexAttribPointer(2, 3, gl.FLOAT, false, STRIDE, 12);
   gl.vertexAttribDivisor(2, 1);
   gl.enableVertexAttribArray(3);
-  gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, false, 32, 24);
+  gl.vertexAttribPointer(3, 4, gl.FLOAT, false, STRIDE, 24);
   gl.vertexAttribDivisor(3, 1);
   gl.enableVertexAttribArray(4);
-  gl.vertexAttribPointer(4, 4, gl.UNSIGNED_BYTE, false, 32, 28);
+  gl.vertexAttribPointer(4, 4, gl.FLOAT, false, STRIDE, 40);
   gl.vertexAttribDivisor(4, 1);
   gl.bindVertexArray(null);
 
@@ -170,8 +189,8 @@ export function createSplatRenderer(canvas, mediaLoader) {
 
   let activeId = null;
   let count = 0;
-  let rawBytes = null;
-  let sortedBytes = null;
+  let rawFloats = null;
+  let sortedFloats = null;
   let positions = null;
   let lastSort = null;
 
@@ -184,24 +203,60 @@ export function createSplatRenderer(canvas, mediaLoader) {
     const resp = await fetch(url);
     const buf = await resp.arrayBuffer();
     if (activeId !== id || buf.byteLength < 32 || buf.byteLength % 32 !== 0) return;
-    count = buf.byteLength / 32;
-    rawBytes = new Uint8Array(buf);
-    sortedBytes = new Uint8Array(buf.byteLength);
+    const magic = new Uint8Array(buf, 0, 4);
+    const isIRGS = buf.byteLength >= 64 && magic[0] === 73 && magic[1] === 82 && magic[2] === 71 && magic[3] === 83;
+    const header = isIRGS ? 32 : 0;
+    count = (buf.byteLength - header) / 32;
+    rawFloats = new Float32Array(count * 14);
+    sortedFloats = new Float32Array(count * 14);
     positions = new Float32Array(count * 3);
     const dv = new DataView(buf);
     for (let i = 0; i < count; i++) {
-      positions[i * 3] = dv.getFloat32(i * 32, true);
-      positions[i * 3 + 1] = dv.getFloat32(i * 32 + 4, true);
-      positions[i * 3 + 2] = dv.getFloat32(i * 32 + 8, true);
+      const off = header + i * 32;
+      const dst = i * 14;
+      const x = dv.getFloat32(off, true);
+      const y = dv.getFloat32(off + 4, true);
+      const z = dv.getFloat32(off + 8, true);
+      positions[i * 3] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+      rawFloats[dst] = x;
+      rawFloats[dst + 1] = y;
+      rawFloats[dst + 2] = z;
+      if (isIRGS) {
+        rawFloats[dst + 3] = F16_LUT[dv.getUint16(off + 12, true)];
+        rawFloats[dst + 4] = F16_LUT[dv.getUint16(off + 14, true)];
+        rawFloats[dst + 5] = F16_LUT[dv.getUint16(off + 16, true)];
+        rawFloats[dst + 6] = dv.getUint8(off + 28) / 255;
+        rawFloats[dst + 7] = dv.getUint8(off + 29) / 255;
+        rawFloats[dst + 8] = dv.getUint8(off + 30) / 255;
+        rawFloats[dst + 9] = F16_LUT[dv.getUint16(off + 18, true)];
+        rawFloats[dst + 10] = F16_LUT[dv.getUint16(off + 20, true)];
+        rawFloats[dst + 11] = F16_LUT[dv.getUint16(off + 22, true)];
+        rawFloats[dst + 12] = F16_LUT[dv.getUint16(off + 24, true)];
+        rawFloats[dst + 13] = F16_LUT[dv.getUint16(off + 26, true)];
+      } else {
+        rawFloats[dst + 3] = dv.getFloat32(off + 12, true);
+        rawFloats[dst + 4] = dv.getFloat32(off + 16, true);
+        rawFloats[dst + 5] = dv.getFloat32(off + 20, true);
+        rawFloats[dst + 6] = dv.getUint8(off + 24) / 255;
+        rawFloats[dst + 7] = dv.getUint8(off + 25) / 255;
+        rawFloats[dst + 8] = dv.getUint8(off + 26) / 255;
+        rawFloats[dst + 9] = dv.getUint8(off + 27) / 255;
+        rawFloats[dst + 10] = (dv.getUint8(off + 28) - 128) / 128;
+        rawFloats[dst + 11] = (dv.getUint8(off + 29) - 128) / 128;
+        rawFloats[dst + 12] = (dv.getUint8(off + 30) - 128) / 128;
+        rawFloats[dst + 13] = (dv.getUint8(off + 31) - 128) / 128;
+      }
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, rawBytes, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, rawFloats, gl.DYNAMIC_DRAW);
     lastSort = null;
   }
 
   function sortBackToFront(walk, fwd) {
     if (!count || !positions) return;
-    const buckets = 65536;
+    const buckets = 32768;
     const depths = new Float32Array(count);
     let minD = Infinity, maxD = -Infinity;
     const cx = walk.x, cy = walk.y, cz = walk.z;
@@ -221,16 +276,14 @@ export function createSplatRenderer(canvas, mediaLoader) {
     const offsets = new Int32Array(buckets);
     let sum = 0;
     for (let b = 0; b < buckets; b++) { offsets[b] = sum; sum += counts[b]; }
-    const src32 = new Uint32Array(rawBytes.buffer);
-    const dst32 = new Uint32Array(sortedBytes.buffer);
     for (let i = 0; i < count; i++) {
       const b = Math.max(0, Math.min(buckets - 1, buckets - 1 - ((depths[i] - minD) * invSpan | 0)));
-      const dstIdx = offsets[b]++ * 8;
-      const srcIdx = i * 8;
-      for (let k = 0; k < 8; k++) dst32[dstIdx + k] = src32[srcIdx + k];
+      const dstIdx = offsets[b]++ * 14;
+      const srcIdx = i * 14;
+      for (let k = 0; k < 14; k++) sortedFloats[dstIdx + k] = rawFloats[srcIdx + k];
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, sortedBytes);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, sortedFloats);
     lastSort = { x: walk.x, y: walk.y, z: walk.z, fx, fy, fz };
   }
 

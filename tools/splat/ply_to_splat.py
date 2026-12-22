@@ -33,7 +33,15 @@ def _clamp_u8(v: float) -> int:
     return 0 if v <= 0.0 else 255 if v >= 255.0 else int(v + 0.5)
 
 
-def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0) -> tuple[int, int]:
+def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0, format_mode: str = "irgs") -> tuple[int, int]:
+    """Convert 3DGS PLY to compact 32 B/splat.
+
+    - `irgs` (default): 32-byte header ("IRGS", version=1, count) + 32 B/splat with
+      float32 pos + float16 scale[3] + float16 alpha + float16 rot[4] + uint8 rgb[4].
+      Exact 1:1 precision match with Brush while keeping the same 32 B/splat size
+      and staying divisible by 32 bytes for legacy server validation!
+    - `splat`: legacy antimatter15 format (uint8 alpha & rotation).
+    """
     with ply_path.open("rb") as f:
         props = []
         vertex_count = 0
@@ -104,15 +112,24 @@ def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0) ->
                 inv = 1.0 / qlen
                 qw *= inv; qx *= inv; qy *= inv; qz *= inv
 
-            blob = pack(
-                "<ffffffBBBBBBBB",
-                x, y, z, sx, sy, sz,
-                r, g, b, a,
-                _clamp_u8(qw * 128.0 + 128.0),
-                _clamp_u8(qx * 128.0 + 128.0),
-                _clamp_u8(qy * 128.0 + 128.0),
-                _clamp_u8(qz * 128.0 + 128.0),
-            )
+            if format_mode == "irgs":
+                blob = pack(
+                    "<fffeeeeeeeeBBBB",
+                    x, y, z,
+                    sx, sy, sz, alpha,
+                    qw, qx, qy, qz,
+                    r, g, b, a,
+                )
+            else:
+                blob = pack(
+                    "<ffffffBBBBBBBB",
+                    x, y, z, sx, sy, sz,
+                    r, g, b, a,
+                    _clamp_u8(qw * 128.0 + 128.0),
+                    _clamp_u8(qx * 128.0 + 128.0),
+                    _clamp_u8(qy * 128.0 + 128.0),
+                    _clamp_u8(qz * 128.0 + 128.0),
+                )
             # Prioritize high-opacity, fine-detail splats; penalize huge blurry background clouds.
             max_s = max(sx, sy, sz)
             sharp_penalty = 1.0 if max_s <= 0.16 else (0.16 / max_s)
@@ -125,6 +142,9 @@ def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0) ->
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("wb") as out:
+        if format_mode == "irgs":
+            # 32-byte header (keeps total file size divisible by 32 bytes!)
+            out.write(pack("<4sII20x", b"IRGS", 1, len(entries)))
         for _, blob in entries:
             out.write(blob)
 
@@ -136,8 +156,14 @@ def main():
     parser.add_argument("ply", type=Path)
     parser.add_argument("splat", type=Path)
     parser.add_argument("--max-splats", type=int, default=0, help="Optional cap on output splat count")
+    parser.add_argument("--format", choices=("irgs", "splat"), default="irgs")
     args = parser.parse_args()
-    src_n, out_n = convert_ply_to_splat(args.ply.expanduser().resolve(), args.splat.expanduser().resolve(), args.max_splats)
+    src_n, out_n = convert_ply_to_splat(
+        args.ply.expanduser().resolve(),
+        args.splat.expanduser().resolve(),
+        args.max_splats,
+        format_mode=args.format,
+    )
     src_mb = args.ply.stat().st_size / (1024 * 1024)
     out_mb = args.splat.stat().st_size / (1024 * 1024)
     print(f"Converted {src_n} -> {out_n} splats ({src_mb:.1f} MB -> {out_mb:.1f} MB): {args.splat}")

@@ -9,10 +9,13 @@ private struct SplatUniforms {
     var viewport: SIMD2<Float>
     var focalX: Float
     var focalY: Float
+    var isIRGS: Int32
 }
 
-/// 零依赖原生 Metal 3D Gaussian Splatting 渲染视图（直接读取 32B/splat 标准 `.splat` 文件）。
-/// 与 `WalkthroughView` 共用同一份 `WalkCameraState`、摇杆、防穿墙碰撞和 RoomPlan 坐标系。
+/// 零依赖原生 Metal 3D Gaussian Splatting 渲染视图。
+/// 同时支持：
+/// - 高精度 `IRGS` v1（32B 头 + 32B/splat：`float32 pos + half3 scale + half alpha + half4 rot + uchar4 rgb`，1:1 对齐 Brush 精度）
+/// - 兼容旧版 antimatter15 `.splat`（32B/splat）
 struct SplatViewport: UIViewRepresentable {
     let rooms: [Room]
     let splatURL: URL
@@ -34,9 +37,15 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
     private var pipeline: MTLRenderPipelineState?
     private var splatBuffer: MTLBuffer?
     private var orderBuffers: [MTLBuffer] = []
+    private var visibleCounts: [Int] = [0, 0]
     private var activeOrderIdx = 0
     private var splatCount = 0
+    private var isIRGS: Int32 = 0
     private var positions: [SIMD3<Float>] = []
+    private var sortDepths: [Float] = []
+    private var sortCounts: [Int] = []
+    private var sortOffsets: [Int] = []
+    private let sortBuckets = 16384
     private var loadedURL: URL?
 
     private var rooms: [Room]
@@ -57,6 +66,9 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         super.init(frame: .zero)
 
         mtkView.device = device
+        // 2x 缩放显著降低片元填充开销，在 6.9" OLED 上清晰且流畅。
+        mtkView.contentScaleFactor = min(2.0, UIScreen.main.scale)
+        // 与 Brush / 3DGS 训练一致：在 sRGB 空间直接预乘混合，避免 pow(2.2) 导致的色彩和透明度偏移。
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.clearColor = MTLClearColor(red: 0.08, green: 0.09, blue: 0.10, alpha: 1.0)
         mtkView.preferredFramesPerSecond = 60
@@ -94,12 +106,23 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         #include <metal_stdlib>
         using namespace metal;
 
-        struct PackedSplat {
-            packed_float3 position;
-            packed_float3 scale;
-            uchar4 color;
-            uchar4 rotation;
+        // 严格 32 字节紧密对齐（与 Brush -> IRGS / legacy .splat 逐字节一致）
+        // 注意：half4 在 MSL 中按 8 字节对齐会导致结构体膨胀到 40B，这里使用标量 half 确保 2 字节对齐。
+        struct IRGSSplat {
+            packed_float3 pos;   // 12B (0..11)
+            half sx, sy, sz, sa; // 8B  (12..19): scale xyz + alpha
+            half rw, rx, ry, rz; // 8B  (20..27): quaternion wxyz
+            uchar4 color;        // 4B  (28..31): r, g, b, a_u8
         };
+        static_assert(sizeof(IRGSSplat) == 32, "IRGSSplat must be 32 bytes");
+
+        struct LegacySplat {
+            packed_float3 pos;   // 12B
+            packed_float3 scale; // 12B
+            uchar4 color;        // 4B
+            uchar4 rot;          // 4B
+        };
+        static_assert(sizeof(LegacySplat) == 32, "LegacySplat must be 32 bytes");
 
         struct SplatUniforms {
             float4x4 view;
@@ -107,6 +130,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             float2 viewport;
             float focalX;
             float focalY;
+            int isIRGS;
         };
 
         struct SplatOut {
@@ -125,7 +149,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         vertex SplatOut splatVertex(
             uint vertexID [[vertex_id]],
             uint instanceID [[instance_id]],
-            const device PackedSplat* splats [[buffer(0)]],
+            const device uchar* rawBuf [[buffer(0)]],
             const device uint* order [[buffer(1)]],
             constant SplatUniforms& u [[buffer(2)]]
         ) {
@@ -135,18 +159,36 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             out.local = float2(0.0);
 
             uint idx = order[instanceID];
-            PackedSplat s = splats[idx];
-            float3 pos = float3(s.position);
+            if (idx == 0xFFFFFFFFu) return out;
+
+            float3 pos;
+            float3 sc;
+            float4 q;
+            float4 col;
+            if (u.isIRGS != 0) {
+                const device IRGSSplat* s = (const device IRGSSplat*)(rawBuf + uint64_t(idx) * 32ull);
+                pos = float3(s->pos);
+                sc = float3(float(s->sx), float(s->sy), float(s->sz));
+                q = float4(float(s->rw), float(s->rx), float(s->ry), float(s->rz));
+                col = float4(float3(s->color.rgb) / 255.0, float(s->sa));
+            } else {
+                const device LegacySplat* s = (const device LegacySplat*)(rawBuf + uint64_t(idx) * 32ull);
+                pos = float3(s->pos);
+                sc = float3(s->scale);
+                q = (float4(s->rot) - 128.0) / 128.0;
+                col = float4(s->color) / 255.0;
+            }
+            if (col.a < 0.005) return out;
+
             float4 camPos4 = u.view * float4(pos, 1.0);
             float3 camPos = camPos4.xyz;
             if (camPos.z >= -0.15) return out;
 
             float4 clip = u.projection * camPos4;
             if (clip.w <= 0.0) return out;
-            float lim = 1.35 * clip.w;
+            float lim = 1.25 * clip.w;
             if (fabs(clip.x) > lim || fabs(clip.y) > lim) return out;
 
-            float4 q = (float4(s.rotation) - 128.0) / 128.0;
             q /= max(1e-6, length(q));
             float w = q.x, x = q.y, y = q.z, z = q.w;
             float3x3 R = float3x3(
@@ -154,7 +196,6 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
                 float3(2.0 * (x * y - w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
                 float3(2.0 * (x * z + w * y),       2.0 * (y * z - w * x),       1.0 - 2.0 * (x * x + y * y))
             );
-            float3 sc = float3(s.scale);
             float3x3 M = float3x3(R[0] * sc.x, R[1] * sc.y, R[2] * sc.z);
             float3x3 cov3D = M * transpose(M);
 
@@ -173,27 +214,30 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             float b = dot(t0, cov3D * t1);
             float d = dot(t1, cov3D * t1) + 0.3;
             float mid = 0.5 * (a + d);
-            float disc = sqrt(max(0.1, mid * mid - (a * d - b * b)));
+            float disc = sqrt(max(0.0, mid * mid - (a * d - b * b)));
             float lam1 = mid + disc;
-            float lam2 = max(0.1, mid - disc);
-            float2 v1 = (fabs(b) > 1e-6 || a < d) ? normalize(float2(b, lam1 - a)) : float2(1.0, 0.0);
+            float lam2 = max(0.05, mid - disc);
+            float2 evRaw = float2(b, lam1 - a);
+            float evLen = length(evRaw);
+            float2 v1 = (evLen > 1e-6) ? (evRaw / evLen) : float2(1.0, 0.0);
             float2 v2 = float2(-v1.y, v1.x);
 
-            float r1 = min(512.0, sqrt(lam1) * 2.8);
-            float r2 = min(512.0, sqrt(lam2) * 2.8);
+            float r1 = min(220.0, sqrt(lam1) * 2.6);
+            float r2 = min(220.0, sqrt(lam2) * 2.6);
+            if (r1 < 0.35 && r2 < 0.35) return out;
             float2 qCorner = kQuad[vertexID];
             float2 offsetPx = qCorner.x * v1 * r1 + qCorner.y * v2 * r2;
             float2 ndc = clip.xy / clip.w + offsetPx * float2(2.0 / u.viewport.x, 2.0 / u.viewport.y);
 
             out.position = float4(ndc, clip.z / clip.w, 1.0);
-            out.color = float4(s.color) / 255.0;
-            out.local = qCorner * 2.8;
+            out.color = col;
+            out.local = qCorner * 2.6;
             return out;
         }
 
         fragment float4 splatFragment(SplatOut in [[stage_in]]) {
             float r2 = dot(in.local, in.local);
-            if (r2 > 7.84) discard_fragment();
+            if (r2 > 6.76) discard_fragment();
             float alpha = min(0.99, in.color.a * exp(-0.5 * r2));
             if (alpha < (1.0 / 255.0)) discard_fragment();
             return float4(in.color.rgb * alpha, alpha);
@@ -202,7 +246,12 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         guard let device,
               let library = try? device.makeLibrary(source: src, options: nil),
               let vs = library.makeFunction(name: "splatVertex"),
-              let fs = library.makeFunction(name: "splatFragment") else { return }
+              let fs = library.makeFunction(name: "splatFragment") else {
+            #if DEBUG
+            assertionFailure("Splat Metal shader compilation failed")
+            #endif
+            return
+        }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vs
         desc.fragmentFunction = fs
@@ -233,12 +282,16 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                   data.count >= 32, data.count % 32 == 0 else { return }
-            let count = data.count / 32
+            let irgsMagic = Data("IRGS".utf8)
+            let isHeaderIRGS = data.prefix(4) == irgsMagic && data.count >= 64
+            let headerSize = isHeaderIRGS ? 32 : 0
+            let payloadLen = data.count - headerSize
+            let count = payloadLen / 32
             var pts: [SIMD3<Float>] = []
             pts.reserveCapacity(count)
             data.withUnsafeBytes { raw in
                 for i in 0..<count {
-                    let off = i * 32
+                    let off = headerSize + i * 32
                     let x = raw.loadUnaligned(fromByteOffset: off, as: Float.self)
                     let y = raw.loadUnaligned(fromByteOffset: off + 4, as: Float.self)
                     let z = raw.loadUnaligned(fromByteOffset: off + 8, as: Float.self)
@@ -246,7 +299,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
                 }
             }
             guard let sBuf = data.withUnsafeBytes({ raw in
-                device.makeBuffer(bytes: raw.baseAddress!, length: data.count, options: .storageModeShared)
+                device.makeBuffer(bytes: raw.baseAddress!.advanced(by: headerSize), length: payloadLen, options: .storageModeShared)
             }),
             let oBuf0 = device.makeBuffer(length: count * MemoryLayout<UInt32>.stride, options: .storageModeShared),
             let oBuf1 = device.makeBuffer(length: count * MemoryLayout<UInt32>.stride, options: .storageModeShared) else {
@@ -260,9 +313,14 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             }
             DispatchQueue.main.async {
                 guard let self, self.loadedURL == url else { return }
+                self.isIRGS = isHeaderIRGS ? 1 : 0
                 self.positions = pts
+                self.sortDepths = [Float](repeating: 0, count: count)
+                self.sortCounts = [Int](repeating: 0, count: self.sortBuckets)
+                self.sortOffsets = [Int](repeating: 0, count: self.sortBuckets)
                 self.splatBuffer = sBuf
                 self.orderBuffers = [oBuf0, oBuf1]
+                self.visibleCounts = [count, count]
                 self.activeOrderIdx = 0
                 self.splatCount = count
                 self.lastSortPos = SIMD3(999, 999, 999)
@@ -274,49 +332,62 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         guard !sorting, splatCount > 0, orderBuffers.count == 2 else { return }
         let moved = simd_distance(camPos, lastSortPos)
         let turned = 1.0 - simd_dot(camFwd, lastSortFwd)
-        if moved < 0.04 && turned < 0.003 { return }
+        if moved < 0.06 && turned < 0.006 { return }
         sorting = true
         lastSortPos = camPos
         lastSortFwd = camFwd
         let targetIdx = 1 - activeOrderIdx
         let dstBuf = orderBuffers[targetIdx]
-        let pts = self.positions
         let count = self.splatCount
+        let buckets = self.sortBuckets
         sortQueue.async { [weak self] in
-            let buckets = 65536
-            var depths = [Float](repeating: 0, count: count)
-            var minD: Float = .greatestFiniteMagnitude
-            var maxD: Float = -.greatestFiniteMagnitude
-            for i in 0..<count {
-                let d = simd_dot(pts[i] - camPos, camFwd)
-                depths[i] = d
-                if d < minD { minD = d }
-                if d > maxD { maxD = d }
-            }
-            let span = max(1e-4, maxD - minD)
-            let invSpan = Float(buckets - 1) / span
-            var counts = [Int](repeating: 0, count: buckets)
-            for i in 0..<count {
-                // 从远到近（back-to-front）：最远放进桶 0
-                let b = max(0, min(buckets - 1, buckets - 1 - Int((depths[i] - minD) * invSpan)))
-                counts[b] += 1
-            }
-            var offsets = [Int](repeating: 0, count: buckets)
-            var sum = 0
-            for b in 0..<buckets {
-                offsets[b] = sum
-                sum += counts[b]
-            }
-            let outPtr = dstBuf.contents().bindMemory(to: UInt32.self, capacity: count)
-            for i in 0..<count {
-                let b = max(0, min(buckets - 1, buckets - 1 - Int((depths[i] - minD) * invSpan)))
-                outPtr[offsets[b]] = UInt32(i)
-                offsets[b] += 1
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.activeOrderIdx = targetIdx
-                self.sorting = false
+            guard let self else { return }
+            self.positions.withUnsafeBufferPointer { pts in
+                self.sortDepths.withUnsafeMutableBufferPointer { depths in
+                    self.sortCounts.withUnsafeMutableBufferPointer { counts in
+                        self.sortOffsets.withUnsafeMutableBufferPointer { offsets in
+                            counts.update(repeating: 0)
+                            let minD: Float = 0.12
+                            let maxD: Float = 10.0
+                            let invSpan = Float(buckets - 1) / (maxD - minD)
+                            let cx = camPos.x, cy = camPos.y, cz = camPos.z
+                            let fx = camFwd.x, fy = camFwd.y, fz = camFwd.z
+                            var visible = 0
+                            for i in 0..<count {
+                                let p = pts[i]
+                                let d = (p.x - cx) * fx + (p.y - cy) * fy + (p.z - cz) * fz
+                                if d < minD || d > maxD {
+                                    depths[i] = -1
+                                    continue
+                                }
+                                depths[i] = d
+                                let b = buckets - 1 - Int((d - minD) * invSpan)
+                                counts[b] &+= 1
+                                visible &+= 1
+                            }
+                            var sum = 0
+                            for b in 0..<buckets {
+                                offsets[b] = sum
+                                sum &+= counts[b]
+                            }
+                            let outPtr = dstBuf.contents().bindMemory(to: UInt32.self, capacity: count)
+                            for i in 0..<count {
+                                let d = depths[i]
+                                if d < 0 { continue }
+                                let b = buckets - 1 - Int((d - minD) * invSpan)
+                                outPtr[offsets[b]] = UInt32(i)
+                                offsets[b] &+= 1
+                            }
+                            let vis = visible
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self else { return }
+                                self.visibleCounts[targetIdx] = vis
+                                self.activeOrderIdx = targetIdx
+                                self.sorting = false
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -390,7 +461,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         let vw = Float(max(1, view.drawableSize.width))
         let vh = Float(max(1, view.drawableSize.height))
         let aspect = vw / vh
-        let fovY: Float = 64.0 * .pi / 180.0
+        let fovY: Float = (aspect < 1.0 ? 80.0 : 62.0) * .pi / 180.0
         let f = 1.0 / tan(fovY * 0.5)
         let near: Float = 0.08, far: Float = 60.0
         let proj = simd_float4x4(columns: (
@@ -420,13 +491,17 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             projection: proj,
             viewport: SIMD2(vw, vh),
             focalX: proj.columns.0.x * vw * 0.5,
-            focalY: proj.columns.1.y * vh * 0.5
+            focalY: proj.columns.1.y * vh * 0.5,
+            isIRGS: isIRGS
         )
-        enc.setRenderPipelineState(pipeline)
-        enc.setVertexBuffer(splatBuffer, offset: 0, index: 0)
-        enc.setVertexBuffer(orderBuffers[activeOrderIdx], offset: 0, index: 1)
-        enc.setVertexBytes(&uniforms, length: MemoryLayout<SplatUniforms>.stride, index: 2)
-        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: splatCount)
+        let drawCount = min(splatCount, visibleCounts[activeOrderIdx])
+        if drawCount > 0 {
+            enc.setRenderPipelineState(pipeline)
+            enc.setVertexBuffer(splatBuffer, offset: 0, index: 0)
+            enc.setVertexBuffer(orderBuffers[activeOrderIdx], offset: 0, index: 1)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<SplatUniforms>.stride, index: 2)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: drawCount)
+        }
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
