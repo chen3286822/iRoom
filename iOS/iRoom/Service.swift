@@ -50,9 +50,15 @@ struct Service {
         try await decoded(session.data(for: request("state")))
     }
 
-    func search(_ query: String) async throws -> [Hit] {
+    func example() async throws -> HomeState {
+        try await decoded(session.data(for: request("example")))
+    }
+
+    func search(_ query: String, example: Bool = false) async throws -> [Hit] {
         struct Results: Decodable { var hits: [Hit] }
-        let req = request("search", query: [URLQueryItem(name: "q", value: query)])
+        var items = [URLQueryItem(name: "q", value: query)]
+        if example { items.append(URLQueryItem(name: "example", value: "1")) }
+        let req = request("search", query: items)
         let result: Results = try await decoded(session.data(for: req))
         return result.hits
     }
@@ -99,6 +105,7 @@ extension Encodable {
 @MainActor
 final class Household: ObservableObject {
     @Published private(set) var state: HomeState?
+    @Published private(set) var example: HomeState?
     @Published private(set) var models: [String: URL] = [:]
     @Published var pending: [ScannedRoom] = []
     private(set) var service: Service?
@@ -113,6 +120,7 @@ final class Household: ObservableObject {
     func unpair() {
         for url in models.values { try? FileManager.default.removeItem(at: url) }
         models = [:]
+        example = nil
         service = nil
         state = nil
     }
@@ -121,6 +129,11 @@ final class Household: ObservableObject {
         guard let service else { return }
         let data = try await service.state()
         if data.revision >= state?.revision ?? 0 { state = data }
+    }
+
+    func loadExample() async throws {
+        guard let service, example == nil else { return }
+        example = try await service.example()
     }
 
     func loadModels(_ rooms: [Room]) async throws {

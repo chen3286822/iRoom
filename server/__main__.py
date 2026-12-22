@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .ai import Assistant
+from .example import example_state
 from .scene import require, search
 from .store import Conflict, Store
 
@@ -94,8 +95,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             if action == "state":
                 return self.respond(store.read())
+            if action == "example":
+                return self.respond(example_state())
             if action == "search":
-                return self.respond({"hits": search(store.read(), params.get("q", [""])[0][:160])})
+                use_example = params.get("example", ["0"])[0] == "1"
+                target_state = example_state() if use_example else store.read()
+                return self.respond({"hits": search(target_state, params.get("q", [""])[0][:160])})
             if action.startswith("media/"):
                 return self.file(store.media(action[6:]))
             return self.respond({"error": "不存在"}, 404)

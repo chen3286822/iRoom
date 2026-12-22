@@ -227,6 +227,62 @@ class Workflow(unittest.TestCase):
             self.assertEqual(sorted(pool.map(insert, range(4))), [200, 409, 409, 409])
         self.assertEqual(len(self.call("state")["rooms"]), 1)
 
+    def test_compose_and_detach(self):
+        a = sample("living", "客厅")
+        b = sample("hall", "走廊")
+        s = self.call("rooms", dict(revision=0, rooms=[a]))
+        s = self.call("rooms", dict(revision=s["revision"], rooms=[b]))
+        # 重叠摆放应被拒绝。
+        self.call("compose", dict(revision=s["revision"], baseId="living", otherId="hall",
+                                  offset=dict(x=0.5, z=0, yaw=0)), 400)
+        # 自由摆放（不重叠）应合并扫描组并对齐地面高度。
+        s = self.call("compose", dict(revision=s["revision"], baseId="living", otherId="hall",
+                                      offset=dict(x=6.0, z=0, yaw=0)))
+        self.assertEqual(s["rooms"][0]["group"], s["rooms"][1]["group"])
+        self.assertAlmostEqual(s["rooms"][1]["polygon"][0]["x"], 6.0, places=5)
+        # 移出当前组后重新通过门洞面对面拼合（无需 AI）。
+        s = self.call("detach", dict(revision=s["revision"], roomId="hall"))
+        self.assertNotEqual(s["rooms"][0]["group"], s["rooms"][1]["group"])
+        # 单独一间房不能再移出。
+        self.call("detach", dict(revision=s["revision"], roomId="hall"), 400)
+        s = self.call("compose", dict(revision=s["revision"], baseId="living", otherId="hall",
+                                      basePortalId="livingDoor", otherPortalId="hallDoor"))
+        self.assertEqual(s["rooms"][0]["group"], s["rooms"][1]["group"])
+
+    def test_example_home_and_search(self):
+        from server.geometry import _Box, _CLEARANCE, _Layout, _overlap, _polygon, _pose, _size
+        from server.scene import validate_rooms
+        # 空库时真实 state 保持为空，不受示例数据污染。
+        self.assertEqual(self.call("state")["rooms"], [])
+        self.assertEqual(self.call("search?q=" + quote("护照"))["hits"], [])
+        ex = self.call("example")
+        self.assertTrue(ex["isExample"])
+        names = {r["name"] for r in ex["rooms"]}
+        self.assertEqual(names, {"开放式客厅", "厨房", "客厅卫生间", "次卧", "书房", "主卧", "主卫"})
+        self.assertEqual(len({r["group"] for r in ex["rooms"]}), 1)
+        validate_rooms(ex["rooms"], lambda *_: None, [])
+        for i in range(len(ex["rooms"])):
+            for j in range(i + 1, len(ex["rooms"])):
+                self.assertFalse(_overlap(_polygon(ex["rooms"][i]), _polygon(ex["rooms"][j])))
+        for r in ex["rooms"]:
+            layout = _Layout(r)
+            for d in [s for s in r["surfaces"] if s["kind"] in ("door", "opening")]:
+                p, _, yaw = _pose(d["pose"])
+                w, _, dep = _size(d, True)
+                zone = _Box(p, yaw, w + 0.1, dep + 2 * _CLEARANCE[d["kind"]])
+                for f in r["furniture"]:
+                    self.assertFalse(layout.original[f["id"]].overlaps(zone))
+            for i in range(len(r["furniture"])):
+                for j in range(i + 1, len(r["furniture"])):
+                    a, b = r["furniture"][i], r["furniture"][j]
+                    self.assertFalse(layout.original[a["id"]].overlaps(layout.original[b["id"]]))
+        # 示例寻物可查到抽屉、书柜、冰箱与浴室柜内的物品。
+        for word in ("护照", "房产证", "遥控器", "吹风机", "洗衣液", "生抽"):
+            hits = self.call("search?example=1&q=" + quote(word))["hits"]
+            self.assertTrue(hits, f"Missing example search hit for {word}")
+        # 真实库仍为空。
+        self.assertEqual(self.call("state")["rooms"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

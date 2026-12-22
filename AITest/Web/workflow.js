@@ -39,10 +39,11 @@ async function test() {
   assert(get("pair-error").textContent && get("desk").hidden, "Pairing error");
   get("code").value = "testOnly";
   await submit(get("pair"));
-  assert(!get("empty").hidden, "Initial empty state");
+  assert(!get("desk").hidden && get("ai").textContent.includes("示例预览"), "Initial example home shown when empty");
   rpc("seed");
-  get("retry").onclick();
+  get("refresh").onclick();
   await wait();
+  assert(!get("ai").textContent.includes("示例预览"), "Example auto-hidden once own home exists");
   assert(labels.includes("书桌") && !labels.includes("卧室"), "Separate groups");
   click(get("view-options"), "俯视");
   await wait();

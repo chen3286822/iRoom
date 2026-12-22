@@ -236,3 +236,50 @@ dialog .entry .icon { margin-top: 2px }
   #compare { bottom: 43px; left: 44% }
   .legend { gap: 8px }
 }
+#viewport.walking #scene { cursor: crosshair }
+#viewport.walking #scene:active { cursor: grabbing }
+#walk-hud {
+  position: absolute; inset: auto 14px 38px 14px; z-index: 2;
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
+  pointer-events: none;
+}
+#walk-hud > * { pointer-events: auto }
+.walk-pad {
+  display: grid; grid-template-columns: repeat(3, 34px); grid-template-rows: repeat(2, 34px);
+  gap: 4px; padding: 6px; border-radius: 14px;
+  background: #fffefae8; border: 1px solid var(--line); box-shadow: 0 4px 12px #20453818;
+}
+.walk-pad button {
+  padding: 0; width: 34px; height: 34px; border-radius: 9px; font-size: 13px;
+  font-weight: 650; border: 1px solid #d7e0d7; background: #f8faf6;
+  user-select: none; touch-action: none;
+}
+.walk-pad button:active { background: var(--pine); color: #fff; border-color: var(--pine) }
+.walk-bar {
+  display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px;
+  max-width: min(70%, 420px);
+}
+.walk-pill {
+  padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: #fffefae8; border: 1px solid var(--line); box-shadow: 0 2px 8px #20453812;
+}
+.walk-pill[aria-pressed=true] { background: var(--pine); color: #fff; border-color: var(--pine) }
+.walk-room-badge {
+  position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 2;
+  padding: 5px 13px; border-radius: 999px; font-size: 12px; font-weight: 650;
+  background: #20594ce8; color: #fff; pointer-events: none;
+  box-shadow: 0 4px 12px #20594c26; white-space: nowrap;
+}
+#compose-canvas {
+  width: 100%; height: 240px; border-radius: 12px; border: 1px solid var(--line);
+  background: #f2f5ee; touch-action: none; cursor: grab; display: block;
+}
+#compose-canvas:active { cursor: grabbing }
+.compose-status { font-size: 12px; font-weight: 600; padding: 6px 10px; border-radius: 8px }
+.compose-status.ok { background: var(--mist); color: var(--pine) }
+.compose-status.bad { background: #fbebe7; color: var(--red) }
+@media (max-width: 780px) {
+  .walk-room-badge { top: 58px }
+  #walk-hud { bottom: 34px; left: 10px; right: 10px }
+}
+

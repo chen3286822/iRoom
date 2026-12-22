@@ -82,6 +82,7 @@ struct SearchView: View {
     @State private var query = ""
     @State private var hits: [Hit]?
     @State private var busy = false
+    var useExample: Bool = false
     let locate: (Hit) -> Void
 
     var body: some View {
@@ -118,7 +119,7 @@ struct SearchView: View {
                     }
                 }
             }
-            .navigationTitle("在家里找")
+            .navigationTitle(useExample ? "在示例家庭找" : "在家里找")
             .toolbar { Button("关闭") { dismiss() } }
             .notice($speech.message)
             .onDisappear { speech.stop() }
@@ -131,8 +132,8 @@ struct SearchView: View {
         Task {
             defer { busy = false }
             do {
-                try await house.refresh()
-                hits = try await service.search(query)
+                if !useExample { try await house.refresh() }
+                hits = try await service.search(query, example: useExample)
             } catch { speech.message = error.localizedDescription }
         }
     }

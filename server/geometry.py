@@ -935,3 +935,87 @@ def split(room, a, b, name_a, name_b):
         structure=room.get("structure"),
     )
     return room_a, room_b
+
+
+def _room_floor(room):
+    surfaces = _objects(room, "surfaces")
+    levels = sorted(_pose(s.get("pose"))[1] - _size(s, True)[1] / 2
+                    for s in surfaces if s.get("kind") == "wall")
+    if levels:
+        return levels[len(levels) // 2]
+    openings = [_pose(s.get("pose"))[1] - _size(s, True)[1] / 2
+                for s in surfaces if s.get("kind") in ("door", "opening")]
+    if openings:
+        return min(openings)
+    furn = [_pose(f.get("pose"))[1] - _size(f)[1] / 2 for f in _objects(room, "furniture")]
+    return min(furn) if furn else 0.0
+
+
+def _portal_from_surface(room, poly, surface_id):
+    matches = [s for s in _objects(room, "surfaces") if s.get("id") == surface_id]
+    if len(matches) != 1:
+        raise ValueError("所选门洞不存在")
+    surface = matches[0]
+    kind = surface.get("kind")
+    if kind not in ("door", "opening"):
+        raise ValueError("请选择门或开口作为拼合连接口")
+    p, y, yaw = _pose(surface.get("pose"))
+    w, h, _ = _size(surface, True)
+    axis = _rotate((1, 0), yaw)
+    a, b = min(_edges(poly), key=lambda e: _distance(p, *e))
+    tangent = _unit(_sub(b, a))
+    inward = _normal(tangent)
+    center = _sub(p, _mul(inward, _dot(_sub(p, a), inward))) if _distance(p, a, b) <= 0.15 else p
+    return _Portal(kind, center, inward, axis, w, h, _room_floor(room))
+
+
+def compose(rooms, base_id, other_id, offset=None, portal_pair=None):
+    """将 other 所在扫描组通过手动位姿变换或指定门洞对齐并入 base 所在组，不依赖外部 AI。"""
+    if not isinstance(rooms, list) or not all(isinstance(r, dict) for r in rooms):
+        raise ValueError("房间列表无效")
+    if (offset is None) == (portal_pair is None):
+        raise ValueError("请指定自由摆放偏移或一对门洞连接口")
+
+    def group_info(room_id):
+        matches = [r for r in rooms if r.get("id") == room_id]
+        if len(matches) != 1 or not matches[0].get("group"):
+            raise ValueError("房间不存在或扫描组无效")
+        room = matches[0]
+        poly = _polygon(room)
+        siblings = [_polygon(r) for r in rooms if r is not room and r.get("group") == room["group"]]
+        return room, room["group"], poly, [poly, *siblings]
+
+    base_room, base_group, base_poly, fixed = group_info(base_id)
+    other_room, other_group, other_poly, moving = group_info(other_id)
+    if base_group == other_group:
+        raise ValueError("两间房已在同一扫描组中")
+
+    dy = _room_floor(base_room) - _room_floor(other_room)
+    if portal_pair is not None:
+        if not isinstance(portal_pair, (list, tuple)) or len(portal_pair) != 2:
+            raise ValueError("门洞参数无效")
+        a = _portal_from_surface(base_room, base_poly, portal_pair[0])
+        b = _portal_from_surface(other_room, other_poly, portal_pair[1])
+        yaw = math.atan2(-_cross(a.inward, b.inward), -_dot(a.inward, b.inward))
+        transform = _Transform(b.center, a.center, yaw, dy)
+        overlap_msg = "对齐后两个扫描组存在重叠，请选择其他门洞或改用自由摆放"
+    else:
+        if not isinstance(offset, dict):
+            raise ValueError("偏移参数无效")
+        dx = _number(offset.get("x", 0))
+        dz = _number(offset.get("z", 0))
+        yaw = _angle(_number(offset.get("yaw", 0)))
+        transform = _Transform((0.0, 0.0), (dx, dz), yaw, dy)
+        overlap_msg = "调整后房间与现有扫描组重叠，请移动到不重叠的位置"
+
+    for poly in moving:
+        projected = [transform.point(p) for p in poly]
+        if any(_overlap(projected, target) for target in fixed):
+            raise ValueError(overlap_msg)
+
+    output = copy.deepcopy(rooms)
+    for room in output:
+        if room.get("group") == other_group:
+            transform.apply(room, base_group)
+    return output
+

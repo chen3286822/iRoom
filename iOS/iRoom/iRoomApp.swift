@@ -91,9 +91,15 @@ struct HomeView: View {
     @State private var roomID: String?
     @State private var selected: String?
     @State private var editor: Editor?
+    @AppStorage("showExampleWhenHasHome") private var showExampleWhenHasHome = false
+    @AppStorage("hideExampleWhenEmpty") private var hideExampleWhenEmpty = false
+    @State private var settings = false
+    @State private var exampleFurniture: (room: Room, furniture: Furniture)?
     @State private var scanning = false
     @State private var searching = false
     @State private var stitching = false
+    @State private var composing = false
+    @State private var walking = false
     @State private var splitting = false
     @State private var layout = false
     @State private var whole = false
@@ -101,13 +107,25 @@ struct HomeView: View {
     @State private var displayMode: RoomDisplayMode = .wireframe
     @State private var error: String?
 
-    private var room: Room? { home.rooms.first { $0.id == roomID } ?? home.rooms.first }
+    private var isShowingExample: Bool {
+        home.rooms.isEmpty ? !hideExampleWhenEmpty : showExampleWhenHasHome
+    }
+    private var activeHome: HomeState {
+        if isShowingExample, let ex = house.example { return ex }
+        return home
+    }
+    private var room: Room? { activeHome.rooms.first { $0.id == roomID } ?? activeHome.rooms.first }
+    private var groupCount: Int { Set(activeHome.rooms.map(\.group)).count }
+    private var groupRooms: [Room] {
+        guard let room else { return [] }
+        return activeHome.rooms.filter { $0.group == room.group }
+    }
     private var visible: [Room] {
         guard let room else { return [] }
-        return whole ? home.rooms.filter { $0.group == room.group } : [room]
+        return whole ? activeHome.rooms.filter { $0.group == room.group } : [room]
     }
     private var splitHintCount: Int {
-        guard let room, !whole else { return 0 }
+        guard !isShowingExample, let room, !whole else { return 0 }
         return SplitGeometry.autoSuggestions(for: room).count
     }
 
@@ -129,9 +147,45 @@ struct HomeView: View {
                             sync()
                         }.disabled(uploading)
                     }
+                    if isShowingExample {
+                        Button { settings = true } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles")
+                                    .foregroundStyle(.orange)
+                                Text("示例家庭（只读预览 · 三室两卫一厨一书房）")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text("设置")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+                        }
+                    }
                     if let room {
                         roomPicker(room)
                         previewCard(room)
+                        if !isShowingExample && groupCount > 1 {
+                            Button { composing = true } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "house.lodge")
+                                        .foregroundStyle(.tint)
+                                    Text("有 \(groupCount) 组独立扫描的房间，点此拼合为完整家庭")
+                                        .font(.footnote.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(.background, in: RoundedRectangle(cornerRadius: 14))
+                            }
+                        }
                         if splitHintCount > 0 {
                             Button { splitting = true } label: {
                                 HStack(spacing: 8) {
@@ -155,6 +209,9 @@ struct HomeView: View {
                             Spacer()
                         }
                         furnitureList
+                    } else if isShowingExample {
+                        ProgressView("正在加载示例家庭…")
+                            .frame(maxWidth: .infinity, minHeight: 240)
                     } else {
                         ContentUnavailableView("还没有房间", systemImage: "viewfinder",
                                                description: Text("从一间房开始，沿墙缓慢移动手机。"))
@@ -163,25 +220,45 @@ struct HomeView: View {
                             Label("扫描房间", systemImage: "viewfinder").frame(maxWidth: .infinity)
                         }.buttonStyle(.borderedProminent).controlSize(.large)
                             .disabled(!house.pending.isEmpty || uploading)
+                        Button("浏览示例家庭") {
+                            hideExampleWhenEmpty = false
+                            whole = true
+                        }
+                        .frame(maxWidth: .infinity)
                     }
                 }.padding()
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(home.home)
+            .navigationTitle(activeHome.home)
             .toolbar {
                 Menu {
                     Button("刷新数据", systemImage: "arrow.clockwise") { Task { await refresh() } }
                     Button("扫描新房间", systemImage: "plus.viewfinder") { scanning = true }
                         .disabled(!house.pending.isEmpty || uploading)
+                    Button("第一人称漫游", systemImage: "figure.walk") { walking = true }
+                        .disabled(room == nil)
+                    Button("拼合完整家庭", systemImage: "square.grid.2x2") { composing = true }
+                        .disabled(isShowingExample || room == nil || (groupCount < 2 && groupRooms.count < 2))
                     Button("拆分房间", systemImage: "scissors") { splitting = true }
-                        .disabled(room == nil || whole)
+                        .disabled(isShowingExample || room == nil || whole)
                     Button("AI 拼合房间", systemImage: "square.on.square") { stitching = true }
-                        .disabled(Set(home.rooms.map(\.group)).count < 2)
+                        .disabled(isShowingExample || groupCount < 2)
+                    Divider()
+                    Button("设置", systemImage: "gearshape") { settings = true }
                     Button("断开配对", systemImage: "wifi.slash", role: .destructive) { house.unpair() }
                         .disabled(!house.pending.isEmpty || uploading)
                 } label: { Image(systemName: "ellipsis.circle") }
             }
             .refreshable { await refresh() }
+            .task(id: isShowingExample) {
+                guard isShowingExample else { return }
+                do {
+                    try await house.loadExample()
+                    whole = true
+                } catch {
+                    if !Task.isCancelled { self.error = error.localizedDescription }
+                }
+            }
             .task(id: visible.flatMap(\.furniture).compactMap(\.model)) {
                 do { try await house.loadModels(visible) }
                 catch { if !Task.isCancelled { self.error = error.localizedDescription } }
@@ -192,14 +269,54 @@ struct HomeView: View {
                     sync()
                 }
             }
+            .fullScreenCover(isPresented: $walking) {
+                if let room {
+                    WalkthroughView(rooms: groupRooms, initialRoom: room)
+                }
+            }
             .sheet(item: $editor) { item in
                 FurnitureEditor(room: item.room, id: item.id, revision: item.revision)
             }
             .sheet(isPresented: $searching) {
-                SearchView { hit in
+                SearchView(useExample: isShowingExample) { hit in
                     whole = false
                     roomID = hit.roomId
                     selected = hit.furnitureId
+                }
+            }
+            .sheet(isPresented: $settings) {
+                HomeSettingsSheet(
+                    hasRealHome: !home.rooms.isEmpty,
+                    showExample: Binding(
+                        get: { isShowingExample },
+                        set: { value in
+                            if home.rooms.isEmpty {
+                                hideExampleWhenEmpty = !value
+                            } else {
+                                showExampleWhenHasHome = value
+                            }
+                            if value { whole = true }
+                            roomID = nil
+                            selected = nil
+                        }
+                    )
+                )
+            }
+            .sheet(isPresented: Binding(
+                get: { exampleFurniture != nil },
+                set: { if !$0 { exampleFurniture = nil } }
+            )) {
+                if let pair = exampleFurniture {
+                    ExampleFurnitureSheet(room: pair.room, furniture: pair.furniture)
+                }
+            }
+            .sheet(isPresented: $composing) {
+                if let room {
+                    ComposeHomeView(home: home, baseRoom: room) { id in
+                        roomID = id
+                        whole = true
+                        selected = nil
+                    }
                 }
             }
             .sheet(isPresented: $stitching) {
@@ -228,8 +345,8 @@ struct HomeView: View {
     private func previewCard(_ room: Room) -> some View {
         ZStack(alignment: .top) {
             Group {
-                // 让布局、扫描、拆分和家具重建独占 RealityKit 渲染窗口。
-                if layout || scanning || editor != nil || splitting {
+                // 让布局、扫描、拆分、漫游和家具重建独占 RealityKit 渲染窗口。
+                if layout || scanning || walking || editor != nil || splitting {
                     Color(uiColor: SceneContent.background)
                 } else if displayMode == .floorplan {
                     FloorplanView(rooms: visible, selected: $selected, hasTopControls: true)
@@ -240,7 +357,7 @@ struct HomeView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 // 显示模式切换胶囊
                 HStack(spacing: 2) {
                     ForEach(RoomDisplayMode.allCases) { mode in
@@ -265,18 +382,30 @@ struct HomeView: View {
 
                 Spacer()
 
+                // 第一人称漫游入口
+                Button { walking = true } label: {
+                    Label("漫游", systemImage: "figure.walk")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: SceneContent.ink))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color(uiColor: SceneContent.ink).opacity(0.16)))
+                }
+                .buttonStyle(.plain)
+
                 // 移到预览卡片内的「优化摆放」入口
                 Button { layout = true } label: {
                     Label("优化摆放", systemImage: "sparkles")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(whole ? Color.secondary : Color.accentColor)
-                        .padding(.horizontal, 12)
+                        .foregroundStyle((whole || isShowingExample) ? Color.secondary : Color.accentColor)
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 8)
                         .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(whole ? Color.secondary.opacity(0.15) : Color.accentColor.opacity(0.32)))
+                        .overlay(Capsule().stroke((whole || isShowingExample) ? Color.secondary.opacity(0.15) : Color.accentColor.opacity(0.32)))
                 }
                 .buttonStyle(.plain)
-                .disabled(whole)
+                .disabled(whole || isShowingExample)
             }
             .padding(10)
         }
@@ -288,12 +417,12 @@ struct HomeView: View {
         HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(home.rooms) { r in
+                    ForEach(activeHome.rooms) { r in
                         Button(r.name) { roomID = r.id; whole = false; selected = nil }
                             .buttonStyle(.bordered).buttonBorderShape(.capsule)
                             .tint(current.id == r.id && !whole ? Color.accentColor : Color.secondary)
                     }
-                    if home.rooms.filter({ $0.group == current.group }).count > 1 {
+                    if activeHome.rooms.filter({ $0.group == current.group }).count > 1 {
                         Button("整组查看") { whole = true; selected = nil }
                             .buttonStyle(.bordered).buttonBorderShape(.capsule)
                             .tint(whole ? Color.accentColor : Color.secondary)
@@ -331,7 +460,11 @@ struct HomeView: View {
                                 Spacer()
                             }
                         }
-                        Button("管理") { editor = Editor(id: f.id, room: r, revision: home.revision) }
+                        if isShowingExample {
+                            Button("查看") { exampleFurniture = (r, f) }
+                        } else {
+                            Button("管理") { editor = Editor(id: f.id, room: r, revision: home.revision) }
+                        }
                     }.padding().background(.background, in: RoundedRectangle(cornerRadius: 15))
                     .overlay(RoundedRectangle(cornerRadius: 15).stroke(selected == f.id ? Color.teal : .clear))
                 }
@@ -350,10 +483,95 @@ struct HomeView: View {
             defer { uploading = false }
             do {
                 try await house.syncScan()
+                showExampleWhenHasHome = false
                 roomID = first
                 selected = nil
                 whole = false
             } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct HomeSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let hasRealHome: Bool
+    @Binding var showExample: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("示例家庭") {
+                    Toggle("显示示例家庭（三室两卫一厨一书房）", isOn: $showExample)
+                    Text(hasRealHome
+                         ? "检测到已录入自己的家庭，示例家庭默认隐藏。开启后可浏览、寻物和第一人称漫游 7 房间示例，关闭即返回我的家。"
+                         : "当前尚未录入自己的房间，默认展示 7 房间典型家庭示例（只读预览）。上传自己的房间后将自动隐藏。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("包含内容") {
+                    Text("开放式客厅、厨房、客厅卫生间、次卧、书房、主卧、主卫（主卧内），含 36 件家具电器及 113 件抽屉柜内常见物品。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct ExampleFurnitureSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let room: Room
+    let furniture: Furniture
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("基本信息") {
+                    LabeledContent("所属房间", value: room.name)
+                    LabeledContent("尺寸", value: String(format: "%.2f × %.2f × %.2f m", furniture.size.width, furniture.size.depth, furniture.size.height))
+                    if !furniture.aliases.isEmpty {
+                        LabeledContent("别名", value: furniture.aliases.joined(separator: "、"))
+                    }
+                    if !furniture.attributes.isEmpty {
+                        LabeledContent("属性", value: furniture.attributes.joined(separator: "、"))
+                    }
+                    LabeledContent("可移动", value: furniture.movable ? "是" : "固定")
+                }
+                if furniture.containers.isEmpty {
+                    Section("容器与物品") {
+                        Text("暂无录入柜内物品").foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(furniture.containers) { c in
+                        Section("\(c.name)（\(c.items.count)）") {
+                            ForEach(c.items) { item in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name).font(.body)
+                                    if !item.aliases.isEmpty {
+                                        Text(item.aliases.joined(separator: "、"))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(furniture.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
         }
     }
 }

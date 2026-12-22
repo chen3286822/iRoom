@@ -159,6 +159,31 @@ class Store:
             for p in plans:
                 if p["roomId"] in moved:
                     p["archived"] = True
+        elif action == "compose":
+            group = by_id(rooms, data["otherId"])["group"]
+            moved = {r["id"] for r in rooms if r["group"] == group}
+            require(by_id(rooms, data["baseId"])["group"] != group, "已在同一坐标系")
+            portal_pair = None
+            if data.get("basePortalId") or data.get("otherPortalId"):
+                portal_pair = (identifier(data["basePortalId"]), identifier(data["otherPortalId"]))
+            offset = data.get("offset") if portal_pair is None else None
+            merged = geometry.compose(deepcopy(rooms), data["baseId"], data["otherId"],
+                                      offset=offset, portal_pair=portal_pair)
+            validate_rooms(merged, self.media, rooms)
+            state["rooms"] = merged
+            for p in plans:
+                if p["roomId"] in moved:
+                    p["archived"] = True
+        elif action == "detach":
+            target = by_id(rooms, data["roomId"])
+            same_group = [r for r in rooms if r["group"] == target["group"]]
+            require(len(same_group) > 1, "该房间已在独立扫描组中")
+            existing = {r["group"] for r in rooms}
+            new_group = uuid.uuid4().hex
+            while new_group in existing:
+                new_group = uuid.uuid4().hex
+            target["group"] = new_group
         else:
             raise ValueError("未知操作")
         return self.save(state)
+

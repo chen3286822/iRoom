@@ -6,10 +6,19 @@
   const scene = makeScene($("scene"), (r, f) => {
     if (f) chooseFurniture(r, f);
     else if (r !== room) chooseRoom(r);
+  }, cur => {
+    if (viewMode === "walk" && cur && cur !== walkRoom) {
+      walkRoom = cur;
+      renderWalkHud();
+      updateStageFoot();
+    }
   });
-  let code, state, room, furniture, hitId, preview;
-  let tab = "标签", combined = true, overhead = false, showChange = true;
+  let code, state, realState, exampleState, room, furniture, hitId, preview, walkRoom;
+  let showExampleWhenHasHome = false, hideExampleWhenEmpty = false;
+  let tab = "标签", combined = true, overhead = false, viewMode = "orbit", showChange = true;
   let busy = false, toastTimer, photoURL;
+  const isExampleMode = () => !!state?.isExample;
+  const hasRealHome = () => !!realState?.rooms?.length;
   const group = () => state.rooms.filter(r => r.group === room.group);
   const groupNo = r => [...new Set(state.rooms.map(x => x.group))].indexOf(r.group) + 1;
   const byId = (rows, id) => rows.find(row => row.id === id);
@@ -179,20 +188,60 @@
       busy = false;
     }
   }
+  async function loadExample() {
+    if (!exampleState) exampleState = await api("example");
+    return exampleState;
+  }
+  async function resolveAndAccept(next, focusPlan = false) {
+    const hadReal = hasRealHome();
+    realState = next;
+    if (!hadReal && next.rooms.length > 0) {
+      showExampleWhenHasHome = false;
+    }
+    const wantExample = next.rooms.length === 0 ? !hideExampleWhenEmpty : showExampleWhenHasHome;
+    if (wantExample) {
+      const ex = await loadExample();
+      accept({ ...ex, ai: next.ai, provider: next.provider }, false);
+    } else {
+      accept(next, focusPlan);
+    }
+  }
   async function refresh() {
-    accept(await api("state"));
+    await resolveAndAccept(await api("state"));
     toast("已同步最新空间数据");
+  }
+  function openSettings() {
+    const real = hasRealHome();
+    const toggleBox = checkbox(real ? showExampleWhenHasHome : !hideExampleWhenEmpty);
+    const desc = real
+      ? "检测到已录入自己的家庭，示例家庭默认隐藏。勾选后可临时浏览和漫游 7 房间示例，取消勾选即返回我的家。"
+      : "当前尚未录入自己的房间，默认展示 7 房间典型家庭示例（只读预览）。录入真实房间后示例将自动隐藏。";
+    editor("设置", [
+      div("stack tight",
+        el("h4", "", "示例家庭"),
+        check(toggleBox, "显示示例家庭（三室两卫一厨一书房）"),
+        note(desc))
+    ], "保存设置", async () => {
+      if (real) showExampleWhenHasHome = toggleBox.checked;
+      else hideExampleWhenEmpty = !toggleBox.checked;
+      await resolveAndAccept(realState);
+      toast(toggleBox.checked ? "已切换到示例家庭（只读预览）" : (real ? "已返回我的家" : "已隐藏示例家庭"));
+    });
   }
   function disconnect(reason = "") {
     close();
-    code = state = room = furniture = preview = hitId = null;
+    code = state = realState = exampleState = room = furniture = preview = hitId = walkRoom = null;
+    showExampleWhenHasHome = hideExampleWhenEmpty = false;
     tab = "标签";
     combined = true;
     overhead = false;
+    viewMode = "orbit";
     scene.clear();
-    for (const id of ["rail", "stage-head", "view-options", "compare", "zoom", "stage-foot", "inspector", "ai", "toast"]) {
+    for (const id of ["rail", "stage-head", "view-options", "compare", "zoom", "walk-hud", "stage-foot", "inspector", "ai", "toast"]) {
       $(id).replaceChildren();
     }
+    $("walk-hud").hidden = true;
+    if ($("viewport").classList.remove) $("viewport").classList.remove("walking");
     $("toast").hidden = $("account").hidden = $("search").hidden = $("desk").hidden = $("empty").hidden = true;
     $("welcome").hidden = $("pair").hidden = $("network").hidden = false;
     $("code").value = $("query").value = "";
@@ -213,16 +262,23 @@
       code = required($("code"));
       const data = await api("state");
       $("code").value = "";
-      accept(data);
+      await resolveAndAccept(data);
     }, null, $("pair-error"));
   };
   $("refresh").onclick = $("retry").onclick = () => perform(refresh);
+  $("settings").onclick = () => openSettings();
+  $("open-example").onclick = () => perform(async () => {
+    hideExampleWhenEmpty = false;
+    showExampleWhenHasHome = true;
+    await resolveAndAccept(realState);
+  });
   $("logout").onclick = () => disconnect();
 
   function accept(next, focusPlan = false) {
     close();
     const previous = room;
     state = next;
+    if (!next.isExample) realState = next;
     room = byId(state.rooms, room?.id) || state.rooms[0];
     furniture = room && (byId(room.furniture, furniture?.id) || room.furniture[0]);
     preview = focusPlan && state.layouts.find(p => p.roomId === room?.id && !p.archived);
@@ -231,9 +287,9 @@
     if (room?.id !== previous?.id || room?.group !== previous?.group) scene.fit();
     $("home").textContent = state.home + " / " + state.floor;
     $("account").hidden = $("search").hidden = false;
-    $("ai").textContent = state.ai ? "AI 可选" : "AI 未配置";
-    $("ai").title = state.ai ? state.provider || "每次调用需授权" : aiOff;
-    $("ai").className = state.ai ? "badge" : "badge neutral";
+    $("ai").textContent = state.isExample ? "示例预览 · 只读" : (state.ai ? "AI 可选" : "AI 未配置");
+    $("ai").title = state.isExample ? "示例家庭仅供浏览与漫游，可在设置中关闭" : (state.ai ? state.provider || "每次调用需授权" : aiOff);
+    $("ai").className = state.isExample ? "badge warm" : (state.ai ? "badge" : "badge neutral");
     $("pair").hidden = $("network").hidden = true;
     $("welcome").hidden = $("empty").hidden = !!room;
     $("desk").hidden = !room;
@@ -245,12 +301,16 @@
     }
   }
   async function save(route, payload, message) {
+    if (isExampleMode()) throw Error("示例家庭仅供预览与漫游，无法修改。");
     const next = await api(route, { revision: state.revision, ...payload });
-    if (route === "stitch") {
+    if (route === "stitch" || route === "compose") {
       combined = true;
       scene.fit();
+    } else if (route === "detach") {
+      combined = false;
+      scene.fit();
     }
-    accept(next, route === "suggest" || route === "layout");
+    await resolveAndAccept(next, route === "suggest" || route === "layout");
     toast(message);
   }
   function editRoom(change, message) {
@@ -263,6 +323,10 @@
     room = next;
     furniture = room.furniture[0];
     hitId = preview = null;
+    if (viewMode === "walk") {
+      walkRoom = next;
+      scene.teleport(next);
+    }
     render();
   }
   function chooseFurniture(nextRoom, next, match) {
@@ -287,7 +351,8 @@
     event.preventDefault();
     perform(async () => {
       const query = required($("query"));
-      const { hits } = await api("search?q=" + encodeURIComponent(query));
+      const suffix = isExampleMode() ? "&example=1" : "";
+      const { hits } = await api("search?q=" + encodeURIComponent(query) + suffix);
       const list = div("stack tight");
       for (const hit of hits) {
         list.append(button(hit.path, () => {
@@ -330,38 +395,113 @@
       if (a.right > b.right) list.scrollLeft += a.right - b.right;
     }
   }
+  function renderWalkHud() {
+    const hud = $("walk-hud");
+    const isWalk = viewMode === "walk";
+    hud.hidden = !isWalk;
+    if ($("viewport").classList.remove) {
+      if (isWalk) $("viewport").classList.add("walking");
+      else $("viewport").classList.remove("walking");
+    }
+    if (!isWalk) {
+      hud.replaceChildren();
+      return;
+    }
+    const padButton = (text, title, f, r, t = 0) => {
+      const btn = button(text, () => {}, "");
+      btn.title = title;
+      btn.setAttribute("aria-label", title);
+      const start = event => {
+        if (event.preventDefault) event.preventDefault();
+        scene.setHoldMove(f, r, t);
+      };
+      const stop = () => scene.setHoldMove(0, 0, 0);
+      btn.addEventListener("pointerdown", start);
+      btn.addEventListener("pointerup", stop);
+      btn.addEventListener("pointercancel", stop);
+      btn.addEventListener("pointerleave", stop);
+      return btn;
+    };
+    const pad = div("walk-pad",
+      padButton("↺", "左转 (Q)", 0, 0, 1),
+      padButton("W", "前进 (W/↑)", 1, 0, 0),
+      padButton("↻", "右转 (E)", 0, 0, -1),
+      padButton("A", "向左 (A/←)", 0, -1, 0),
+      padButton("S", "后退 (S/↓)", -1, 0, 0),
+      padButton("D", "向右 (D/→)", 0, 1, 0));
+    const connected = combined ? group() : [room];
+    const current = walkRoom || scene.getWalkRoom() || room;
+    const collideBtn = toggle("防穿墙", scene.isCollisionEnabled(), () => {
+      scene.toggleCollision();
+      renderWalkHud();
+    }, "walk-pill");
+    const bar = div("walk-bar",
+      ...connected.map(r => toggle(r.name, current?.id === r.id, () => {
+        walkRoom = r;
+        scene.teleport(r);
+        renderWalkHud();
+        updateStageFoot();
+      }, "walk-pill")),
+      collideBtn);
+    hud.replaceChildren(pad, bar);
+  }
+  function updateStageFoot() {
+    if (!room) return;
+    const isWalk = viewMode === "walk";
+    $("stage-foot").replaceChildren(
+      div("legend", el("span", "", "可移动"), el("span", "fixed", "固定"),
+        el("span", "selected", preview ? "变动家具" : "已选择"), el("span", "window", "窗"), el("span", "door", "门 / 开口")),
+      meta(isWalk ? `第一人称漫游 · 拖动环视 · WASD/方向键移动 · Q/E 转向 · 点击右上小地图瞬移 · 当前：${(walkRoom || room).name}` :
+        preview ? `${preview.title} · ${showChange ? "虚线表示原位置，尚未应用" : "正在查看当前布局"}` :
+        `${overhead ? "拖动平移" : "拖动旋转 · Shift + 拖动平移"} · 滚轮缩放 · 点选家具查看详情`));
+  }
   function renderStage() {
     const connected = group();
     const visible = combined ? connected : [room];
     const count = room.furniture.reduce((n, f) => n + itemCount(f), 0);
+    const hasOtherGroups = connected.length < state.rooms.length;
+    const composeButton = button("拼合", composeHome, "", "home");
+    composeButton.disabled = !hasOtherGroups;
+    composeButton.title = hasOtherGroups ? "无需 AI，通过自由摆放或门洞对齐组成完整家庭" : "所有房间已在同一家庭坐标系";
     const stitchButton = button("拼接", stitch, "", "link");
-    stitchButton.disabled = !state.ai || connected.length === state.rooms.length;
+    stitchButton.disabled = !state.ai || !hasOtherGroups;
     stitchButton.title = !state.ai ? aiOff : stitchButton.disabled ? "暂无其他扫描组" : "选择不同扫描组的房间";
     $("stage-head").replaceChildren(
-      div("spread", el("h2", "cut grow", room.name), stitchButton, tool("房间设置与附件", "more", roomSettings)),
+      div("spread", el("h2", "cut grow", room.name), composeButton, stitchButton, tool("房间设置与附件", "more", roomSettings)),
       meta(`${area(room.polygon).toFixed(1)} m² · ${room.furniture.length} 件家具 · ${count} 件物品 · 扫描组 ${groupNo(room)}`));
-    const mode = top => { overhead = top; scene.fit(); renderStage(); };
+    const setMode = next => {
+      viewMode = next;
+      overhead = next === "top";
+      if (next === "walk") {
+        combined = true;
+        walkRoom = room;
+      }
+      scene.fit();
+      renderStage();
+    };
     const scope = all => { combined = all; scene.fit(); renderStage(); };
     $("view-options").replaceChildren(div("segment",
-      toggle("三维", !overhead, () => mode(false)), toggle("俯视", overhead, () => mode(true))));
+      toggle("三维", viewMode === "orbit", () => setMode("orbit")),
+      toggle("俯视", viewMode === "top", () => setMode("top")),
+      toggle("漫游", viewMode === "walk", () => setMode("walk"))));
     if (connected.length > 1) {
       $("view-options").append(div("segment", toggle("单间", !combined, () => scope(false)),
         toggle(`同组 ${connected.length} 间`, combined, () => scope(true))));
     }
-    $("zoom").replaceChildren(tool("放大", "plus", () => scene.magnify(1.25)),
-      tool("复位视角", "fit", scene.fit), tool("缩小", "minus", () => scene.magnify(.8)));
+    const isWalk = viewMode === "walk";
+    $("zoom").replaceChildren(
+      tool(isWalk ? "降低视角" : "放大", "plus", () => scene.magnify(1.25)),
+      tool(isWalk ? "回到房间中心" : "复位视角", "fit", scene.fit),
+      tool(isWalk ? "升高视角" : "缩小", "minus", () => scene.magnify(.8)));
     $("compare").replaceChildren();
     if (preview) {
       const compare = changed => { showChange = changed; renderStage(); };
       $("compare").append(div("segment", toggle("当前布局", !showChange, () => compare(false)),
         toggle("方案预览", showChange, () => compare(true))));
     }
-    $("stage-foot").replaceChildren(
-      div("legend", el("span", "", "可移动"), el("span", "fixed", "固定"),
-        el("span", "selected", preview ? "变动家具" : "已选择"), el("span", "window", "窗"), el("span", "door", "门 / 开口")),
-      meta(preview ? `${preview.title} · ${showChange ? "虚线表示原位置，尚未应用" : "正在查看当前布局"}` :
-        `${overhead ? "拖动平移" : "拖动旋转 · Shift + 拖动平移"} · 滚轮缩放 · 点选家具查看详情`));
-    scene.update(visible, room, preview ? null : furniture, preview && showChange ? preview.poses : null, overhead);
+    updateStageFoot();
+    scene.update(visible, room, preview ? null : furniture, preview && showChange ? preview.poses : null, overhead, viewMode);
+    renderWalkHud();
   }
   function render() {
     renderRail();
@@ -392,17 +532,232 @@
     }, event.currentTarget), "asset", "download");
   }
   function roomSettings() {
+    if (isExampleMode()) {
+      dialog("示例房间（只读）",
+        note(`「${room.name}」属于内置 7 房间典型家庭示例，仅供浏览、寻物和第一人称漫游体验，不会写入你的家庭数据。`),
+        button("打开设置管理示例显示", openSettings, "primary"));
+      return;
+    }
     const name = field(room.name);
     const assets = div("stack tight", el("h4", "", "原始扫描附件"));
     if (room.usdz) assets.append(download(room.usdz, "房间扫描 · USDZ", "usdz"));
     if (room.structure) assets.append(download(room.structure, "拼合结构 · USDZ", "usdz"));
     if (room.raw) assets.append(download(room.raw, "原始数据 · JSON", "json"));
     assets.append(meta(assets.children.length === 1 ? "暂无附件" : "原始扫描不包含后续布局调整。"));
+    const detachBtn = group().length > 1 ? button("移出当前扫描组", () => confirmAction("移出扫描组？",
+      `将「${room.name}」移到独立扫描组，便于重新拼合位置。家具和库存不受影响。`, "确认移出",
+      () => save("detach", { roomId: room.id }, "已移出扫描组")), "quiet", "link") : null;
     const remove = button("删除房间", () => confirmAction("删除房间？",
       `将删除「${room.name}」及其家具、全部库存和布局记录，无法撤销。`, "确认删除",
       () => save("delete", { roomId: room.id }, "已删除房间"), true), "quiet danger", "trash");
-    editor("房间设置", [label("房间名称", name), assets, remove], "保存名称",
+    editor("房间设置", [label("房间名称", name), assets, detachBtn, remove].filter(Boolean), "保存名称",
       () => editRoom(r => { r.name = required(name); }, "房间名称已保存"));
+  }
+
+  function composeHome() {
+    const choices = state.rooms.filter(r => r.group !== room.group);
+    if (!choices.length) return;
+    const baseGroup = group();
+    const other = el("select");
+    for (const r of choices) {
+      const option = el("option", "", `${r.name} · 扫描组 ${groupNo(r)}`);
+      option.value = r.id;
+      other.append(option);
+    }
+    let composeMode = "manual";
+    let basePortal = el("select"), otherPortal = el("select");
+    const status = div("compose-status ok", "可拖动目标房间调整位置，或点击下方按钮旋转");
+    const canvas = el("canvas");
+    canvas.id = "compose-canvas";
+    canvas.setAttribute("aria-label", "拖动画布中的虚线房间以对齐位置");
+    const ctx = canvas.getContext && canvas.getContext("2d");
+
+    const xInput = field("0", "", false);
+    const zInput = field("0", "", false);
+    const degInput = field("0", "", false);
+    [xInput, zInput, degInput].forEach(inp => { inp.type = "number"; inp.step = "any"; });
+
+    const modeManualBtn = toggle("自由摆放", true, () => setComposeMode("manual"));
+    const modePortalBtn = toggle("门洞对齐", false, () => setComposeMode("portal"));
+    const manualBox = div("stack tight", canvas,
+      div("row",
+        button("左转 90°", () => rotateAroundCenter(-Math.PI / 2), "", "rotate"),
+        button("右转 90°", () => rotateAroundCenter(Math.PI / 2), "", "rotate"),
+        button("自动靠边", placeBeside, "")),
+      div("row", label("X 偏移 / m", xInput), label("Z 偏移 / m", zInput), label("旋转 / °", degInput)),
+      status);
+    const portalBox = div("stack tight",
+      note("从当前房间与待拼合房间各选一个门或开口，服务端将自动让两扇门面对面贴合并对齐地面高度。"),
+      label(`「${room.name}」的门 / 开口`, basePortal),
+      label("待拼合房间的门 / 开口", otherPortal));
+
+    let dx = 0, dz = 0, yaw = 0, scaleInfo = { scale: 40, midX: 0, midZ: 0 }, dragInfo = null;
+    const rotatePt = (p, angle) => {
+      const c = Math.cos(angle), s = Math.sin(angle);
+      return { x: p.x * c + p.z * s, z: -p.x * s + p.z * c };
+    };
+    const transformPt = p => {
+      const r = rotatePt(p, yaw);
+      return { x: r.x + dx, z: r.z + dz };
+    };
+    const targetRooms = () => {
+      const target = byId(choices, other.value);
+      return choices.filter(r => r.group === target.group);
+    };
+    function syncInputs() {
+      xInput.value = String(number(dx));
+      zInput.value = String(number(dz));
+      degInput.value = String(number(yaw * 180 / Math.PI));
+    }
+    function rotateAroundCenter(delta) {
+      const target = byId(choices, other.value);
+      const center = roomCenter(target.polygon);
+      const curCenter = transformPt(center);
+      yaw += delta;
+      const rot = rotatePt(center, yaw);
+      dx = curCenter.x - rot.x;
+      dz = curCenter.z - rot.z;
+      syncInputs();
+      drawPreview();
+    }
+    function placeBeside() {
+      const fixedMaxX = Math.max(...baseGroup.flatMap(r => r.polygon.map(p => p.x)));
+      const fixedMidZ = baseGroup.flatMap(r => r.polygon.map(p => p.z)).reduce((s, v, _, a) => s + v / a.length, 0);
+      const moving = targetRooms();
+      const rotPts = moving.flatMap(r => r.polygon.map(p => rotatePt(p, yaw)));
+      const movMinX = Math.min(...rotPts.map(p => p.x));
+      const movMidZ = rotPts.reduce((s, p) => s + p.z, 0) / rotPts.length;
+      dx = fixedMaxX - movMinX + 0.02;
+      dz = fixedMidZ - movMidZ;
+      syncInputs();
+      drawPreview();
+    }
+    function checkOverlap() {
+      const movingPolys = targetRooms().map(r => r.polygon.map(transformPt));
+      const fixedPolys = baseGroup.map(r => r.polygon);
+      return movingPolys.some(mp => fixedPolys.some(fp => polygonsOverlap(mp, fp)));
+    }
+    function drawPreview() {
+      if (!ctx) return;
+      const w = canvas.clientWidth || 400, h = canvas.clientHeight || 240;
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
+        canvas.width = Math.round(w * ratio);
+        canvas.height = Math.round(h * ratio);
+      }
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const moving = targetRooms();
+      const fixedPolys = baseGroup.map(r => ({ room: r, pts: r.polygon }));
+      const movingPolys = moving.map(r => ({ room: r, pts: r.polygon.map(transformPt) }));
+      const allPts = [...fixedPolys, ...movingPolys].flatMap(item => item.pts);
+      const x0 = Math.min(...allPts.map(p => p.x)), x1 = Math.max(...allPts.map(p => p.x));
+      const z0 = Math.min(...allPts.map(p => p.z)), z1 = Math.max(...allPts.map(p => p.z));
+      const pad = 26;
+      const scale = Math.min((w - pad * 2) / Math.max(1, x1 - x0), (h - pad * 2) / Math.max(1, z1 - z0));
+      const midX = (x0 + x1) / 2, midZ = (z0 + z1) / 2;
+      scaleInfo = { scale, midX, midZ };
+      const toPx = p => [w / 2 + (p.x - midX) * scale, h / 2 + (p.z - midZ) * scale];
+      const overlap = checkOverlap();
+      status.className = "compose-status " + (overlap ? "bad" : "ok");
+      status.textContent = overlap ? "检测到房间重叠，请继续拖动或旋转分开" : "位置有效，可确认拼合为同一家庭";
+
+      const drawPoly = (pts, fill, stroke, dash, labelText) => {
+        const sp = pts.map(toPx);
+        ctx.save();
+        if (dash) ctx.setLineDash(dash);
+        ctx.beginPath();
+        ctx.moveTo(sp[0][0], sp[0][1]);
+        sp.slice(1).forEach(pt => ctx.lineTo(pt[0], pt[1]));
+        ctx.closePath();
+        ctx.fillStyle = fill;
+        ctx.fill();
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+        const c = toPx(roomCenter(pts));
+        ctx.fillStyle = stroke;
+        ctx.font = "600 12px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(labelText, c[0], c[1]);
+      };
+      for (const { room: r, pts } of fixedPolys) drawPoly(pts, "#e5efe9", "#20594c", null, r.name);
+      for (const { room: r, pts } of movingPolys) {
+        drawPoly(pts, overlap ? "#f9dfd8cc" : "#fbead8cc", overlap ? "#a5372d" : "#a74f26", [6, 4], r.name);
+      }
+    }
+    function fillPortals(selectEl, targetRoom) {
+      selectEl.replaceChildren();
+      const doors = targetRoom.surfaces.filter(s => s.kind === "door" || s.kind === "opening");
+      if (!doors.length) {
+        const opt = el("option", "", "无门或开口");
+        opt.value = "";
+        selectEl.append(opt);
+        return;
+      }
+      doors.forEach((s, i) => {
+        const opt = el("option", "", `${s.kind === "door" ? "门" : "开口"} ${i + 1} · 宽 ${number(s.size.width)}m`);
+        opt.value = s.id;
+        selectEl.append(opt);
+      });
+    }
+    function setComposeMode(mode) {
+      composeMode = mode;
+      modeManualBtn.setAttribute("aria-pressed", String(mode === "manual"));
+      modePortalBtn.setAttribute("aria-pressed", String(mode === "portal"));
+      manualBox.hidden = mode !== "manual";
+      portalBox.hidden = mode !== "portal";
+      if (mode === "manual") drawPreview();
+    }
+    other.onchange = () => {
+      yaw = 0;
+      fillPortals(otherPortal, byId(choices, other.value));
+      placeBeside();
+    };
+    [xInput, zInput, degInput].forEach(inp => {
+      inp.oninput = () => {
+        dx = Number(xInput.value) || 0;
+        dz = Number(zInput.value) || 0;
+        yaw = (Number(degInput.value) || 0) * Math.PI / 180;
+        drawPreview();
+      };
+    });
+    canvas.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      canvas.setPointerCapture(event.pointerId);
+      dragInfo = { id: event.pointerId, sx: event.clientX, sy: event.clientY, dx, dz };
+    });
+    canvas.addEventListener("pointermove", event => {
+      if (!dragInfo || event.pointerId !== dragInfo.id) return;
+      dx = dragInfo.dx + (event.clientX - dragInfo.sx) / scaleInfo.scale;
+      dz = dragInfo.dz + (event.clientY - dragInfo.sy) / scaleInfo.scale;
+      syncInputs();
+      drawPreview();
+    });
+    canvas.addEventListener("pointerup", event => {
+      if (dragInfo && event.pointerId === dragInfo.id) dragInfo = null;
+    });
+    fillPortals(basePortal, room);
+    other.onchange();
+    setComposeMode("manual");
+    editor("拼合完整家庭", [
+      el("p", "", `将其他扫描组并入「${room.name}」所在坐标系，组成可第一人称连续漫游的完整家庭。无需配置外部 AI。`),
+      label("待拼合房间", other),
+      div("segment", modeManualBtn, modePortalBtn),
+      manualBox,
+      portalBox
+    ], "确认拼合", () => {
+      if (composeMode === "portal") {
+        if (!basePortal.value || !otherPortal.value) throw Error("两个房间都需要至少一个门或开口，或改用「自由摆放」。");
+        return save("compose", { baseId: room.id, otherId: other.value, basePortalId: basePortal.value, otherPortalId: otherPortal.value }, "房间已按门洞拼合");
+      }
+      if (checkOverlap()) throw Error("检测到房间重叠，请先拖动或旋转分开后再拼合。");
+      return save("compose", { baseId: room.id, otherId: other.value, offset: { x: dx, z: dz, yaw } }, "房间已拼合为同一家庭");
+    });
+    requestAnimationFrame(drawPreview);
   }
 
   function permission(description, mandatory = true) {
@@ -467,6 +822,7 @@
     return { inputs, read };
   }
   function editLabels() {
+    if (isExampleMode()) { toast("示例家庭仅供预览与漫游，无法修改"); return; }
     const fields = labelInputs(furniture, true);
     const movable = checkbox(furniture.movable);
     editor("审核家具标签", [...fields.inputs, check(movable, "允许在布局方案中移动这件家具")], "保存标签",
@@ -501,6 +857,7 @@
   }
 
   function editContainer(container) {
+    if (isExampleMode()) { toast("示例家庭仅供预览与漫游，无法修改"); return; }
     const name = field(container?.name, "例如：第二层抽屉");
     editor(container ? "编辑容器" : "新增容器", [label("容器名称", name)], "保存", () =>
       editRoom((_, f) => {
@@ -509,12 +866,14 @@
       }, "容器已保存"));
   }
   function deleteContainer(container) {
+    if (isExampleMode()) { toast("示例家庭仅供预览与漫游，无法修改"); return; }
     confirmAction("删除容器？", `将删除「${container.name}」及其中 ${container.items.length} 件物品，无法撤销。`, "确认删除",
       () => editRoom((_, f) => {
         f.containers = f.containers.filter(c => c.id !== container.id);
       }, "容器已删除"), true);
   }
   function editItem(container, item) {
+    if (isExampleMode()) { toast("示例家庭仅供预览与漫游，无法修改"); return; }
     const fields = labelInputs(item || { name: "", aliases: [] }, false);
     const destination = el("select");
     for (const c of furniture.containers) {
@@ -536,6 +895,7 @@
       }, "物品已保存"));
   }
   function deleteItem(container, item) {
+    if (isExampleMode()) { toast("示例家庭仅供预览与漫游，无法修改"); return; }
     confirmAction("删除物品？", `将从「${container.name}」删除「${item.name}」，无法撤销。`, "确认删除",
       () => editRoom((_, f) => {
         const c = byId(f.containers, container.id);
@@ -641,6 +1001,7 @@
   }
 
   function suggest() {
+    if (isExampleMode()) { toast("示例家庭仅供预览与漫游，无法修改"); return; }
     const goal = field("腾出活动空间", "例如：书桌靠窗");
     const consent = permission("仅有多个候选时，发送目标、方案标题和移动家具的类别、位置与朝向给模型排序。不发送照片或库存。", false);
     goal.oninput = consent.reset;
@@ -649,6 +1010,7 @@
     "生成建议", () => save("suggest", { roomId: room.id, goal: required(goal), consent: consent.allowed() }, "已生成建议，请比较后再应用"));
   }
   function manualLayout() {
+    if (isExampleMode()) { toast("示例家庭仅供预览与漫游，无法修改"); return; }
     const target = el("select");
     const title = field("手调布局");
     for (const f of room.furniture.filter(f => f.movable)) {

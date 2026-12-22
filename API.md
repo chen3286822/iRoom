@@ -4,10 +4,13 @@
 
 静态网页 `/`，所有 `/api/` 要求 `Authorization: Bearer <配对码>`。错误 JSON `{error:消息}`。POST 默认 JSON，除媒体、AI 外必须传当前 `revision`（不匹配返回 409，刷新再编辑），成功直接返回最新 State。
 
-- `GET /api/state` → State；`GET /api/search?q=护照在哪` → `{hits:[Hit]}`。
+- `GET /api/state` → State；`GET /api/example` → 内置 7 房间典型家庭只读示例 State（含 `isExample:true`，不写入数据库）；`GET /api/search?q=护照在哪`（可选 `&example=1` 搜索示例家庭）→ `{hits:[Hit]}`。
 - `POST /api/media?ext=usdz|json|jpg` 原始文件 → `{id}`；`GET /api/media/{id}` → 原始文件。
 - `POST /api/rooms` `{revision,rooms:[Room]}` 只新增单次扫描（包括连续扫描）；`POST /api/room` `{revision,room:Room}` 更新单个房间的名字、家具名字/别名/属性/可移动/照片/模型、容器与库存（整份提交，几何不可改）。新增或修改物品时服务器写入 confirmedAt。`POST /api/delete` `{revision,roomId}` 删除房间和相关布局。
 - `POST /api/recognize` `{photo,kind:"furniture"|"items",consent:true}` → `{candidates:[{name,aliases:[字符串],attributes:[字符串],confidence:0..1}]}`；仅明确授权单张照片时调用外部服务，用户勾选修改后才提交 `/api/room`。
 - `POST /api/suggest` `{revision,roomId,goal,consent:false}` 规则生成 1–3 个布局；可选 consent=true 允许模型根据目标和候选摘要排序。`POST /api/layout` `{revision,roomId,title,poses:{家具ID:Pose}}` 保存手调方案。poses 仅含变化项，预览覆盖当前位姿。
 - `POST /api/apply` 或 `/api/archive` `{revision,layoutId}`，应用前重新校验，保留历史。`POST /api/stitch` `{revision,baseId,otherId,consent:true}` 使用 AI 选择两个不同组房间间的连接口并将 other 所在组整体变换到 base 组。授权仅包括匹配所需场景摘要，不发照片。
 - `POST /api/split` `{revision,roomId,a:{x,z},b:{x,z},nameA,nameB}` 按 2D 切分线段将单个房间拆分为同组的两个房间（自动归属家具、切分跨线墙体并保留切分线上的门洞），同时归档原房间已有布局方案。
+- `POST /api/compose` `{revision,baseId,otherId,offset:{x,z,yaw}}` 或 `{revision,baseId,otherId,basePortalId,otherPortalId}` 无需 AI，通过自由位姿变换（`p'=(x,z)+rotate(p,yaw)`）或指定门洞面对面贴合将 `other` 所在扫描组并入 `base` 所在组并对齐楼面高度；校验两组不重叠，归档 `other` 组已有布局方案。
+- `POST /api/detach` `{revision,roomId}` 将单个房间从当前多房间扫描组移出为独立扫描组，便于重新拼合调整位置。
+

@@ -84,6 +84,7 @@ struct HomeState: Codable {
     var layouts: [Layout]
     var ai: Bool
     var provider: String?
+    var isExample: Bool?
 }
 
 struct Hit: Codable, Identifiable {

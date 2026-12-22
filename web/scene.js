@@ -18,10 +18,162 @@ function contains(points, x, y) {
   return inside;
 }
 
-function makeScene(canvas, select) {
+function roomFloor(room) {
+  const walls = room.surfaces.filter(s => s.kind === "wall").map(s => s.pose.y - s.size.height / 2).sort((a, b) => a - b);
+  if (walls.length) return walls[Math.floor(walls.length / 2)];
+  const openings = room.surfaces.filter(s => s.kind === "door" || s.kind === "opening").map(s => s.pose.y - s.size.height / 2);
+  if (openings.length) return Math.min(...openings);
+  return Math.min(0, ...room.furniture.map(f => f.pose.y - f.size.height / 2));
+}
+
+function roomCenter(polygon) {
+  if (!polygon.length) return { x: 0, z: 0 };
+  let area = 0, cx = 0, cz = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i], b = polygon[(i + 1) % polygon.length];
+    const c = a.x * b.z - b.x * a.z;
+    area += c;
+    cx += (a.x + b.x) * c;
+    cz += (a.z + b.z) * c;
+  }
+  if (Math.abs(area) < 1e-6) {
+    return {
+      x: polygon.reduce((s, p) => s + p.x, 0) / polygon.length,
+      z: polygon.reduce((s, p) => s + p.z, 0) / polygon.length
+    };
+  }
+  return { x: cx / (3 * area), z: cz / (3 * area) };
+}
+
+function pointInPoly(poly, x, z) {
+  return contains(poly.map(p => [p.x, p.z]), x, z);
+}
+
+// 将世界坐标偏移转换到 surface 局部坐标系（x 沿墙宽，z 沿墙法线）。
+function surfaceOffset(surface, pose) {
+  const dx = pose.x - surface.pose.x, dz = pose.z - surface.pose.z;
+  const c = Math.cos(surface.pose.yaw), s = Math.sin(surface.pose.yaw);
+  return { x: dx * c - dz * s, y: pose.y - surface.pose.y, z: dx * s + dz * c };
+}
+
+// 在墙的局部 x-y 平面裁出门窗和开口，返回实心矩形面板数组。
+function wallPanels(surface, apertures) {
+  let panels = [{
+    x0: -surface.size.width / 2, x1: surface.size.width / 2,
+    y0: -surface.size.height / 2, y1: surface.size.height / 2
+  }];
+  const depthTol = Math.max(0.14, surface.size.depth / 2 + 0.04);
+  for (const ap of apertures) {
+    const d = surfaceOffset(surface, ap.pose);
+    if (Math.abs(d.z) > depthTol || Math.abs(Math.cos(ap.pose.yaw - surface.pose.yaw)) < 0.96) continue;
+    const hx0 = d.x - ap.size.width / 2, hx1 = d.x + ap.size.width / 2;
+    const hy0 = d.y - ap.size.height / 2, hy1 = d.y + ap.size.height / 2;
+    const next = [];
+    for (const p of panels) {
+      const cx0 = Math.max(p.x0, hx0), cx1 = Math.min(p.x1, hx1);
+      const cy0 = Math.max(p.y0, hy0), cy1 = Math.min(p.y1, hy1);
+      if (cx0 >= cx1 || cy0 >= cy1) {
+        next.push(p);
+        continue;
+      }
+      if (cx0 - p.x0 > 0.005) next.push({ x0: p.x0, x1: cx0, y0: p.y0, y1: p.y1 });
+      if (p.x1 - cx1 > 0.005) next.push({ x0: cx1, x1: p.x1, y0: p.y0, y1: p.y1 });
+      if (cy0 - p.y0 > 0.005) next.push({ x0: cx0, x1: cx1, y0: p.y0, y1: cy0 });
+      if (p.y1 - cy1 > 0.005) next.push({ x0: cx0, x1: cx1, y0: cy1, y1: p.y1 });
+    }
+    panels = next;
+  }
+  return panels;
+}
+
+function surfaceToWorld(surface, lx, ly, lz) {
+  const c = Math.cos(surface.pose.yaw), s = Math.sin(surface.pose.yaw);
+  return {
+    x: surface.pose.x + lx * c + lz * s,
+    y: surface.pose.y + ly,
+    z: surface.pose.z - lx * s + lz * c
+  };
+}
+
+function polyCross(a, b, c) {
+  return (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+}
+
+function segCrosses(a, b, c, d) {
+  const s1 = polyCross(a, b, c), s2 = polyCross(a, b, d);
+  const s3 = polyCross(c, d, a), s4 = polyCross(c, d, b);
+  return ((s1 > 1e-6 && s2 < -1e-6) || (s1 < -1e-6 && s2 > 1e-6)) &&
+    ((s3 > 1e-6 && s4 < -1e-6) || (s3 < -1e-6 && s4 > 1e-6));
+}
+
+function polygonsOverlap(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    const p1 = a[i], p2 = a[(i + 1) % a.length];
+    for (let j = 0; j < b.length; j++) {
+      const q1 = b[j], q2 = b[(j + 1) % b.length];
+      if (segCrosses(p1, p2, q1, q2)) return true;
+    }
+  }
+  const ca = roomCenter(a), cb = roomCenter(b);
+  if (pointInPoly(b, ca.x, ca.z) || pointInPoly(a, cb.x, cb.z)) return true;
+  const inset = poly => {
+    const c = roomCenter(poly);
+    return poly.map(p => ({ x: p.x + (c.x - p.x) * 0.04, z: p.z + (c.z - p.z) * 0.04 }));
+  };
+  return inset(a).some(p => pointInPoly(b, p.x, p.z)) || inset(b).some(p => pointInPoly(a, p.x, p.z));
+}
+
+function findSpawnPoint(room) {
+  const floor = roomFloor(room);
+  const center = roomCenter(room.polygon);
+  const xs = room.polygon.map(p => p.x), zs = room.polygon.map(p => p.z);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minZ = Math.min(...zs), maxZ = Math.max(...zs);
+  function isClear(x, z) {
+    if (!pointInPoly(room.polygon, x, z)) return false;
+    for (const f of room.furniture) {
+      const dx = x - f.pose.x, dz = z - f.pose.z;
+      const c = Math.cos(f.pose.yaw), s = Math.sin(f.pose.yaw);
+      const lx = dx * c - dz * s, lz = dx * s + dz * c;
+      if (Math.abs(lx) < f.size.width / 2 + 0.25 && Math.abs(lz) < f.size.depth / 2 + 0.25) return false;
+    }
+    return true;
+  }
+  let best = { x: center.x, z: center.z, y: floor + 1.6 };
+  if (isClear(center.x, center.z)) return best;
+  let bestDist = Infinity;
+  for (let gx = minX + 0.35; gx <= maxX - 0.35; gx += 0.3) {
+    for (let gz = minZ + 0.35; gz <= maxZ - 0.35; gz += 0.3) {
+      if (isClear(gx, gz)) {
+        const d = Math.hypot(gx - center.x, gz - center.z);
+        if (d < bestDist) {
+          bestDist = d;
+          best = { x: gx, z: gz, y: floor + 1.6 };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function mixHex(a, b, t) {
+  const k = Math.max(0, Math.min(1, t));
+  const pa = [1, 3, 5].map(i => parseInt(a.slice(i, i + 2), 16));
+  const pb = [1, 3, 5].map(i => parseInt(b.slice(i, i + 2), 16));
+  return "#" + [0, 1, 2].map(i => Math.round(pa[i] + (pb[i] - pa[i]) * k).toString(16).padStart(2, "0")).join("");
+}
+
+function makeScene(canvas, select, onWalkState) {
   const ctx = canvas.getContext("2d");
   let rooms = [], active, selected, poses, hits = [];
-  let angle, elevation, zoom, dx, dy, top, drag, pending;
+  let angle, elevation, zoom, dx, dy, top, viewMode = "orbit", drag, pending;
+  // 第一人称漫游相机状态（eye height 约 1.6m，yaw=0 朝向 -Z）。
+  let walk = { x: 0, z: 0, y: 1.6, yaw: 0, pitch: -0.05, eye: 1.6, roomId: null, collide: true, initialized: false };
+  let keys = new Set();
+  let holdMove = { forward: 0, right: 0, turn: 0 };
+  let walkLoopId = null, lastTime = 0, miniBox = null;
+  let lastNotifiedRoomId = null;
+
   function reset() {
     angle = -.57;
     elevation = .75;
@@ -32,6 +184,521 @@ function makeScene(canvas, select) {
 
   function schedule() {
     if (!pending) pending = requestAnimationFrame(draw);
+  }
+
+  function locateWalkRoom() {
+    if (!rooms.length) return null;
+    for (const r of rooms) {
+      if (pointInPoly(r.polygon, walk.x, walk.z)) return r;
+    }
+    return rooms.reduce((best, r) => {
+      const c = roomCenter(r.polygon), bc = roomCenter(best.polygon);
+      return Math.hypot(c.x - walk.x, c.z - walk.z) < Math.hypot(bc.x - walk.x, bc.z - walk.z) ? r : best;
+    }, rooms[0]);
+  }
+
+  function initWalk(targetRoom) {
+    const r = targetRoom || active || rooms[0];
+    if (!r) return;
+    const spawn = findSpawnPoint(r);
+    const floor = roomFloor(r);
+    // 朝向房间中心偏前或有家具的方向。
+    let targetYaw = 0;
+    const c = roomCenter(r.polygon);
+    if (r.furniture.length) {
+      const f = r.furniture[0];
+      targetYaw = Math.atan2(-(f.pose.x - spawn.x), -(f.pose.z - spawn.z));
+    } else if (Math.hypot(c.x - spawn.x, c.z - spawn.z) > 0.2) {
+      targetYaw = Math.atan2(-(c.x - spawn.x), -(c.z - spawn.z));
+    }
+    walk.x = spawn.x;
+    walk.z = spawn.z;
+    walk.y = floor + walk.eye;
+    walk.yaw = targetYaw;
+    walk.pitch = -0.06;
+    walk.roomId = r.id;
+    walk.initialized = true;
+    notifyWalk();
+  }
+
+  function notifyWalk() {
+    if (viewMode !== "walk" || typeof onWalkState !== "function") return;
+    const cur = locateWalkRoom();
+    const id = cur?.id || null;
+    if (id !== lastNotifiedRoomId) {
+      lastNotifiedRoomId = id;
+      onWalkState(cur);
+    }
+  }
+
+  function solidWallsForCollision() {
+    const segs = [];
+    for (const r of rooms) {
+      const floor = roomFloor(r);
+      const aps = r.surfaces.filter(s => s.kind === "door" || s.kind === "opening");
+      for (const s of r.surfaces) {
+        if (s.kind !== "wall") continue;
+        for (const p of wallPanels(s, aps)) {
+          const wy0 = s.pose.y + p.y0, wy1 = s.pose.y + p.y1;
+          // 仅阻挡从脚底到头顶有重叠的实心墙段，门洞上方过梁不挡人。
+          if (wy1 <= floor + 0.35 || wy0 >= floor + 1.85) continue;
+          const a = surfaceToWorld(s, p.x0, 0, 0);
+          const b = surfaceToWorld(s, p.x1, 0, 0);
+          segs.push([a.x, a.z, b.x, b.z, Math.max(0.06, s.size.depth / 2)]);
+        }
+      }
+    }
+    return segs;
+  }
+
+  function isWalkBlocked(nx, nz, radius = 0.22) {
+    if (!walk.collide) return false;
+    const walls = solidWallsForCollision();
+    for (const [ax, az, bx, bz, halfD] of walls) {
+      const vx = bx - ax, vz = bz - az;
+      const len2 = vx * vx + vz * vz;
+      const t = len2 > 1e-8 ? Math.max(0, Math.min(1, ((nx - ax) * vx + (nz - az) * vz) / len2)) : 0;
+      const px = ax + vx * t, pz = az + vz * t;
+      if (Math.hypot(nx - px, nz - pz) < radius + halfD) return true;
+    }
+    for (const r of rooms) {
+      for (const f of r.furniture) {
+        const moved = r === active && poses && Object.hasOwn(poses, f.id);
+        const pose = moved ? poses[f.id] : f.pose;
+        const dx = nx - pose.x, dz = nz - pose.z;
+        const c = Math.cos(pose.yaw), s = Math.sin(pose.yaw);
+        const lx = dx * c - dz * s, lz = dx * s + dz * c;
+        if (Math.abs(lx) < f.size.width / 2 + radius * 0.6 && Math.abs(lz) < f.size.depth / 2 + radius * 0.6) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function stepWalk(forward, right, turn, dt) {
+    if (!rooms.length || viewMode !== "walk") return false;
+    let changed = false;
+    if (Math.abs(turn) > 0.001) {
+      walk.yaw += turn * 1.9 * dt;
+      changed = true;
+    }
+    const speed = (keys.has("ShiftLeft") || keys.has("ShiftRight") ? 3.2 : 1.95) * dt;
+    if (Math.abs(forward) > 0.001 || Math.abs(right) > 0.001) {
+      const mag = Math.hypot(forward, right);
+      const nf = mag > 1 ? forward / mag : forward;
+      const nr = mag > 1 ? right / mag : right;
+      const fx = -Math.sin(walk.yaw), fz = -Math.cos(walk.yaw);
+      const rx = Math.cos(walk.yaw), rz = -Math.sin(walk.yaw);
+      const mx = (fx * nf + rx * nr) * speed;
+      const mz = (fz * nf + rz * nr) * speed;
+      if (!isWalkBlocked(walk.x + mx, walk.z)) {
+        walk.x += mx;
+        changed = true;
+      }
+      if (!isWalkBlocked(walk.x, walk.z + mz)) {
+        walk.z += mz;
+        changed = true;
+      }
+      const cur = locateWalkRoom();
+      if (cur) {
+        const targetY = roomFloor(cur) + walk.eye;
+        walk.y += (targetY - walk.y) * Math.min(1, dt * 8);
+      }
+    }
+    if (changed) notifyWalk();
+    return changed;
+  }
+
+  function stopWalkLoop() {
+    if (walkLoopId != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(walkLoopId);
+    }
+    walkLoopId = null;
+    lastTime = 0;
+  }
+
+  function tickWalk(now) {
+    if (viewMode !== "walk" || !rooms.length) {
+      stopWalkLoop();
+      return;
+    }
+    const dt = lastTime ? Math.min(0.08, Math.max(0.001, (now - lastTime) / 1000)) : 0.016;
+    lastTime = now;
+    let f = holdMove.forward, r = holdMove.right, t = holdMove.turn;
+    if (keys.has("KeyW") || keys.has("ArrowUp")) f += 1;
+    if (keys.has("KeyS") || keys.has("ArrowDown")) f -= 1;
+    if (keys.has("KeyD") || keys.has("ArrowRight")) r += 1;
+    if (keys.has("KeyA") || keys.has("ArrowLeft")) r -= 1;
+    if (keys.has("KeyQ")) t += 1;
+    if (keys.has("KeyE")) t -= 1;
+    if (stepWalk(f, r, t, dt)) schedule();
+    if (f !== 0 || r !== 0 || t !== 0) {
+      walkLoopId = requestAnimationFrame(tickWalk);
+    } else {
+      stopWalkLoop();
+    }
+  }
+
+  function ensureWalkLoop() {
+    if (viewMode !== "walk" || walkLoopId != null) return;
+    if (typeof requestAnimationFrame !== "function") return;
+    lastTime = 0;
+    walkLoopId = requestAnimationFrame(tickWalk);
+  }
+
+  function clipNear(poly, near) {
+    const out = [];
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i], b = poly[(i + 1) % poly.length];
+      const ai = a.z >= near, bi = b.z >= near;
+      if (ai && bi) out.push(b);
+      else if (ai && !bi) {
+        const t = (near - a.z) / (b.z - a.z);
+        out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: near });
+      } else if (!ai && bi) {
+        const t = (near - a.z) / (b.z - a.z);
+        out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: near });
+        out.push(b);
+      }
+    }
+    return out;
+  }
+
+  function drawFirstPerson(w, h) {
+    hits = [];
+    miniBox = null;
+    if (!walk.initialized || !rooms.length) initWalk(active || rooms[0]);
+    const cy = Math.cos(walk.yaw), sy = Math.sin(walk.yaw);
+    const cp = Math.cos(walk.pitch), sp = Math.sin(walk.pitch);
+    const near = 0.12;
+    const focal = (h / 2) / Math.tan(Math.PI / 6); // 60° 垂直视野
+
+    function toCam(p) {
+      const rx = p.x - walk.x, ry = p.y - walk.y, rz = p.z - walk.z;
+      const hx = rx * cy - rz * sy;
+      const hz = -rx * sy - rz * cy;
+      return {
+        x: hx,
+        y: ry * cp - hz * sp,
+        z: ry * sp + hz * cp
+      };
+    }
+
+    function projectCam(p) {
+      return [w / 2 + (p.x / p.z) * focal, h / 2 - (p.y / p.z) * focal];
+    }
+
+    function drawPoly3D(worldPts, fill, stroke, line = 1, alpha = 1, meta = null) {
+      const camPts = worldPts.map(toCam);
+      const clipped = clipNear(camPts, near);
+      if (clipped.length < 3) return null;
+      const screen = clipped.map(projectCam);
+      if (!screen.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))) return null;
+      ctx.save();
+      if (alpha < 1) ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      ctx.moveTo(screen[0][0], screen[0][1]);
+      for (let i = 1; i < screen.length; i++) ctx.lineTo(screen[i][0], screen[i][1]);
+      ctx.closePath();
+      if (fill) {
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
+      if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = line;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+      }
+      ctx.restore();
+      if (meta) hits.push({ outline: screen, ...meta });
+      return screen;
+    }
+
+    // 天空 / 天花板背景梯度
+    const horizon = Math.max(0, Math.min(h, h / 2 + Math.tan(walk.pitch) * focal));
+    const sky = ctx.createLinearGradient(0, 0, 0, Math.max(1, horizon));
+    sky.addColorStop(0, "#dbe8e2");
+    sky.addColorStop(1, "#f4f6f0");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, Math.max(0, horizon));
+    const ground = ctx.createLinearGradient(0, horizon, 0, h);
+    ground.addColorStop(0, "#e9e6dd");
+    ground.addColorStop(1, "#d5cbb8");
+    ctx.fillStyle = ground;
+    ctx.fillRect(0, Math.max(0, horizon), w, h - Math.max(0, horizon));
+
+    const currentRoom = locateWalkRoom();
+
+    // 先绘制地面与天花板轮廓线（避免深度排序穿插）
+    for (const r of rooms) {
+      const floor = roomFloor(r);
+      const isCur = r === currentRoom;
+      const floorPts = r.polygon.map(p => ({ x: p.x, y: floor, z: p.z }));
+      drawPoly3D(floorPts, isCur ? "#f2e7d3" : "#e9e1d2", "#c8b79d", 1.2);
+      // 1米地板参考线增强行走空间感
+      const xs = r.polygon.map(p => p.x), zs = r.polygon.map(p => p.z);
+      const x0 = Math.floor(Math.min(...xs)), x1 = Math.ceil(Math.max(...xs));
+      const z0 = Math.floor(Math.min(...zs)), z1 = Math.ceil(Math.max(...zs));
+      ctx.save();
+      ctx.beginPath();
+      const floorScreen = clipNear(floorPts.map(toCam), near).map(projectCam);
+      if (floorScreen.length >= 3) {
+        ctx.moveTo(floorScreen[0][0], floorScreen[0][1]);
+        for (let i = 1; i < floorScreen.length; i++) ctx.lineTo(floorScreen[i][0], floorScreen[i][1]);
+        ctx.closePath();
+        ctx.clip();
+        ctx.strokeStyle = "#8a6d4522";
+        ctx.lineWidth = 1;
+        for (let gx = x0; gx <= x1; gx += 0.8) {
+          const seg = clipNear([toCam({ x: gx, y: floor, z: z0 }), toCam({ x: gx, y: floor, z: z1 })], near);
+          if (seg.length === 2) {
+            const p0 = projectCam(seg[0]), p1 = projectCam(seg[1]);
+            ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
+          }
+        }
+        for (let gz = z0; gz <= z1; gz += 0.8) {
+          const seg = clipNear([toCam({ x: x0, y: floor, z: gz }), toCam({ x: x1, y: floor, z: gz })], near);
+          if (seg.length === 2) {
+            const p0 = projectCam(seg[0]), p1 = projectCam(seg[1]);
+            ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
+          }
+        }
+      }
+      ctx.restore();
+
+      const wall = r.surfaces.find(s => s.kind === "wall");
+      const ceilY = wall ? wall.pose.y + wall.size.height / 2 : floor + 2.8;
+      const ceilPts = r.polygon.map(p => ({ x: p.x, y: ceilY, z: p.z }));
+      drawPoly3D(ceilPts, "#f9faf6", "#cdd8d0", 0.8, 0.42);
+    }
+
+    // 收集所有墙面、门窗、家具面并按深度由远及近排序
+    const faces = [];
+    const fogColor = "#eef2ec";
+
+    function pushQuad(worldPts, baseColor, strokeColor, line = 1, alpha = 1, meta = null, shade = 0) {
+      const camPts = worldPts.map(toCam);
+      const maxZ = Math.max(...camPts.map(p => p.z));
+      if (maxZ < near) return;
+      const avgZ = camPts.reduce((s, p) => s + Math.max(0, p.z), 0) / camPts.length;
+      const fog = Math.min(0.45, Math.max(0, (avgZ - 3.5) / 14));
+      let color = baseColor;
+      if (color && color.startsWith("#") && color.length === 7) {
+        if (shade > 0) color = mixHex(color, "#ffffff", shade);
+        else if (shade < 0) color = mixHex(color, "#253b34", -shade);
+        color = mixHex(color, fogColor, fog);
+      }
+      faces.push({ avgZ, worldPts, color, strokeColor, line, alpha, meta });
+    }
+
+    for (const r of rooms) {
+      const aps = r.surfaces.filter(s => s.kind !== "wall");
+      for (const s of r.surfaces) {
+        if (s.kind === "wall") {
+          const panels = wallPanels(s, aps);
+          const nrm = { x: Math.sin(s.pose.yaw), z: Math.cos(s.pose.yaw) };
+          const facing = Math.abs(nrm.x * 0.65 + nrm.z * 0.76);
+          const wallColor = mixHex("#dce4dc", "#eef1eb", facing * 0.55);
+          for (const p of panels) {
+            // 将宽墙细分成约 1.4m 的竖片，显著提升长墙与家具间的遮挡排序精度。
+            const span = p.x1 - p.x0;
+            const steps = Math.max(1, Math.ceil(span / 1.4));
+            const dx = span / steps;
+            for (let i = 0; i < steps; i++) {
+              const x0 = p.x0 + dx * i, x1 = x0 + dx;
+              pushQuad([
+                surfaceToWorld(s, x0, p.y0, 0),
+                surfaceToWorld(s, x1, p.y0, 0),
+                surfaceToWorld(s, x1, p.y1, 0),
+                surfaceToWorld(s, x0, p.y1, 0)
+              ], wallColor, "#bac7bc", 0.7, 0.96);
+              if (p.y0 < -s.size.height / 2 + 0.04) {
+                pushQuad([
+                  surfaceToWorld(s, x0, p.y0, 0.008),
+                  surfaceToWorld(s, x1, p.y0, 0.008),
+                  surfaceToWorld(s, x1, p.y0 + 0.09, 0.008),
+                  surfaceToWorld(s, x0, p.y0 + 0.09, 0.008)
+                ], "#b7ab97", null, 0, 1);
+              }
+            }
+          }
+        } else {
+          const isWin = s.kind === "window";
+          const hw = s.size.width / 2, hh = s.size.height / 2;
+          const trim = isWin ? "#5f9eb5" : "#aa6e3e";
+          const bar = 0.06;
+          // 左、右门窗框
+          pushQuad([surfaceToWorld(s, -hw, -hh, 0), surfaceToWorld(s, -hw + bar, -hh, 0),
+            surfaceToWorld(s, -hw + bar, hh, 0), surfaceToWorld(s, -hw, hh, 0)], trim, "#7b5a3d", 0.6, 1);
+          pushQuad([surfaceToWorld(s, hw - bar, -hh, 0), surfaceToWorld(s, hw, -hh, 0),
+            surfaceToWorld(s, hw, hh, 0), surfaceToWorld(s, hw - bar, hh, 0)], trim, "#7b5a3d", 0.6, 1);
+          if (s.kind !== "opening") {
+            pushQuad([surfaceToWorld(s, -hw, hh - bar, 0), surfaceToWorld(s, hw, hh - bar, 0),
+              surfaceToWorld(s, hw, hh, 0), surfaceToWorld(s, -hw, hh, 0)], trim, "#7b5a3d", 0.6, 1);
+          }
+          if (isWin) {
+            pushQuad([surfaceToWorld(s, -hw, -hh, 0), surfaceToWorld(s, hw, -hh, 0),
+              surfaceToWorld(s, hw, -hh + bar, 0), surfaceToWorld(s, -hw, -hh + bar, 0)], trim, "#7b5a3d", 0.6, 1);
+            pushQuad([surfaceToWorld(s, -hw, -hh, 0), surfaceToWorld(s, hw, -hh, 0),
+              surfaceToWorld(s, hw, hh, 0), surfaceToWorld(s, -hw, hh, 0)], "#b4dce8", "#7db1c4", 1, 0.34);
+          }
+        }
+      }
+
+      const floor = roomFloor(r);
+      for (const f of r.furniture) {
+        const moved = r === active && poses && Object.hasOwn(poses, f.id);
+        const pose = moved ? poses[f.id] : f.pose;
+        const chosen = f === selected;
+        const baseColor = chosen || moved ? "#e79859" : (f.movable ? "#8ebea7" : "#c6b7a2");
+        const edgeColor = chosen || moved ? "#8c3c1b" : (f.movable ? "#466e5d" : "#7e6e58");
+        const baseY = Math.max(floor, pose.y - f.size.height / 2);
+        const topY = baseY + f.size.height;
+        const pts = footprint(pose, f.size);
+        const meta = { room: r, f };
+        // 顶面与四侧面
+        pushQuad(pts.map(p => ({ x: p.x, y: topY, z: p.z })), baseColor, edgeColor, chosen ? 1.8 : 0.9, 1, meta, 0.14);
+        for (let i = 0; i < 4; i++) {
+          const j = (i + 1) % 4;
+          pushQuad([
+            { x: pts[i].x, y: baseY, z: pts[i].z },
+            { x: pts[j].x, y: baseY, z: pts[j].z },
+            { x: pts[j].x, y: topY, z: pts[j].z },
+            { x: pts[i].x, y: topY, z: pts[i].z }
+          ], baseColor, edgeColor, chosen ? 1.6 : 0.85, 1, meta, i % 2 ? -0.10 : -0.22);
+        }
+      }
+    }
+
+    faces.sort((a, b) => b.avgZ - a.avgZ);
+    for (const face of faces) {
+      drawPoly3D(face.worldPts, face.color, face.strokeColor, face.line, face.alpha, face.meta);
+    }
+
+    // 选中家具的 3D 锚点标签
+    if (selected) {
+      for (const r of rooms) {
+        const f = r.furniture.find(item => item.id === selected.id);
+        if (!f) continue;
+        const moved = r === active && poses && Object.hasOwn(poses, f.id);
+        const pose = moved ? poses[f.id] : f.pose;
+        const p = toCam({ x: pose.x, y: pose.y + f.size.height / 2 + 0.25, z: pose.z });
+        if (p.z > near + 0.1) {
+          const [tx, ty] = projectCam(p);
+          if (Number.isFinite(tx) && Number.isFinite(ty)) {
+            const text = f.name.length > 16 ? f.name.slice(0, 15) + "…" : f.name;
+            ctx.font = "600 12px system-ui, sans-serif";
+            const tw = Math.ceil(ctx.measureText(text).width) + 16;
+            const bx = Math.max(tw / 2 + 6, Math.min(w - tw / 2 - 6, tx));
+            const by = Math.max(24, Math.min(h - 24, ty));
+            ctx.fillStyle = "#9d4927ee";
+            ctx.beginPath();
+            ctx.roundRect ? ctx.roundRect(bx - tw / 2, by - 12, tw, 24, 12) : ctx.rect(bx - tw / 2, by - 12, tw, 24);
+            ctx.fill();
+            ctx.fillStyle = "#fff";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(text, bx, by);
+          }
+        }
+        break;
+      }
+    }
+
+    // 中心轻准星
+    ctx.save();
+    ctx.strokeStyle = "#20594c88";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(w / 2, h / 2, 4, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    // 右上角交互式小地图（显示多房间格局、门洞、自身朝向锥，点击即可瞬移）
+    const mw = Math.min(150, Math.max(108, Math.round(w * 0.2)));
+    const mh = Math.min(126, Math.max(92, Math.round(h * 0.24)));
+    const mx = w - mw - 14, my = 58;
+    if (w > 300 && h > 220) {
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (const r of rooms) {
+        for (const p of r.polygon) {
+          x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x);
+          z0 = Math.min(z0, p.z); z1 = Math.max(z1, p.z);
+        }
+      }
+      const pad = 12;
+      const scale = Math.min((mw - pad * 2) / Math.max(0.5, x1 - x0), (mh - pad * 2) / Math.max(0.5, z1 - z0));
+      const midX = (x0 + x1) / 2, midZ = (z0 + z1) / 2;
+      const mapPt = (x, z) => [mx + mw / 2 + (x - midX) * scale, my + mh / 2 + (z - midZ) * scale];
+      const unmapPt = (sx, sy) => ({ x: midX + (sx - (mx + mw / 2)) / scale, z: midZ + (sy - (my + mh / 2)) / scale });
+      miniBox = { x: mx, y: my, w: mw, h: mh, unmapPt };
+
+      ctx.save();
+      ctx.fillStyle = "#fffefae8";
+      ctx.strokeStyle = "#cfd8ce";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(mx, my, mw, mh, 12) : ctx.rect(mx, my, mw, mh);
+      ctx.fill();
+      ctx.stroke();
+
+      for (const r of rooms) {
+        const pts = r.polygon.map(p => mapPt(p.x, p.z));
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        pts.slice(1).forEach(pt => ctx.lineTo(pt[0], pt[1]));
+        ctx.closePath();
+        ctx.fillStyle = r === currentRoom ? "#e8f2ec" : "#f3efe7";
+        ctx.fill();
+        ctx.strokeStyle = "#6c877c";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        for (const s of r.surfaces) {
+          if (s.kind !== "door" && s.kind !== "opening") continue;
+          const a = surfaceToWorld(s, -s.size.width / 2, 0, 0);
+          const b = surfaceToWorld(s, s.size.width / 2, 0, 0);
+          const pa = mapPt(a.x, a.z), pb = mapPt(b.x, b.z);
+          ctx.beginPath();
+          ctx.moveTo(pa[0], pa[1]);
+          ctx.lineTo(pb[0], pb[1]);
+          ctx.strokeStyle = "#c9854a";
+          ctx.lineWidth = 2.4;
+          ctx.stroke();
+        }
+        for (const f of r.furniture) {
+          const moved = r === active && poses && Object.hasOwn(poses, f.id);
+          const pose = moved ? poses[f.id] : f.pose;
+          const fpts = footprint(pose, f.size).map(p => mapPt(p.x, p.z));
+          ctx.beginPath();
+          ctx.moveTo(fpts[0][0], fpts[0][1]);
+          fpts.slice(1).forEach(pt => ctx.lineTo(pt[0], pt[1]));
+          ctx.closePath();
+          ctx.fillStyle = f === selected ? "#e79859" : "#9db8a9";
+          ctx.fill();
+        }
+      }
+      // 视角扇形与位置圆点
+      const [px, py] = mapPt(walk.x, walk.z);
+      const coneLen = 18;
+      const dirLeft = walk.yaw + 0.45, dirRight = walk.yaw - 0.45;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(px - Math.sin(dirLeft) * coneLen, py - Math.cos(dirLeft) * coneLen);
+      ctx.lineTo(px - Math.sin(dirRight) * coneLen, py - Math.cos(dirRight) * coneLen);
+      ctx.closePath();
+      ctx.fillStyle = "#20594c38";
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(px, py, 3.8, 0, Math.PI * 2);
+      ctx.fillStyle = "#20594c";
+      ctx.fill();
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   function draw() {
@@ -46,6 +713,11 @@ function makeScene(canvas, select) {
     }
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    if (viewMode === "walk") {
+      drawFirstPerson(w, h);
+      return;
+    }
+
     const a = top ? 0 : angle;
     const c = Math.cos(a), s = Math.sin(a);
     const tilt = top ? 1 : Math.sin(elevation);
@@ -63,9 +735,7 @@ function makeScene(canvas, select) {
     const walls = [];
     for (const room of rooms) {
       room.polygon.forEach(p => include(p));
-      const wall = room.surfaces.find(p => p.kind === "wall");
-      const floor = wall ? wall.pose.y - wall.size.height / 2 :
-        Math.min(0, ...room.furniture.map(f => f.pose.y - f.size.height / 2));
+      const floor = roomFloor(room);
       for (const f of room.furniture) {
         const moved = room === active && poses && Object.hasOwn(poses, f.id);
         const pose = moved ? poses[f.id] : f.pose;
@@ -202,24 +872,46 @@ function makeScene(canvas, select) {
   }
 
   function magnify(factor) {
+    if (viewMode === "walk") {
+      walk.eye = Math.max(0.85, Math.min(2.2, walk.eye * (factor > 1 ? 0.94 : 1.06)));
+      const cur = locateWalkRoom();
+      if (cur) walk.y = roomFloor(cur) + walk.eye;
+      schedule();
+      return;
+    }
     zoom = Math.min(5, Math.max(.45, zoom * factor));
     schedule();
   }
+
   canvas.addEventListener("wheel", event => {
     event.preventDefault();
+    if (viewMode === "walk") {
+      stepWalk(event.deltaY < 0 ? 1 : -1, 0, 0, 0.14);
+      schedule();
+      return;
+    }
     magnify(event.deltaY < 0 ? 1.12 : 1 / 1.12);
   }, { passive: false });
+
   canvas.addEventListener("pointerdown", event => {
     if (drag || event.button !== 0) return;
     canvas.setPointerCapture(event.pointerId);
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, angle, elevation, dx, dy, pan: top || event.shiftKey };
+    drag = {
+      id: event.pointerId, x: event.clientX, y: event.clientY,
+      angle, elevation, dx, dy, yaw: walk.yaw, pitch: walk.pitch,
+      pan: top || event.shiftKey
+    };
   });
+
   canvas.addEventListener("pointermove", event => {
     if (!drag || event.pointerId !== drag.id) return;
     const x = event.clientX - drag.x, y = event.clientY - drag.y;
     if (!drag.moved && Math.hypot(x, y) < 4) return;
     drag.moved = true;
-    if (drag.pan) {
+    if (viewMode === "walk") {
+      walk.yaw = drag.yaw - x * 0.0055;
+      walk.pitch = Math.max(-1.05, Math.min(1.05, drag.pitch - y * 0.0045));
+    } else if (drag.pan) {
       dx = drag.dx + x;
       dy = drag.dy + y;
     } else {
@@ -228,36 +920,113 @@ function makeScene(canvas, select) {
     }
     schedule();
   });
+
   canvas.addEventListener("pointerup", event => {
     if (!drag || event.pointerId !== drag.id) return;
     const click = !drag.moved;
     drag = null;
     if (!click) return;
     const rect = canvas.getBoundingClientRect();
+    const px = event.clientX - rect.left, py = event.clientY - rect.top;
+    if (viewMode === "walk" && miniBox &&
+        px >= miniBox.x && px <= miniBox.x + miniBox.w &&
+        py >= miniBox.y && py <= miniBox.y + miniBox.h) {
+      const world = miniBox.unmapPt(px, py);
+      walk.x = world.x;
+      walk.z = world.z;
+      const cur = locateWalkRoom();
+      if (cur) walk.y = roomFloor(cur) + walk.eye;
+      notifyWalk();
+      schedule();
+      return;
+    }
     for (let i = hits.length - 1; i >= 0; i--) {
       const { outline, room, f } = hits[i];
-      if (contains(outline, event.clientX - rect.left, event.clientY - rect.top)) {
+      if (contains(outline, px, py)) {
         select(room, f);
         return;
       }
     }
   });
+
   canvas.addEventListener("lostpointercapture", event => {
     if (drag && event.pointerId === drag.id) drag = null;
   });
+
+  if (typeof window.addEventListener === "function") {
+    const typing = target => target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+    window.addEventListener("keydown", event => {
+      if (viewMode !== "walk" || typing(event.target)) return;
+      if (["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyQ", "KeyE", "ShiftLeft", "ShiftRight"].includes(event.code)) {
+        event.preventDefault();
+        keys.add(event.code);
+        ensureWalkLoop();
+      } else if (event.code === "KeyR") {
+        initWalk(locateWalkRoom() || active);
+        schedule();
+      }
+    });
+    window.addEventListener("keyup", event => {
+      keys.delete(event.code);
+    });
+    window.addEventListener("blur", () => {
+      keys.clear();
+      holdMove = { forward: 0, right: 0, turn: 0 };
+      stopWalkLoop();
+    });
+  }
+
   new ResizeObserver(schedule).observe(canvas);
   return {
-    update(visible, room, furniture, preview, overhead) {
+    update(visible, room, furniture, preview, overhead, mode = overhead ? "top" : "orbit") {
+      const enteringWalk = mode === "walk" && viewMode !== "walk";
+      const roomsChanged = visible.length !== rooms.length || visible.some((r, i) => r.id !== rooms[i]?.id || r.group !== rooms[i]?.group);
       rooms = visible;
       active = room;
       selected = furniture;
       poses = preview;
       top = overhead;
+      viewMode = mode;
+      if (mode === "walk") {
+        if (enteringWalk || roomsChanged || !walk.initialized) {
+          initWalk(room);
+        } else {
+          notifyWalk();
+        }
+      } else {
+        stopWalkLoop();
+        keys.clear();
+        holdMove = { forward: 0, right: 0, turn: 0 };
+        lastNotifiedRoomId = null;
+      }
       schedule();
     },
-    fit() { reset(); schedule(); },
+    fit() {
+      if (viewMode === "walk") initWalk(active || rooms[0]);
+      else reset();
+      schedule();
+    },
+    teleport(targetRoom) {
+      if (!targetRoom) return;
+      initWalk(targetRoom);
+      schedule();
+    },
+    setHoldMove(forward, right, turn = 0) {
+      holdMove = { forward, right, turn };
+      if (forward || right || turn) ensureWalkLoop();
+    },
+    toggleCollision() {
+      walk.collide = !walk.collide;
+      return walk.collide;
+    },
+    isCollisionEnabled: () => walk.collide,
+    getWalkRoom: locateWalkRoom,
     clear() {
-      active = selected = poses = drag = null;
+      stopWalkLoop();
+      keys.clear();
+      holdMove = { forward: 0, right: 0, turn: 0 };
+      walk.initialized = false;
+      active = selected = poses = drag = miniBox = null;
       hits = [];
       rooms = [];
       ctx.clearRect(0, 0, canvas.width, canvas.height);

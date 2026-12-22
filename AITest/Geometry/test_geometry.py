@@ -6,7 +6,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import Mock
 
-from server.geometry import split, stitch, suggest, validate
+from server.geometry import compose, split, stitch, suggest, validate
 
 
 def pose(x, z, yaw=0, y=0.4):
@@ -334,6 +334,43 @@ class SplitTest(unittest.TestCase):
                      ({"x": 0.05, "z": -1}, {"x": 0.05, "z": 5})):
             with self.subTest(a=a, b=b), self.assertRaises(ValueError):
                 split(r, a, b, "A", "B")
+
+
+class ComposeTest(unittest.TestCase):
+    def test_manual_compose_moves_whole_group_and_aligns_floor(self):
+        base = room("living", "g1")
+        base["surfaces"] = [surface("wall", 2.5, 0, width=5.0, height=2.8, floor=0.0, key="w1")]
+        other = room("bed", "g2")
+        other["surfaces"] = [surface("wall", 2.5, 0, width=5.0, height=2.8, floor=0.4, key="w2")]
+        sibling = room("closet", "g2", ((5, 0), (7, 0), (7, 2), (5, 2)))
+        sibling["surfaces"] = [surface("wall", 6.0, 0, width=2.0, height=2.8, floor=0.4, key="w3")]
+        merged = compose([base, other, sibling], "living", "bed", offset=dict(x=5.0, z=0.0, yaw=0.0))
+        self.assertEqual({r["group"] for r in merged}, {"g1"})
+        # 地面高度差 0.4m 应被自动抵消，与 base 保持同一层高。
+        base_wall_y = merged[0]["surfaces"][0]["pose"]["y"]
+        self.assertAlmostEqual(merged[1]["surfaces"][0]["pose"]["y"], base_wall_y, places=5)
+        self.assertAlmostEqual(merged[2]["polygon"][0]["x"], 10.0, places=5)
+
+    def test_portal_compose_aligns_doors_face_to_face(self):
+        a = room("living", "g1")
+        b = room("study", "g2")
+        a["surfaces"].append(surface("door", 2.5, 4.0, width=0.9, height=2.1, key="doorA"))
+        b["surfaces"].append(surface("door", 2.5, 0.0, width=0.9, height=2.1, key="doorB"))
+        merged = compose([a, b], "living", "study", portal_pair=("doorA", "doorB"))
+        self.assertEqual({r["group"] for r in merged}, {"g1"})
+        door_a = next(s for s in merged[0]["surfaces"] if s["id"] == "doorA")
+        door_b = next(s for s in merged[1]["surfaces"] if s["id"] == "doorB")
+        self.assertAlmostEqual(door_a["pose"]["x"], door_b["pose"]["x"], places=5)
+        self.assertAlmostEqual(door_a["pose"]["z"], door_b["pose"]["z"], places=5)
+
+    def test_compose_rejects_overlap_and_same_group(self):
+        a = room("living", "g1")
+        b = room("study", "g2")
+        with self.assertRaises(ValueError):
+            compose([a, b], "living", "study", offset=dict(x=1.0, z=0.0, yaw=0.0))
+        b["group"] = "g1"
+        with self.assertRaises(ValueError):
+            compose([a, b], "living", "study", offset=dict(x=10.0, z=0.0, yaw=0.0))
 
 
 if __name__ == "__main__":

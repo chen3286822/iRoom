@@ -37,6 +37,10 @@
       <symbol id="i-pin" viewBox="0 0 24 24"><path d="M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.4"/></symbol>
       <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 6h16m-14 0 1 15h10l1-15m-9 0V3h6v3m-5 4v7m4 0v-7"/></symbol>
       <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+      <symbol id="i-walk" viewBox="0 0 24 24"><circle cx="13" cy="4.5" r="2"/><path d="M9 21l2.5-6.5L10 10l4-1 2 4h3M11.5 14.5L15 17v4M10 10l-3 2v3"/></symbol>
+      <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/><path d="M9 21v-7h6v7"/></symbol>
+      <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8m0-5v5h-5"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1Z"/></symbol>
     </defs>
   </svg>
   <header>
@@ -49,6 +53,7 @@
     </form>
     <div id="account" hidden>
       <span id="ai" class="badge"></span>
+      <button class="square" id="settings" title="设置" aria-label="设置"><svg class="icon"><use href="#i-settings"/></svg></button>
       <button class="square" id="refresh" title="刷新数据" aria-label="刷新数据"><svg class="icon"><use href="#i-refresh"/></svg></button>
       <button class="square" id="logout" title="断开连接" aria-label="断开连接"><svg class="icon"><use href="#i-exit"/></svg></button>
     </div>
@@ -155,7 +160,10 @@
         <p class="kicker">开始采集</p>
         <h1>添加第一个房间</h1>
         <p>用支持 LiDAR 的 iPhone Pro 连接同一服务，在 iRoom 中完成扫描并上传。连续扫描的房间可以一起查看。</p>
-        <button class="primary" id="retry">刷新房间</button>
+        <div class="actions">
+          <button class="quiet" id="open-example" type="button">浏览示例家庭</button>
+          <button class="primary" id="retry">刷新房间</button>
+        </div>
       </section>
     </div>
   </main>
@@ -168,6 +176,7 @@
         <div id="view-options"></div>
         <div id="compare"></div>
         <div id="zoom"></div>
+        <div id="walk-hud" hidden></div>
         <span class="stamp">结构示意 · 非实拍模型</span>
       </div>
       <div id="stage-foot"></div>
