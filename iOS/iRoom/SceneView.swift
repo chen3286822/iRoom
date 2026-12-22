@@ -148,7 +148,8 @@ final class RoomViewport: UIView {
             if drag?.node === node && (!item.movable || node.pose != pose) { drag = nil }
             node.move(to: pose)
             node.setStyle(input.style)
-            node.update(item, url: item.model.flatMap { input.models[$0] })
+            let uploaded = item.model.flatMap { input.models[$0] } ?? item.generatedUsdz.flatMap { input.models[$0] }
+            node.update(item, url: uploaded)
             node.highlight(item.id == selection)
         }
         if roomsChanged {

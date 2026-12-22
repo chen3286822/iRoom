@@ -41,6 +41,19 @@ struct Compartment: Codable, Identifiable, Equatable {
     var items: [Item] = []
 }
 
+struct SurfaceMaterial: Codable, Equatable {
+    var material: String
+    var tint: String?
+}
+
+struct RoomAppearance: Codable, Equatable {
+    var floor: SurfaceMaterial?
+    var wall: SurfaceMaterial?
+    var ceiling: SurfaceMaterial?
+    var source: String?
+    var updatedAt: String?
+}
+
 struct Furniture: Codable, Identifiable, Equatable {
     var id: String
     var name: String
@@ -52,7 +65,11 @@ struct Furniture: Codable, Identifiable, Equatable {
     var attributes: [String] = []
     var sampleAsset: String?
     var sampleYaw: Double?
+    var asset: String?
+    var assetYaw: Double?
     var model: String?
+    var generatedModel: String?
+    var generatedUsdz: String?
     var photo: String?
     var containers: [Compartment] = []
 }
@@ -75,6 +92,9 @@ struct Room: Codable, Identifiable, Equatable {
     var usdz: String?
     var raw: String?
     var structure: String?
+    var frames: String?
+    var appearance: RoomAppearance?
+    var floorAO: String?
 }
 
 struct Layout: Codable, Identifiable {
@@ -94,6 +114,8 @@ struct HomeState: Codable {
     var layouts: [Layout]
     var ai: Bool
     var provider: String?
+    var gen3d: Bool?
+    var gen3dProvider: String?
     var isExample: Bool?
 }
 

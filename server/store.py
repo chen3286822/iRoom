@@ -4,7 +4,7 @@ import uuid
 from contextlib import closing
 from copy import deepcopy
 
-from . import geometry
+from . import enhance, geometry
 from .scene import array, check_edit, check_pose, identifier, require, text, validate_rooms
 
 
@@ -30,8 +30,9 @@ def proposal(room, title, poses):
 
 
 class Store:
-    def __init__(self, folder, assistant):
+    def __init__(self, folder, assistant, generator3d=None):
         self.ai = assistant
+        self.generator3d = generator3d or enhance.Generator3D()
         self.folder = folder
         folder.mkdir(parents=True, exist_ok=True)
         self.db = folder / "home.sqlite3"
@@ -45,7 +46,7 @@ class Store:
 
     def media(self, uid, ext=None):
         name = identifier(uid)
-        for suffix in ([ext] if ext else ("jpg", "json", "usdz")):
+        for suffix in ([ext] if ext else ("jpg", "png", "json", "glb", "usdz")):
             path = self.folder / f"{name}.{suffix}"
             if path.is_file():
                 return path
@@ -58,7 +59,8 @@ class Store:
             rooms = [json.loads(row[0]) for row in db.execute("SELECT scene FROM rooms ORDER BY rowid")]
             layouts = [json.loads(row[0]) for row in db.execute("SELECT plan FROM layouts ORDER BY rowid")]
         return dict(home="我的家", floor="一层", revision=version, rooms=rooms, layouts=layouts,
-                    ai=bool(self.ai.provider), provider=self.ai.provider)
+                    ai=bool(self.ai.provider), provider=self.ai.provider,
+                    gen3d=bool(self.generator3d.url), gen3dProvider=self.generator3d.provider)
 
     def save(self, state):
         with closing(sqlite3.connect(self.db)) as db, db:
@@ -183,6 +185,28 @@ class Store:
             while new_group in existing:
                 new_group = uuid.uuid4().hex
             target["group"] = new_group
+        elif action == "enhance":
+            original = by_id(rooms, data["roomId"])
+            consent = data.get("consent") is True
+            enhanced, _ = enhance.enhance_room(original, self, consent=consent)
+            pending = rooms.copy()
+            pending[rooms.index(original)] = enhanced
+            validate_rooms(pending, self.media, rooms)
+            state["rooms"] = pending
+        elif action == "generate3d":
+            require(data.get("consent") is True, "请确认本次照片发送给 3D 生成服务")
+            room = by_id(rooms, data["roomId"])
+            furniture = by_id(room["furniture"], data["furnitureId"])
+            photo_id = data.get("photo") or furniture.get("photo")
+            require(photo_id, "该家具尚未拍摄参考照片")
+            photo_bytes = self.media(photo_id, "jpg").read_bytes()
+            glb_bytes = self.generator3d.generate_glb(photo_bytes)
+            uid = uuid.uuid4().hex
+            (self.folder / f"{uid}.glb").write_bytes(glb_bytes)
+            furniture["generatedModel"] = uid
+            if not furniture.get("photo"):
+                furniture["photo"] = photo_id
+            validate_rooms(rooms, self.media, rooms)
         else:
             raise ValueError("未知操作")
         return self.save(state)

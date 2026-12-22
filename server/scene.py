@@ -64,8 +64,13 @@ def validate_rooms(rooms, media, previous):
     for room in array(rooms, 200):
         node(room)
         identifier(room["group"])
-        for field in ("usdz", "structure", "raw"):
-            attachment(room, field, "json" if field == "raw" else "usdz")
+        for field in ("usdz", "structure", "raw", "frames"):
+            attachment(room, field, "json" if field in ("raw", "frames") else "usdz")
+        if room.get("floorAO") is not None:
+            attachment(room, "floorAO", "png")
+        if room.get("appearance") is not None:
+            from .enhance import validate_appearance
+            room["appearance"] = validate_appearance(room["appearance"])
         require(len(array(room["polygon"])) >= 3, "未得到有效房间轮廓，请补扫")
         for p in room["polygon"]:
             numeric(p, ("x", "z"))
@@ -85,7 +90,14 @@ def validate_rooms(rooms, media, previous):
             terms(f, "aliases")
             terms(f, "attributes")
             attachment(f, "model", "usdz")
+            attachment(f, "generatedModel", "glb")
+            attachment(f, "generatedUsdz", "usdz")
             attachment(f, "photo", "jpg")
+            if f.get("asset") is not None:
+                from .enhance import FURNITURE_ASSETS
+                require(isinstance(f["asset"], str) and f["asset"] in FURNITURE_ASSETS, "不支持的家具模型库资源")
+            if f.get("assetYaw") is not None:
+                require(type(f["assetYaw"]) in (int, float) and math.isfinite(f["assetYaw"]), "无效的模型旋转角度")
             for c in array(f.setdefault("containers", [])):
                 node(c)
                 for i in array(c.setdefault("items", [])):

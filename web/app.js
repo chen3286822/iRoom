@@ -3,6 +3,22 @@
 (() => {
   const $ = id => document.getElementById(id);
   const modal = $("modal");
+  const mediaUrls = new Map();
+  function fetchMediaUrl(id) {
+    if (!id || !code) return Promise.resolve(null);
+    if (!mediaUrls.has(id)) {
+      mediaUrls.set(id, api("media/" + encodeURIComponent(id), undefined, true)
+        .then(blob => URL.createObjectURL(blob))
+        .catch(() => { mediaUrls.delete(id); return null; }));
+    }
+    return mediaUrls.get(id);
+  }
+  function clearMediaUrls() {
+    for (const pending of mediaUrls.values()) {
+      pending.then(url => { if (url) URL.revokeObjectURL(url); });
+    }
+    mediaUrls.clear();
+  }
   const scene = makeScene($("scene"), (r, f) => {
     if (f) chooseFurniture(r, f);
     else if (r !== room) chooseRoom(r);
@@ -12,11 +28,20 @@
       renderWalkHud();
       updateStageFoot();
     }
-  });
+  }, null, fetchMediaUrl);
   let code, state, realState, exampleState, room, furniture, hitId, preview, walkRoom;
   let showExampleWhenHasHome = false, hideExampleWhenEmpty = false;
   let tab = "标签", combined = true, overhead = false, viewMode = "orbit", showChange = true;
   let busy = false, toastTimer, photoURL;
+  const assetLabels = new Map(Object.entries({
+    bed: "双人床", buffet: "餐边柜 / 矮柜", chair: "餐椅", coffee: "茶几",
+    console: "电视柜 / 地柜", desk: "书桌", dining: "餐桌", dishwasher: "洗碗机",
+    double: "双台盆洗手台", drawer: "床头柜 / 抽屉柜", fridge: "双门冰箱",
+    kitchen: "厨房水槽", lounge: "单人休闲椅", office: "办公椅", oven: "嵌入式烤箱",
+    shelf: "书架 / 置物架", sink: "洗手台", sofa: "布艺沙发", stove: "燃气灶",
+    toilet: "马桶", tub: "浴缸", tv: "电视", vanity: "镜柜 / 浴室柜",
+    wardrobe: "衣柜 / 高柜", washer: "洗衣机"
+  }));
   const isExampleMode = () => !!state?.isExample;
   const hasRealHome = () => !!realState?.rooms?.length;
   const group = () => state.rooms.filter(r => r.group === room.group);
@@ -230,6 +255,7 @@
   }
   function disconnect(reason = "") {
     close();
+    clearMediaUrls();
     code = state = realState = exampleState = room = furniture = preview = hitId = walkRoom = null;
     showExampleWhenHasHome = hideExampleWhenEmpty = false;
     tab = "标签";
@@ -531,6 +557,44 @@
       setTimeout(() => URL.revokeObjectURL(link.href), 30000);
     }, event.currentTarget), "asset", "download");
   }
+  function roomAppearanceDialog() {
+    const app = room.appearance || {};
+    const floorMat = el("select");
+    for (const [val, text] of [["oakFloor", "橡木地板"], ["stoneFloor", "瓷砖 / 石材"]]) {
+      const opt = el("option", "", text);
+      opt.value = val;
+      opt.selected = (app.floor?.material || (/厨|卫|厕|浴/.test(room.name) ? "stoneFloor" : "oakFloor")) === val;
+      floorMat.append(opt);
+    }
+    const colorInput = fallback => {
+      const inp = el("input");
+      inp.type = "color";
+      inp.value = /^#[0-9a-fA-F]{6}$/.test(fallback || "") ? fallback : "#ead7bf";
+      return inp;
+    };
+    const floorTint = colorInput(app.floor?.tint || "#ead7bf");
+    const wallTint = colorInput(app.wall?.tint || "#f2ede4");
+    const ceilTint = colorInput(app.ceiling?.tint || "#faf9f6");
+    const useAi = checkbox(false);
+    const aiRow = state.ai ? check(useAi, "授权发送一张关键帧给 AI 识别真实材质与色调") : meta(aiOff);
+    const enhanceBtn = button("自动匹配材质、家具模型与光照 AO", event => perform(async () => {
+      await save("enhance", { roomId: room.id, consent: state.ai && useAi.checked }, "房间外观已照片级美化");
+    }, event.currentTarget), "quiet");
+    editor("房间外观与材质", [
+      div("stack tight", el("h4", "", "一键美化"), aiRow, enhanceBtn,
+        note("自动为未建模家具匹配高清 PBR 模型库、从关键帧采样墙地色调并生成接触阴影 AO。")),
+      div("stack tight", el("h4", "", "手动微调"),
+        label("地板材质", floorMat),
+        div("row", label("地板色调", floorTint), label("墙面色调", wallTint), label("天花色调", ceilTint)))
+    ], "保存材质", () => editRoom(r => {
+      r.appearance = {
+        floor: { material: floorMat.value, tint: floorTint.value },
+        wall: { material: "plasterWall", tint: wallTint.value },
+        ceiling: { material: "plasterWall", tint: ceilTint.value },
+        source: "manual"
+      };
+    }, "房间材质已保存"));
+  }
   function roomSettings() {
     if (isExampleMode()) {
       dialog("示例房间（只读）",
@@ -539,10 +603,13 @@
       return;
     }
     const name = field(room.name);
+    const enhanceBtn = button("照片级美化与材质设置", roomAppearanceDialog, "quiet");
     const assets = div("stack tight", el("h4", "", "原始扫描附件"));
     if (room.usdz) assets.append(download(room.usdz, "房间扫描 · USDZ", "usdz"));
     if (room.structure) assets.append(download(room.structure, "拼合结构 · USDZ", "usdz"));
     if (room.raw) assets.append(download(room.raw, "原始数据 · JSON", "json"));
+    if (room.frames) assets.append(download(room.frames, "关键帧清单 · JSON", "json"));
+    if (room.floorAO) assets.append(download(room.floorAO, "地面接触阴影 · PNG", "png"));
     assets.append(meta(assets.children.length === 1 ? "暂无附件" : "原始扫描不包含后续布局调整。"));
     const detachBtn = group().length > 1 ? button("移出当前扫描组", () => confirmAction("移出扫描组？",
       `将「${room.name}」移到独立扫描组，便于重新拼合位置。家具和库存不受影响。`, "确认移出",
@@ -550,7 +617,7 @@
     const remove = button("删除房间", () => confirmAction("删除房间？",
       `将删除「${room.name}」及其家具、全部库存和布局记录，无法撤销。`, "确认删除",
       () => save("delete", { roomId: room.id }, "已删除房间"), true), "quiet danger", "trash");
-    editor("房间设置", [label("房间名称", name), assets, detachBtn, remove].filter(Boolean), "保存名称",
+    editor("房间设置", [label("房间名称", name), enhanceBtn, assets, detachBtn, remove].filter(Boolean), "保存名称",
       () => editRoom(r => { r.name = required(name); }, "房间名称已保存"));
   }
 
@@ -834,19 +901,79 @@
     if (!state.ai) node.title = aiOff;
     return node;
   }
+  function editFurnitureModel() {
+    if (isExampleMode()) { toast("示例家庭仅供预览与漫游，无法修改"); return; }
+    const f = furniture;
+    const select = el("select");
+    const none = el("option", "", "自动 / 程序化示意");
+    none.value = "";
+    select.append(none);
+    for (const [id, title] of assetLabels.entries()) {
+      const opt = el("option", "", `${title} (${id})`);
+      opt.value = id;
+      opt.selected = f.asset === id;
+      select.append(opt);
+    }
+    const yawSelect = el("select");
+    const currentDeg = Math.round(((f.assetYaw || 0) * 180 / Math.PI) % 360 + 360) % 360;
+    for (const deg of [0, 90, 180, 270]) {
+      const opt = el("option", "", `${deg}°`);
+      opt.value = String(deg);
+      opt.selected = Math.abs(currentDeg - deg) < 45 || (deg === 0 && currentDeg >= 315);
+      yawSelect.append(opt);
+    }
+    editor("更换家具外观模型", [
+      label("模型库资产（GLB / USDZ 同步）", select),
+      label("模型朝向微调", yawSelect),
+      note("切换后在漫游模式中会按扫描包围盒尺寸自动缩放贴合。")
+    ], "保存外观", () => editRoom((_, item) => {
+      if (select.value) {
+        item.asset = select.value;
+        item.assetYaw = Number(yawSelect.value) * Math.PI / 180;
+      } else {
+        delete item.asset;
+        delete item.assetYaw;
+      }
+    }, "家具外观已更新"));
+  }
+  function generate3DDialog() {
+    const f = furniture;
+    if (!state.gen3d || !f.photo) return;
+    const consent = permission("授权将此家具参考照片发送到已配置的 3D 生成服务（" + (state.gen3dProvider || "TRELLIS/Hunyuan3D") + "）生成 PBR 模型（GLB）。");
+    editor("图生 3D（PBR 模型）", [
+      note("将根据当前家具参考照片生成完整闭环的 3D 网格与 PBR 材质，适合靠墙或难以绕拍的大件家具。"),
+      consent.view
+    ], "授权并生成", () => save("generate3d", {
+      roomId: room.id, furnitureId: f.id, photo: f.photo, consent: consent.allowed()
+    }, "3D PBR 模型已生成"));
+  }
   function renderLabels(body) {
     const f = furniture;
     const size = [f.size.width, f.size.depth, f.size.height].map(number).join(" × ");
+    const sourceBadge = f.model ? "实拍 USDZ" : f.generatedModel ? "AI 3D 模型"
+      : f.sampleAsset ? "内置示例模型" : f.asset ? "模型库 PBR" : "程序化示意";
     body.append(div("block stack",
       div("spread", el("h2", "grow", f.name), tool("审核家具标签", "edit", editLabels)),
       div("row wrap", badge(f.movable ? "可移动" : "固定", f.movable ? "" : "neutral"),
-        badge(categories.get(f.category) || f.category, "neutral")),
+        badge(categories.get(f.category) || f.category, "neutral"),
+        badge(sourceBadge, f.model || f.generatedModel || f.asset || f.sampleAsset ? "" : "neutral")),
       meta(`宽 × 深 × 高 · ${size} m`),
       div("stack tight", el("h4", "", "别名"), el("p", "", f.aliases.join("、") || "未设置")),
       div("stack tight", el("h4", "", "属性"), el("p", "", f.attributes.join("、") || "未设置")),
       button("审核标签", editLabels, "primary", "edit")));
-    const media = div("block stack", el("h3", "", "实拍与重建"),
-      f.sampleAsset ? note("漫游中展示内置家具模型。") : f.model ? download(f.model, "实拍重建模型 · USDZ", "usdz") : note("暂无实拍模型。请使用 iPhone 绕拍家具并完成重建。"),
+    const gen3dBtn = !isExampleMode() ? button("图生 3D（PBR）", generate3DDialog, "quiet") : null;
+    if (gen3dBtn && (!state.gen3d || !f.photo)) {
+      gen3dBtn.disabled = true;
+      gen3dBtn.title = !state.gen3d ? "未配置 IROOM_3D_BASE 服务" : "请先拍摄或增强提取家具照片";
+    }
+    const media = div("block stack", el("h3", "", "外观与重建"),
+      f.generatedModel ? download(f.generatedModel, "AI 生成 PBR 模型 · GLB", "glb") : null,
+      f.model ? download(f.model, "实拍重建模型 · USDZ", "usdz") : null,
+      f.sampleAsset ? note("漫游中展示内置家具模型。")
+        : f.asset ? note(`漫游中展示模型库资产：${assetLabels.get(f.asset) || f.asset}。`)
+        : (!f.model && !f.generatedModel ? note("暂无高清模型。可在房间设置一键美化匹配模型库，或使用 iPhone 绕拍重建。") : null),
+      !isExampleMode() ? button("更换模型库外观", editFurnitureModel, "quiet") : null,
+      gen3dBtn,
       f.photo ? download(f.photo, "家具照片 · JPEG", "jpg") : null,
       aiButton("单张照片识别标签"),
       meta(state.ai ? "识别前需单次授权，候选标签需人工确认。" : aiOff));

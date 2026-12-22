@@ -207,7 +207,8 @@ final class FurnitureNode {
     }
 
     func update(_ furniture: Furniture, url uploaded: URL?) {
-        let url = uploaded ?? furniture.sampleAsset.flatMap { name -> URL? in
+        let bundledName = furniture.sampleAsset ?? furniture.asset
+        let url = uploaded ?? bundledName.flatMap { name -> URL? in
             guard furniture.model == nil, name.allSatisfy({ $0.isASCII && $0.isLowercase }) else { return nil }
             return Bundle.main.url(forResource: name, withExtension: "usdz")
         }
@@ -234,16 +235,19 @@ final class FurnitureNode {
                 self.onModelChange?()
             } receiveValue: { [weak self] asset in
                 guard let self, self.source == url else { return }
-                self.fit(asset)
+                self.fit(asset, isUploaded: uploaded != nil)
                 self.onModelChange?()
             }
     }
 
-    private func fit(_ asset: Entity) {
+    private func fit(_ asset: Entity, isUploaded: Bool) {
         // 保留 USDZ 内部节点变换和材质，在外层按扫描尺寸缩放并抵消原点偏移。
         let container = Entity()
-        if furniture.model == nil, let angle = furniture.sampleYaw {
-            asset.orientation = simd_quatf(angle: Float(angle), axis: [0, 1, 0]) * asset.orientation
+        if !isUploaded {
+            let angle = furniture.sampleAsset != nil ? (furniture.sampleYaw ?? 0) : (furniture.assetYaw ?? 0)
+            if angle != 0 {
+                asset.orientation = simd_quatf(angle: Float(angle), axis: [0, 1, 0]) * asset.orientation
+            }
         }
         container.addChild(asset)
         let bounds = container.visualBounds(relativeTo: container)
@@ -255,7 +259,10 @@ final class FurnitureNode {
         container.position = fit.offset
         root.addChild(container)
         model = container
-        status = furniture.model == nil ? "示例模型" : "实拍重建"
+        if furniture.model != nil { status = "实拍重建" }
+        else if furniture.generatedUsdz != nil && isUploaded { status = "AI 3D 模型" }
+        else if furniture.sampleAsset != nil { status = "示例模型" }
+        else { status = "模型库 PBR" }
         updateAppearance()
     }
 }

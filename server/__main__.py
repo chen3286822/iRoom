@@ -23,7 +23,9 @@ from .scene import require, search
 from .store import Conflict, Store
 
 WEB = Path(__file__).resolve().parents[1] / "web"
-LIMITS = {"json": 24, "jpg": 10, "usdz": 512}
+LIMITS = {"json": 24, "jpg": 10, "png": 24, "glb": 128, "usdz": 512}
+mimetypes.add_type("model/gltf-binary", ".glb")
+mimetypes.add_type("model/vnd.usdz+zip", ".usdz")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -70,6 +72,21 @@ class Handler(BaseHTTPRequestHandler):
                     require(zipfile.is_zipfile(tmp), "无效的 USDZ")
                 elif ext == "json":
                     json.loads(tmp.read_bytes())
+                elif ext == "png":
+                    with tmp.open("rb") as image:
+                        require(image.read(8) == b"\x89PNG\r\n\x1a\n", "请选择 PNG 图片")
+                elif ext == "glb":
+                    with tmp.open("rb") as model:
+                        header = model.read(12)
+                    file_size = tmp.stat().st_size
+                    require(
+                        len(header) == 12
+                        and file_size >= 20
+                        and header[:4] == b"glTF"
+                        and int.from_bytes(header[4:8], "little") == 2
+                        and int.from_bytes(header[8:12], "little") <= file_size,
+                        "无效的 GLB 模型",
+                    )
                 else:
                     with tmp.open("rb") as image:
                         require(image.read(3) == b"\xff\xd8\xff", "请选择 JPEG 照片")

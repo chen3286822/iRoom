@@ -79,12 +79,16 @@ struct Service {
         return media.id
     }
 
-    func model(_ id: String) async throws -> URL {
+    func download(_ id: String, ext: String) async throws -> URL {
         let (file, response) = try await session.download(for: request("media/\(id)"))
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Notice("无法下载实拍模型") }
-        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".usdz")
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Notice("无法下载附件") }
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
         try FileManager.default.moveItem(at: file, to: target)
         return target
+    }
+
+    func model(_ id: String) async throws -> URL {
+        try await download(id, ext: "usdz")
     }
 
     func recognize(photo: String, furniture: Bool) async throws -> [Candidate] {
@@ -107,6 +111,7 @@ final class Household: ObservableObject {
     @Published private(set) var state: HomeState?
     @Published private(set) var example: HomeState?
     @Published private(set) var models: [String: URL] = [:]
+    @Published private(set) var floorAOs: [String: URL] = [:]
     @Published var pending: [ScannedRoom] = []
     private(set) var service: Service?
 
@@ -119,7 +124,9 @@ final class Household: ObservableObject {
 
     func unpair() {
         for url in models.values { try? FileManager.default.removeItem(at: url) }
+        for url in floorAOs.values { try? FileManager.default.removeItem(at: url) }
         models = [:]
+        floorAOs = [:]
         example = nil
         service = nil
         state = nil
@@ -138,9 +145,15 @@ final class Household: ObservableObject {
 
     func loadModels(_ rooms: [Room]) async throws {
         guard let service else { return }
-        for id in rooms.flatMap(\.furniture).compactMap(\.model) where models[id] == nil {
+        for f in rooms.flatMap(\.furniture) {
+            for id in [f.model, f.generatedUsdz].compactMap({ $0 }) where models[id] == nil {
+                try Task.checkCancellation()
+                models[id] = try await service.model(id)
+            }
+        }
+        for id in rooms.compactMap(\.floorAO) where floorAOs[id] == nil {
             try Task.checkCancellation()
-            models[id] = try await service.model(id)
+            floorAOs[id] = try await service.download(id, ext: "png")
         }
     }
 
@@ -155,6 +168,7 @@ final class Household: ObservableObject {
     func syncScan() async throws {
         guard let service, let state, !pending.isEmpty else { return }
         var media: [URL: String] = [:]
+        var tempFiles: [URL] = []
         func save(_ file: URL, _ ext: String) async throws -> String {
             if let existing = media[file] { return existing }
             let id = try await service.upload(file, ext: ext)
@@ -167,10 +181,39 @@ final class Household: ObservableObject {
             room.raw = try await save(scan.raw, "json")
             room.usdz = try await save(scan.usdz, "usdz")
             if let url = scan.structure { room.structure = try await save(url, "usdz") }
+            if !scan.keyframes.isEmpty {
+                var uploadedFrames: [[String: Any]] = []
+                for kf in scan.keyframes {
+                    if let photoId = try? await save(kf.file, "jpg") {
+                        uploadedFrames.append([
+                            "photo": photoId,
+                            "pose": kf.pose,
+                            "intrinsics": kf.intrinsics,
+                            "width": kf.width,
+                            "height": kf.height
+                        ])
+                    }
+                }
+                if !uploadedFrames.isEmpty {
+                    let manifestURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent(UUID().uuidString + ".json")
+                    let data = try JSONSerialization.data(withJSONObject: ["frames": uploadedFrames])
+                    try data.write(to: manifestURL, options: .atomic)
+                    tempFiles.append(manifestURL)
+                    room.frames = try await save(manifestURL, "json")
+                }
+            }
             rooms.append(room)
         }
         try await update("rooms", ["rooms": rooms.jsonObject()], revision: state.revision)
+        // 上传后自动执行本地照片级美化（材质采样 + 高清家具模型匹配 + 接触阴影 AO），无需外部 AI 授权。
+        for room in rooms {
+            if let currentRev = self.state?.revision {
+                try? await update("enhance", ["roomId": room.id, "consent": false], revision: currentRev)
+            }
+        }
         pending = []
         for url in media.keys { try? FileManager.default.removeItem(at: url) }
+        for url in tempFiles { try? FileManager.default.removeItem(at: url) }
     }
 }

@@ -744,7 +744,7 @@ function createWebGLWalk(overlayCanvas) {
   };
 }
 
-function makeScene(canvas, select, onWalkState, previewRenderer = null) {
+function makeScene(canvas, select, onWalkState, previewRenderer = null, fetchMedia = null) {
   const ctx = canvas.getContext("2d");
   let glWalk, loadingWalk = false;
   function useLegacyWalk() {
@@ -765,7 +765,7 @@ function makeScene(canvas, select, onWalkState, previewRenderer = null) {
     }
     previewRenderer?.status("正在加载三维模型和材质…", true);
     import("./interior.js")
-      .then(module => { glWalk = module.createInterior(canvas, schedule); })
+      .then(module => { glWalk = module.createInterior(canvas, schedule, fetchMedia); })
       .catch(error => {
         console.warn("WebGL 2 初始化失败", error);
         useAlternateWalk();

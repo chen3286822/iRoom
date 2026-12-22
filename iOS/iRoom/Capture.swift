@@ -1,16 +1,26 @@
 import SwiftUI
 import AVFoundation
+import CoreImage
 #if !targetEnvironment(simulator)
 import RoomPlan
 import ARKit
 import simd
 #endif
 
+struct KeyframeRecord {
+    var file: URL
+    var pose: [Double]
+    var intrinsics: [Double]
+    var width: Double
+    var height: Double
+}
+
 struct ScannedRoom {
     var room: Room
     var usdz: URL
     var raw: URL
     var structure: URL?
+    var keyframes: [KeyframeRecord] = []
 }
 
 struct ScanView: View {
@@ -168,6 +178,7 @@ private typealias SurfaceNode = Surface
 private struct RoomRecord {
     let capture: CapturedRoom
     let name: String
+    let keyframes: [KeyframeRecord]
 
     static func export(_ records: [RoomRecord], to folder: URL) async throws -> [ScannedRoom] {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -189,7 +200,7 @@ private struct RoomRecord {
             let usdz = folder.appendingPathComponent(room.id + ".usdz")
             try JSONEncoder().encode(captured).write(to: raw, options: .atomic)
             try captured.export(to: usdz, exportOptions: .mesh)
-            return ScannedRoom(room: room, usdz: usdz, raw: raw, structure: structureURL)
+            return ScannedRoom(room: room, usdz: usdz, raw: raw, structure: structureURL, keyframes: record.keyframes)
         }
     }
 }
@@ -225,6 +236,10 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     @Published var name = ""
     private var pending: CapturedRoom?
     private var task: Task<Void, Never>?
+    private var samplerTask: Task<Void, Never>?
+    private var currentKeyframes: [KeyframeRecord] = []
+    private var lastFrameTransform: simd_float4x4?
+    private let ciContext = CIContext(options: nil)
     private var session: RoomCaptureSession { view.captureSession }
 
     override init() {
@@ -237,6 +252,70 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     nonisolated func encode(with coder: NSCoder) {}
     nonisolated func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
         false
+    }
+
+    private func startKeyframeSampler() {
+        samplerTask?.cancel()
+        currentKeyframes = []
+        lastFrameTransform = nil
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kf-" + UUID().uuidString)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        samplerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let self, !Task.isCancelled, self.phase == .scanning else { break }
+                self.captureKeyframeIfMoved(into: folder)
+            }
+        }
+    }
+
+    private func captureKeyframeIfMoved(into folder: URL) {
+        guard currentKeyframes.count < 60,
+              let frame = session.arSession.currentFrame,
+              case .normal = frame.camera.trackingState else { return }
+        let t = frame.camera.transform
+        if let last = lastFrameTransform {
+            let p0 = SIMD3<Float>(last.columns.3.x, last.columns.3.y, last.columns.3.z)
+            let p1 = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+            let moved = simd_distance(p0, p1)
+            let z0 = SIMD3<Float>(last.columns.2.x, last.columns.2.y, last.columns.2.z)
+            let z1 = SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
+            let cosAngle = max(-1, min(1, simd_dot(z0, z1)))
+            let rotated = acos(cosAngle)
+            if moved < 0.28 && rotated < 0.24 { return }
+        }
+        let buffer = frame.capturedImage
+        let ciImage = CIImage(cvPixelBuffer: buffer)
+        let origW = ciImage.extent.width
+        let origH = ciImage.extent.height
+        let maxSide = max(origW, origH)
+        let scale = maxSide > 1024 ? (1024.0 / maxSide) : 1.0
+        let scaled = scale < 1.0 ? ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ciImage
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent),
+              let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.72) else { return }
+        let outURL = folder.appendingPathComponent(UUID().uuidString + ".jpg")
+        guard (try? jpeg.write(to: outURL, options: .atomic)) != nil else { return }
+        let s = Double(scale)
+        let intr = frame.camera.intrinsics
+        let pose: [Double] = [
+            Double(t.columns.0.x), Double(t.columns.0.y), Double(t.columns.0.z), Double(t.columns.0.w),
+            Double(t.columns.1.x), Double(t.columns.1.y), Double(t.columns.1.z), Double(t.columns.1.w),
+            Double(t.columns.2.x), Double(t.columns.2.y), Double(t.columns.2.z), Double(t.columns.2.w),
+            Double(t.columns.3.x), Double(t.columns.3.y), Double(t.columns.3.z), Double(t.columns.3.w)
+        ]
+        let intrinsics: [Double] = [
+            Double(intr.columns.0.x) * s, Double(intr.columns.0.y) * s, Double(intr.columns.0.z),
+            Double(intr.columns.1.x) * s, Double(intr.columns.1.y) * s, Double(intr.columns.1.z),
+            Double(intr.columns.2.x) * s, Double(intr.columns.2.y) * s, Double(intr.columns.2.z)
+        ]
+        currentKeyframes.append(KeyframeRecord(
+            file: outURL,
+            pose: pose,
+            intrinsics: intrinsics,
+            width: Double(scaled.extent.width),
+            height: Double(scaled.extent.height)
+        ))
+        lastFrameTransform = t
     }
 
     func start() {
@@ -253,10 +332,13 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         coverage = RoomCoverage()
         guidance = "缓慢环视一周，扫过墙根、转角、门窗和家具。"
         session.run(configuration: .init())
+        startKeyframeSampler()
     }
 
     func finishRoom() {
         guard phase == .scanning else { return }
+        samplerTask?.cancel()
+        samplerTask = nil
         phase = .building
         session.stop(pauseARSession: false)
     }
@@ -285,6 +367,8 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
 
     nonisolated func captureSession(_ session: RoomCaptureSession, didEndWith data: CapturedRoomData, error: Error?) {
         Task { @MainActor in
+            samplerTask?.cancel()
+            samplerTask = nil
             guard phase == .building || phase == .scanning else { return }
             guard error == nil, phase == .building else {
                 phase = .failed
@@ -312,7 +396,11 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
 
     func saveRoom() {
         guard phase == .naming, let pending else { return }
-        records.append(RoomRecord(capture: pending, name: name.trimmingCharacters(in: .whitespacesAndNewlines)))
+        records.append(RoomRecord(capture: pending,
+                                  name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  keyframes: currentKeyframes))
+        currentKeyframes = []
+        lastFrameTransform = nil
         self.pending = nil
         phase = .ready
     }
@@ -326,6 +414,8 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     func export(_ completion: @escaping ([ScannedRoom]) -> Void) {
         guard !records.isEmpty, [.ready, .failed, .exportFailed].contains(phase) else { return }
         phase = .exporting
+        samplerTask?.cancel()
+        samplerTask = nil
         session.arSession.pause()
         interrupted = true
         task = Task {
@@ -347,6 +437,8 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     func interrupt(_ reason: String) {
         guard !interrupted, phase != .closed else { return }
         interrupted = true
+        samplerTask?.cancel()
+        samplerTask = nil
         if phase == .scanning || phase == .building {
             let scanning = phase == .scanning
             phase = .failed
@@ -360,6 +452,8 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     func close() {
         let scanning = phase == .scanning
         phase = .closed
+        samplerTask?.cancel()
+        samplerTask = nil
         task?.cancel()
         session.delegate = nil
         if scanning { session.stop() }
