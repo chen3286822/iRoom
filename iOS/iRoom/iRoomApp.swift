@@ -104,6 +104,8 @@ struct HomeView: View {
     @State private var layout = false
     @State private var whole = false
     @State private var uploading = false
+    @State private var deleting = false
+    @State private var roomToDelete: Room?
     @State private var displayMode: RoomDisplayMode = .wireframe
     @State private var error: String?
 
@@ -128,6 +130,23 @@ struct HomeView: View {
         guard !isShowingExample, let room, !whole else { return 0 }
         return SplitGeometry.autoSuggestions(for: room).count
     }
+    private var mediaLoadKeys: [String] {
+        var keys: [String] = []
+        for r in visible {
+            if let ao = r.floorAO { keys.append(ao) }
+            if let sp = r.splat { keys.append(sp) }
+            if let ft = r.floorTexture { keys.append(ft) }
+            for s in r.surfaces {
+                if let t = s.texture { keys.append(t) }
+            }
+            for f in r.furniture {
+                if let m = f.model { keys.append(m) }
+                if let g = f.generatedUsdz { keys.append(g) }
+                if let ft = f.frontTexture { keys.append(ft) }
+            }
+        }
+        return keys
+    }
 
     var body: some View {
         NavigationStack {
@@ -143,7 +162,7 @@ struct HomeView: View {
                         .padding().background(.background, in: RoundedRectangle(cornerRadius: 18))
                     }
                     if !house.pending.isEmpty {
-                        Button(uploading ? "正在保存扫描…" : "重试上传 \(house.pending.count) 个房间") {
+                        Button(uploading ? "正在打包高清关键帧与 LiDAR 点云…" : "重试上传 \(house.pending.count) 个房间") {
                             sync()
                         }.disabled(uploading)
                     }
@@ -244,9 +263,14 @@ struct HomeView: View {
                     Button("AI 拼合房间", systemImage: "square.on.square") { stitching = true }
                         .disabled(isShowingExample || groupCount < 2)
                     Divider()
+                    Button("删除当前房间", systemImage: "trash", role: .destructive) {
+                        roomToDelete = room
+                    }
+                    .disabled(isShowingExample || room == nil || whole || !house.pending.isEmpty || uploading || deleting)
+                    Divider()
                     Button("设置", systemImage: "gearshape") { settings = true }
                     Button("断开配对", systemImage: "wifi.slash", role: .destructive) { house.unpair() }
-                        .disabled(!house.pending.isEmpty || uploading)
+                        .disabled(!house.pending.isEmpty || uploading || deleting)
                 } label: { Image(systemName: "ellipsis.circle") }
             }
             .refreshable { await refresh() }
@@ -259,7 +283,7 @@ struct HomeView: View {
                     if !Task.isCancelled { self.error = error.localizedDescription }
                 }
             }
-            .task(id: visible.flatMap(\.furniture).compactMap(\.model)) {
+            .task(id: mediaLoadKeys) {
                 do { try await house.loadModels(visible) }
                 catch { if !Task.isCancelled { self.error = error.localizedDescription } }
             }
@@ -337,6 +361,19 @@ struct HomeView: View {
             }
             .sheet(isPresented: $layout) {
                 if let room { LayoutView(room: room, home: home) }
+            }
+            .alert(
+                "删除房间？",
+                isPresented: Binding(
+                    get: { roomToDelete != nil },
+                    set: { if !$0 { roomToDelete = nil } }
+                ),
+                presenting: roomToDelete
+            ) { target in
+                Button("取消", role: .cancel) { roomToDelete = nil }
+                Button("确认删除", role: .destructive) { deleteRoom(target) }
+            } message: { target in
+                Text("将删除「\(target.name)」及其家具、全部库存和布局记录，无法撤销。")
             }
             .notice($error)
         }
@@ -421,6 +458,14 @@ struct HomeView: View {
                         Button(r.name) { roomID = r.id; whole = false; selected = nil }
                             .buttonStyle(.bordered).buttonBorderShape(.capsule)
                             .tint(current.id == r.id && !whole ? Color.accentColor : Color.secondary)
+                            .contextMenu {
+                                if !isShowingExample {
+                                    Button("删除「\(r.name)」", systemImage: "trash", role: .destructive) {
+                                        roomToDelete = r
+                                    }
+                                    .disabled(!house.pending.isEmpty || uploading || deleting)
+                                }
+                            }
                     }
                     if activeHome.rooms.filter({ $0.group == current.group }).count > 1 {
                         Button("整组查看") { whole = true; selected = nil }
@@ -474,6 +519,22 @@ struct HomeView: View {
 
     private func refresh() async {
         do { try await house.refresh() } catch { self.error = error.localizedDescription }
+    }
+
+    private func deleteRoom(_ target: Room) {
+        roomToDelete = nil
+        deleting = true
+        Task {
+            defer { deleting = false }
+            do {
+                try await house.update("delete", ["roomId": target.id], revision: home.revision)
+                if roomID == target.id { roomID = nil }
+                selected = nil
+                whole = false
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 
     private func sync() {

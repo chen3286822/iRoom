@@ -46,7 +46,7 @@ class Store:
 
     def media(self, uid, ext=None):
         name = identifier(uid)
-        for suffix in ([ext] if ext else ("jpg", "png", "json", "glb", "usdz")):
+        for suffix in ([ext] if ext else ("jpg", "png", "json", "glb", "usdz", "zip", "ply", "splat")):
             path = self.folder / f"{name}.{suffix}"
             if path.is_file():
                 return path
@@ -101,6 +101,20 @@ class Store:
         elif action == "delete":
             rooms.remove(by_id(rooms, data["roomId"]))
             state["layouts"] = [p for p in plans if p["roomId"] != data["roomId"]]
+        elif action == "splat":
+            target = by_id(rooms, data["roomId"])
+            splat_id = identifier(data["splat"])
+            matched_ext = None
+            for ext in ("splat", "ply"):
+                try:
+                    self.media(splat_id, ext)
+                    matched_ext = ext
+                    break
+                except ValueError:
+                    continue
+            require(matched_ext is not None, "附件不存在或格式不匹配")
+            target["splat"] = splat_id
+            validate_rooms(rooms, self.media, rooms)
         elif action == "split":
             original = by_id(rooms, data["roomId"])
             name_a = text(data.get("nameA"))

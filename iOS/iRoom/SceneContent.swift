@@ -137,6 +137,8 @@ final class FurnitureNode {
     private(set) var status = "未重建"
     private var outline = [ModelEntity]()
     private var solidBox: ModelEntity
+    private var frontOverlay: ModelEntity?
+    private var frontOverlayURL: URL?
     private var model: Entity?
     private var source: URL?
     private var request: AnyCancellable?
@@ -194,12 +196,57 @@ final class FurnitureNode {
         updateAppearance()
     }
 
+    func setFallbackMaterial(color: UIColor, roughness: Float = 0.85) {
+        let material = SimpleMaterial(color: color, roughness: .float(roughness), isMetallic: false)
+        solidBox.model?.materials = [material]
+    }
+
+    func setFrontTexture(_ url: URL?, inwardSign: Float) {
+        guard url != frontOverlayURL else { return }
+        frontOverlayURL = url
+        frontOverlay?.removeFromParent()
+        frontOverlay = nil
+        guard let url, model == nil else { return }
+        let loadedTex: TextureResource? = {
+            if let cg = UIImage(contentsOfFile: url.path)?.cgImage,
+               let tex = try? TextureResource.generate(from: cg, options: .init(semantic: .color)) {
+                return tex
+            }
+            return try? TextureResource.load(contentsOf: url, options: .init(semantic: .color))
+        }()
+        guard let texture = loadedTex else { return }
+        let size = furniture.size.sceneSize
+        let hw = size.x / 2, hh = size.y / 2, z = inwardSign * (size.z / 2 + 0.005)
+        let rightDir: Float = inwardSign >= 0 ? -1 : 1
+        let leftX = -rightDir * hw
+        let rightX = rightDir * hw
+        var desc = MeshDescriptor(name: furniture.id + "-frontTex")
+        desc.positions = .init([
+            [leftX, hh, z],
+            [rightX, hh, z],
+            [rightX, -hh, z],
+            [leftX, -hh, z],
+        ])
+        desc.normals = .init(Array(repeating: [0, 0, inwardSign], count: 4))
+        desc.textureCoordinates = .init([[0, 1], [1, 1], [1, 0], [0, 0]])
+        desc.primitives = .triangles([0, 1, 2, 0, 2, 3])
+        guard let mesh = try? MeshResource.generate(from: [desc]) else { return }
+        var mat = PhysicallyBasedMaterial()
+        mat.baseColor = .init(tint: .white, texture: .init(texture))
+        mat.roughness = 0.65
+        mat.faceCulling = .none
+        let entity = ModelEntity(mesh: mesh, materials: [mat])
+        root.addChild(entity)
+        frontOverlay = entity
+    }
+
     private func updateAppearance() {
         let isSolid = style == .solid
         let hasModel = model != nil
         solidBox.isEnabled = isSolid && !hasModel
         let material = UnlitMaterial(color: selected ? SceneContent.accent : SceneContent.ink)
         let showEdges = selected || (!hasModel && !isSolid)
+        frontOverlay?.isEnabled = isSolid && !hasModel
         for edge in outline {
             edge.isEnabled = showEdges
             edge.model?.materials = [material]

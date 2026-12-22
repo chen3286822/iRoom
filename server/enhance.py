@@ -173,7 +173,7 @@ def validate_frames_manifest(data):
     return valid
 
 
-def match_furniture_asset(furniture, room_name=""):
+def match_furniture_asset(furniture, room_name="", floor_y=None):
     """Map RoomPlan category + semantic name/attributes to a bundled high-detail GLB/USDZ asset."""
     cat = (furniture.get("category") or "").casefold()
     text = " ".join([
@@ -182,10 +182,13 @@ def match_furniture_asset(furniture, room_name=""):
         " ".join(furniture.get("attributes") or []),
     ]).casefold()
     size = furniture.get("size") or {}
+    pose = furniture.get("pose") or {}
     w = float(size.get("width") or 0)
     h = float(size.get("height") or 0)
     d = float(size.get("depth") or 0)
     footprint_max = max(w, d)
+    bottom_y = float(pose["y"]) - h / 2.0 if "y" in pose else None
+    is_wall_mounted = floor_y is not None and bottom_y is not None and bottom_y > floor_y + 0.45
 
     def has(*words):
         return any(word in text for word in words)
@@ -229,10 +232,16 @@ def match_furniture_asset(furniture, room_name=""):
             return "lounge", 0.0
         return "chair", 0.0
     if cat == "storage":
-        if has("衣柜", "衣橱", "wardrobe", "高柜", "储物柜") and h >= 1.6:
+        if has("衣柜", "衣橱", "wardrobe", "高柜", "储物柜") and h >= 1.6 and not is_wall_mounted:
             return "wardrobe", 0.0
         if has("书架", "书柜", "置物架", "货架", "shelf"):
             return "shelf", 0.0
+        if is_wall_mounted:
+            # 吊柜不要套用落地餐边柜/衣柜模型，避免造型和高度严重失真。
+            return None, 0.0
+        if "厨" in room_name and not has("餐边", "酒柜", "buffet"):
+            # 厨房橱柜造型与木纹餐边柜差异大，留空由渲染端绘制简约平板柜体。
+            return None, 0.0
         if has("浴柜", "镜柜", "浴室柜", "vanity") or any(k in room_name for k in ("卫", "厕", "浴")):
             return "vanity", 0.0
         if has("电视柜", "视听柜", "地柜", "console") or h <= 0.58 and footprint_max >= 1.2:
@@ -536,21 +545,45 @@ def enhance_room(room, store, consent=False):
             raw = store.media(updated["frames"], "json").read_bytes()
             frames = validate_frames_manifest(json.loads(raw))
         except (ValueError, json.JSONDecodeError):
-            frames = []
+            try:
+                import zipfile
+                with zipfile.ZipFile(store.media(updated["frames"], "zip")) as zf:
+                    if "frames.json" in zf.namelist():
+                        frames = validate_frames_manifest(json.loads(zf.read("frames.json")))
+            except Exception:
+                frames = []
 
     def load_photo(uid):
-        return store.media(uid, "jpg").read_bytes()
+        try:
+            return store.media(uid, "jpg").read_bytes()
+        except ValueError:
+            if updated.get("frames"):
+                import zipfile
+                with zipfile.ZipFile(store.media(updated["frames"], "zip")) as zf:
+                    name = f"{uid}.jpg"
+                    if name in zf.namelist():
+                        return zf.read(name)
+            raise
 
-    # 1. Surface PBR material & tint estimation.
-    appearance = estimate_appearance(updated, frames, load_photo, ai=store.ai, consent=consent)
-    updated["appearance"] = appearance
+    # 1. Surface PBR material & tint estimation (preserve client-baked appearance unless AI consent requested).
+    existing_app = updated.get("appearance")
+    if existing_app and existing_app.get("source") in ("auto", "ai", "manual") and not consent:
+        appearance = existing_app
+    else:
+        appearance = estimate_appearance(updated, frames, load_photo, ai=store.ai, consent=consent)
+        updated["appearance"] = appearance
 
     # 2. Auto-match high-detail library assets & crop reference photos from keyframes.
+    wall_bottoms = [
+        s["pose"]["y"] - s["size"]["height"] / 2
+        for s in updated.get("surfaces", []) if s.get("kind") == "wall"
+    ]
+    floor_y = sorted(wall_bottoms)[len(wall_bottoms) // 2] if wall_bottoms else None
     matched = 0
     cropped_photos = 0
     for f in updated["furniture"]:
         if not f.get("model") and not f.get("generatedModel") and not f.get("sampleAsset") and not f.get("asset"):
-            asset_id, yaw = match_furniture_asset(f, updated.get("name", ""))
+            asset_id, yaw = match_furniture_asset(f, updated.get("name", ""), floor_y=floor_y)
             if asset_id:
                 f["asset"] = asset_id
                 f["assetYaw"] = yaw
@@ -563,18 +596,20 @@ def enhance_room(room, store, consent=False):
                 f["photo"] = uid
                 cropped_photos += 1
 
-    # 3. Bake soft arbitrary-polygon floor ambient occlusion PNG.
-    ao_bytes = bake_floor_ao(updated)
-    if ao_bytes:
-        ao_id = uuid.uuid4().hex
-        (store.folder / f"{ao_id}.png").write_bytes(ao_bytes)
-        updated["floorAO"] = ao_id
+    # 3. Bake soft arbitrary-polygon floor ambient occlusion PNG (preserve client-baked AO if already present).
+    ao_bytes = None
+    if not updated.get("floorAO"):
+        ao_bytes = bake_floor_ao(updated)
+        if ao_bytes:
+            ao_id = uuid.uuid4().hex
+            (store.folder / f"{ao_id}.png").write_bytes(ao_bytes)
+            updated["floorAO"] = ao_id
 
     return updated, {
         "matchedAssets": matched,
         "croppedPhotos": cropped_photos,
         "appearanceSource": appearance.get("source"),
-        "floorAO": bool(ao_bytes),
+        "floorAO": bool(updated.get("floorAO")),
     }
 
 

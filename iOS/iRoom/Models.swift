@@ -24,6 +24,7 @@ struct Surface: Codable, Identifiable, Equatable {
     var kind: String
     var size: Size3
     var pose: Pose
+    var texture: String?
 }
 
 struct Item: Codable, Identifiable, Equatable {
@@ -71,6 +72,7 @@ struct Furniture: Codable, Identifiable, Equatable {
     var generatedModel: String?
     var generatedUsdz: String?
     var photo: String?
+    var frontTexture: String?
     var containers: [Compartment] = []
 }
 
@@ -93,8 +95,10 @@ struct Room: Codable, Identifiable, Equatable {
     var raw: String?
     var structure: String?
     var frames: String?
+    var splat: String?
     var appearance: RoomAppearance?
     var floorAO: String?
+    var floorTexture: String?
 }
 
 struct Layout: Codable, Identifiable {

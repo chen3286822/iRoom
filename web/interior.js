@@ -157,17 +157,113 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     const name = roomSurfaceName(room, slot, fallbackName);
     const hex = room.appearance?.[slot]?.tint;
     if (!hex || !/^#[0-9a-fA-F]{6}$/.test(hex)) return material(name);
-    const base = material(name);
-    const key = `${name}:${hex.toLowerCase()}`;
+    const isScannedWall = room.group !== "exampleHome" && slot === "wall";
+    const key = `${name}:${hex.toLowerCase()}:${isScannedWall ? "clean" : "tex"}`;
     if (!materials.has(key)) {
-      const mat = base.clone();
+      const mat = material(name).clone();
       const tint = new T.Color(hex);
-      if (name === "plaster") tint.multiplyScalar(1.18);
+      if (isScannedWall) {
+        mat.map = null;
+        mat.roughness = 0.88;
+      } else if (name === "plaster") tint.multiplyScalar(1.18);
       else if (name === "woodFloor" || name === "tile") tint.multiplyScalar(1.06);
       mat.color.copy(tint);
       materials.set(key, mat);
     }
     return materials.get(key);
+  }
+  function inwardZSign(pose, rc) {
+    const nx = Math.sin(pose.yaw), nz = Math.cos(pose.yaw);
+    return (nx * (rc.x - pose.x) + nz * (rc.z - pose.z)) >= 0 ? 1 : -1;
+  }
+  function createTexturedQuad(width, height, fullW, fullH, x, y, z, inwardSign, tex) {
+    const rightDir = inwardSign >= 0 ? -1 : 1;
+    const hw = width / 2, hh = height / 2;
+    const lx0 = x - rightDir * hw, lx1 = x + rightDir * hw;
+    const lyTop = y + hh, lyBot = y - hh;
+    const geo = new T.BufferGeometry();
+    geo.setAttribute("position", new T.Float32BufferAttribute([
+      lx0, lyTop, z,
+      lx1, lyTop, z,
+      lx1, lyBot, z,
+      lx0, lyBot, z,
+    ], 3));
+    geo.setAttribute("normal", new T.Float32BufferAttribute([
+      0, 0, inwardSign, 0, 0, inwardSign, 0, 0, inwardSign, 0, 0, inwardSign
+    ], 3));
+    const u0 = rightDir * (lx0 / fullW) + 0.5;
+    const u1 = rightDir * (lx1 / fullW) + 0.5;
+    const vTop = (lyTop / fullH) + 0.5;
+    const vBot = (lyBot / fullH) + 0.5;
+    geo.setAttribute("uv", new T.Float32BufferAttribute([u0, vTop, u1, vTop, u1, vBot, u0, vBot], 2));
+    geo.setIndex([0, 1, 2, 0, 2, 3]);
+    geometry.push(geo);
+    const mat = new T.MeshStandardMaterial({ map: tex, roughness: 0.78, metalness: 0.0 });
+    return new T.Mesh(geo, mat);
+  }
+  const photoTexCache = new Map();
+  function loadPhotoTex(id, flipY = true) {
+    if (!id || !mediaLoader) return Promise.resolve(null);
+    const key = `${id}:${flipY ? 1 : 0}`;
+    if (!photoTexCache.has(key)) {
+      photoTexCache.set(key, mediaLoader(id).then(url => url ? new Promise(resolve => {
+        loader.load(url, tex => {
+          tex.colorSpace = T.SRGBColorSpace;
+          tex.flipY = flipY;
+          tex.minFilter = T.LinearFilter;
+          resolve(tex);
+        }, undefined, () => resolve(null));
+      }) : null));
+    }
+    return photoTexCache.get(key);
+  }
+  function applyFloorTexture(room, parent, floorMesh, points) {
+    if (!room.floorTexture || !mediaLoader || room.group === "exampleHome") return;
+    loadPhotoTex(room.floorTexture, false).then(tex => {
+      if (!tex || parent !== root) return;
+      const xs = points.map(p => p.x), zs = points.map(p => p.z);
+      const minX = Math.min(...xs), maxX = Math.max(...xs);
+      const minZ = Math.min(...zs), maxZ = Math.max(...zs);
+      const spanX = Math.max(0.1, maxX - minX), spanZ = Math.max(0.1, maxZ - minZ);
+      floorMesh.geometry.setAttribute("uv", new T.Float32BufferAttribute(
+        points.flatMap(p => [(p.x - minX) / spanX, (p.z - minZ) / spanZ]), 2
+      ));
+      floorMesh.material = new T.MeshStandardMaterial({ map: tex, roughness: 0.65, metalness: 0.0 });
+      if (!loading) redraw();
+    });
+  }
+  function applyWallTexture(room, s, panelInfos, parent, rc) {
+    if (!s.texture || !mediaLoader || room.group === "exampleHome") return;
+    loadPhotoTex(s.texture, true).then(tex => {
+      if (!tex || parent !== root) return;
+      const sign = inwardZSign(s.pose, rc);
+      const z = sign * (Math.max(0.04, s.size.depth / 2) + 0.004);
+      const holder = new T.Group();
+      holder.position.set(s.pose.x, s.pose.y, s.pose.z);
+      holder.rotation.y = s.pose.yaw;
+      for (const p of panelInfos) {
+        const quad = createTexturedQuad(p.width, p.height, Math.max(0.01, s.size.width), Math.max(0.01, s.size.height), p.x, p.y, z, sign, tex);
+        quad.receiveShadow = true;
+        holder.add(quad);
+      }
+      parent.add(holder);
+      if (!loading) redraw();
+    });
+  }
+  function applyFrontTexture(room, f, pose, parent, rc) {
+    if (!f.frontTexture || !mediaLoader || room.group === "exampleHome") return;
+    loadPhotoTex(f.frontTexture, true).then(tex => {
+      if (!tex || parent !== root) return;
+      const sign = inwardZSign(pose, rc);
+      const z = sign * (f.size.depth / 2 + 0.005);
+      const holder = new T.Group();
+      holder.position.set(pose.x, pose.y, pose.z);
+      holder.rotation.y = pose.yaw;
+      const quad = createTexturedQuad(f.size.width, f.size.height, Math.max(0.01, f.size.width), Math.max(0.01, f.size.height), 0, 0, z, sign, tex);
+      holder.add(quad);
+      parent.add(holder);
+      if (!loading) redraw();
+    });
   }
   function applyFloorAO(room, parent, points, tris, floor) {
     if (!room.floorAO || !mediaLoader || room.group === "exampleHome") return;
@@ -265,7 +361,11 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     });
   }
   function furnish(room, f, pose, floor) {
-    const fallback = () => buildFurnitureModel(room, f, pose, floor, false, part, contact);
+    const rc = roomCenter(room.polygon);
+    const fallback = () => {
+      buildFurnitureModel(room, f, pose, floor, false, part, contact);
+      applyFrontTexture(room, f, pose, root, rc);
+    };
     const hasGenerated = !!f.generatedModel && !!mediaLoader;
     const sampleId = f.sampleAsset;
     const libId = f.asset;
@@ -402,9 +502,11 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
       const slot = top ? "ceiling" : "floor";
       const name = top ? "ceiling" : /厨|卫|厕|浴/.test(room.name) ? "tile" : "woodFloor";
       const surface = mesh(root, geo, roomSurfaceMat(room, slot, name), [0,0,0], 0);
+      if (!top && room.floorTexture && !poses) applyFloorTexture(room, root, surface, points);
       lightSurface(room, surface, top ? 1 : 0, poses);
     }
-    if (!poses) applyFloorAO(room, root, points, tris, floor);
+    if (!poses && !room.floorTexture) applyFloorAO(room, root, points, tris, floor);
+    const rc = roomCenter(points);
     const apertures = room.surfaces.filter(s => s.kind !== "wall");
     const wallMat = roomSurfaceMat(room, "wall", "plaster");
     for (const s of room.surfaces) {
@@ -414,9 +516,12 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
         return part([p.x,p.y,p.z], size, s.pose.yaw, name);
       };
       if (s.kind === "wall") {
+        const panelInfos = [];
         for (const p of wallPanels(s, apertures)) {
           const width = p.x1-p.x0, height = p.y1-p.y0, x = (p.x0+p.x1)/2;
-          const panel = local(x, (p.y0+p.y1)/2, [width,height,Math.max(.08,d)], "plaster");
+          const y = (p.y0+p.y1)/2;
+          panelInfos.push({width, height, x, y});
+          const panel = local(x, y, [width,height,Math.max(.08,d)], "plaster");
           panel.material = wallMat;
           // Adjacent rooms share a wall plane but have different light maps.
           // Each room owns only its inward half of the wall thickness.
@@ -436,6 +541,7 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
           }
           if (p.y0 < -h/2+.02) local(x,p.y0+.045,[width,.09,Math.max(.08,d)+.02],"cabinetWhite");
         }
+        if (!poses && s.texture) applyWallTexture(room, s, panelInfos, root, rc);
       } else {
         const window = s.kind === "window";
         const frame = window ? "metalDark" : "woodLight";

@@ -23,9 +23,12 @@ from .scene import require, search
 from .store import Conflict, Store
 
 WEB = Path(__file__).resolve().parents[1] / "web"
-LIMITS = {"json": 24, "jpg": 10, "png": 24, "glb": 128, "usdz": 512}
+LIMITS = {"json": 24, "jpg": 10, "png": 24, "glb": 128, "usdz": 512, "zip": 256, "ply": 512, "splat": 256}
 mimetypes.add_type("model/gltf-binary", ".glb")
 mimetypes.add_type("model/vnd.usdz+zip", ".usdz")
+mimetypes.add_type("application/zip", ".zip")
+mimetypes.add_type("application/octet-stream", ".ply")
+mimetypes.add_type("application/octet-stream", ".splat")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -70,6 +73,15 @@ class Handler(BaseHTTPRequestHandler):
                 stream.flush()
                 if ext == "usdz":
                     require(zipfile.is_zipfile(tmp), "无效的 USDZ")
+                elif ext == "zip":
+                    require(zipfile.is_zipfile(tmp), "无效的 ZIP 归档")
+                elif ext == "ply":
+                    with tmp.open("rb") as model:
+                        head = model.read(5)
+                    require(head in (b"ply\n", b"ply\r\n") or head.startswith(b"ply\n"), "无效的 PLY 点云/高斯文件")
+                elif ext == "splat":
+                    file_size = tmp.stat().st_size
+                    require(file_size >= 32 and file_size % 32 == 0, "无效的 SPLAT 文件（须为 32 字节整数倍）")
                 elif ext == "json":
                     json.loads(tmp.read_bytes())
                 elif ext == "png":

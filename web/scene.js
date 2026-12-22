@@ -747,6 +747,21 @@ function createWebGLWalk(overlayCanvas) {
 function makeScene(canvas, select, onWalkState, previewRenderer = null, fetchMedia = null) {
   const ctx = canvas.getContext("2d");
   let glWalk, loadingWalk = false;
+  let splatWalk = null, splatCanvas = null, loadingSplat = false;
+  function ensureSplatWalk() {
+    if (splatWalk || loadingSplat || !fetchMedia || typeof WebGL2RenderingContext === "undefined") return;
+    loadingSplat = true;
+    import("./splat.js").then(mod => {
+      if (!splatCanvas) {
+        splatCanvas = document.createElement("canvas");
+        splatCanvas.className = "gl-walk splat-walk";
+        splatCanvas.hidden = true;
+        splatCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;";
+        canvas.parentElement?.insertBefore(splatCanvas, canvas);
+      }
+      splatWalk = mod.createSplatRenderer(splatCanvas, fetchMedia);
+    }).catch(err => console.warn("3DGS 初始化失败", err)).finally(() => { loadingSplat = false; schedule(); });
+  }
   function useLegacyWalk() {
     glWalk = createWebGLWalk(canvas);
     previewRenderer?.status(glWalk ? "WebGL 1 兼容模式" : "二维示意模式 · 三维渲染不可用");
@@ -1002,7 +1017,19 @@ function makeScene(canvas, select, onWalkState, previewRenderer = null, fetchMed
     const currentRoom = locateWalkRoom();
     loadWalk();
     let renderedGL = false;
-    if (glWalk) {
+    const activeSplat = currentRoom?.splat && fetchMedia ? currentRoom.splat : null;
+    if (activeSplat) {
+      ensureSplatWalk();
+      if (splatWalk && splatCanvas) {
+        if (glWalk) glWalk.show(false);
+        const ok = splatWalk.render(activeSplat, w, h, ratio, walk);
+        splatCanvas.hidden = !ok;
+        renderedGL = ok;
+      }
+    } else if (splatCanvas) {
+      splatCanvas.hidden = true;
+    }
+    if (!renderedGL && glWalk) {
       try {
         renderedGL = glWalk.render(w, h, ratio, rooms, active, selected, poses, currentRoom, walk) !== false;
       } catch (error) {
@@ -1741,6 +1768,7 @@ function makeScene(canvas, select, onWalkState, previewRenderer = null, fetchMed
         }
       } else {
         if (glWalk) glWalk.show(false);
+        if (splatCanvas) splatCanvas.hidden = true;
         stopWalkLoop();
         keys.clear();
         holdMove = { forward: 0, right: 0, turn: 0 };
@@ -1773,6 +1801,7 @@ function makeScene(canvas, select, onWalkState, previewRenderer = null, fetchMed
         glWalk.show(false);
         glWalk.invalidate();
       }
+      if (splatCanvas) splatCanvas.hidden = true;
       stopWalkLoop();
       keys.clear();
       holdMove = { forward: 0, right: 0, turn: 0 };

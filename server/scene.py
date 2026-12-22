@@ -58,14 +58,28 @@ def validate_rooms(rooms, media, previous):
         if row.get(field) is not None:
             media(identifier(row[field]), ext)
 
+    def any_attachment(row, field, exts):
+        if row.get(field) is not None:
+            uid = identifier(row[field])
+            for ext in exts:
+                try:
+                    media(uid, ext)
+                    return
+                except ValueError:
+                    continue
+            raise ValueError("附件不存在或格式不匹配")
+
     def terms(row, field):
         row[field] = [text(s) for s in array(row.get(field, []), 80)]
 
     for room in array(rooms, 200):
         node(room)
         identifier(room["group"])
-        for field in ("usdz", "structure", "raw", "frames"):
-            attachment(room, field, "json" if field in ("raw", "frames") else "usdz")
+        for field in ("usdz", "structure", "raw"):
+            attachment(room, field, "json" if field == "raw" else "usdz")
+        any_attachment(room, "frames", ("zip", "json"))
+        any_attachment(room, "splat", ("splat", "ply"))
+        attachment(room, "floorTexture", "jpg")
         if room.get("floorAO") is not None:
             attachment(room, "floorAO", "png")
         if room.get("appearance") is not None:
@@ -82,6 +96,7 @@ def validate_rooms(rooms, media, previous):
         for s in room["surfaces"]:
             node(s, False)
             require(s["kind"] in ("wall", "door", "opening", "window"))
+            attachment(s, "texture", "jpg")
         for f in room["furniture"]:
             node(f)
             text(f["category"])
@@ -93,6 +108,7 @@ def validate_rooms(rooms, media, previous):
             attachment(f, "generatedModel", "glb")
             attachment(f, "generatedUsdz", "usdz")
             attachment(f, "photo", "jpg")
+            attachment(f, "frontTexture", "jpg")
             if f.get("asset") is not None:
                 from .enhance import FURNITURE_ASSETS
                 require(isinstance(f["asset"], str) and f["asset"] in FURNITURE_ASSETS, "不支持的家具模型库资源")

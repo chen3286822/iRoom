@@ -112,6 +112,8 @@ final class Household: ObservableObject {
     @Published private(set) var example: HomeState?
     @Published private(set) var models: [String: URL] = [:]
     @Published private(set) var floorAOs: [String: URL] = [:]
+    @Published private(set) var textures: [String: URL] = [:]
+    @Published private(set) var splats: [String: URL] = [:]
     @Published var pending: [ScannedRoom] = []
     private(set) var service: Service?
 
@@ -125,8 +127,12 @@ final class Household: ObservableObject {
     func unpair() {
         for url in models.values { try? FileManager.default.removeItem(at: url) }
         for url in floorAOs.values { try? FileManager.default.removeItem(at: url) }
+        for url in textures.values { try? FileManager.default.removeItem(at: url) }
+        for url in splats.values { try? FileManager.default.removeItem(at: url) }
         models = [:]
         floorAOs = [:]
+        textures = [:]
+        splats = [:]
         example = nil
         service = nil
         state = nil
@@ -155,6 +161,19 @@ final class Household: ObservableObject {
             try Task.checkCancellation()
             floorAOs[id] = try await service.download(id, ext: "png")
         }
+        let texIDs = rooms.flatMap { r in
+            [r.floorTexture].compactMap({ $0 })
+                + r.surfaces.compactMap(\.texture)
+                + r.furniture.compactMap(\.frontTexture)
+        }
+        for id in texIDs where textures[id] == nil {
+            try Task.checkCancellation()
+            textures[id] = try await service.download(id, ext: "jpg")
+        }
+        for id in rooms.compactMap(\.splat) where splats[id] == nil {
+            try Task.checkCancellation()
+            splats[id] = try await service.download(id, ext: "splat")
+        }
     }
 
     func update(_ action: String, _ fields: [String: Any], revision: Int) async throws {
@@ -168,7 +187,7 @@ final class Household: ObservableObject {
     func syncScan() async throws {
         guard let service, let state, !pending.isEmpty else { return }
         var media: [URL: String] = [:]
-        var tempFiles: [URL] = []
+        var tempFolders: [URL] = []
         func save(_ file: URL, _ ext: String) async throws -> String {
             if let existing = media[file] { return existing }
             let id = try await service.upload(file, ext: ext)
@@ -181,39 +200,68 @@ final class Household: ObservableObject {
             room.raw = try await save(scan.raw, "json")
             room.usdz = try await save(scan.usdz, "usdz")
             if let url = scan.structure { room.structure = try await save(url, "usdz") }
-            if !scan.keyframes.isEmpty {
-                var uploadedFrames: [[String: Any]] = []
-                for kf in scan.keyframes {
-                    if let photoId = try? await save(kf.file, "jpg") {
-                        uploadedFrames.append([
-                            "photo": photoId,
-                            "pose": kf.pose,
-                            "intrinsics": kf.intrinsics,
-                            "width": kf.width,
-                            "height": kf.height
-                        ])
-                    }
+
+            // 在 iPhone 端本地生成 3DGS 标准数据包（transforms.json + LiDAR points3d.ply + 高清防抖关键帧）
+            let bakeFolder = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bake-" + UUID().uuidString)
+            tempFolders.append(bakeFolder)
+            let baseRoom = room
+            let keyframes = scan.keyframes
+            let points = scan.points
+            let baked = await Task.detached(priority: .userInitiated) {
+                TextureBaker.bake(room: baseRoom, keyframes: keyframes, points: points, into: bakeFolder)
+            }.value
+
+            room.appearance = baked.appearance
+            if let aoURL = baked.floorAOURL {
+                let id = try await save(aoURL, "png")
+                room.floorAO = id
+                floorAOs[id] = aoURL
+            }
+            if let floorURL = baked.floorTextureURL {
+                let id = try await save(floorURL, "jpg")
+                room.floorTexture = id
+                textures[id] = floorURL
+            }
+            for i in room.surfaces.indices {
+                let sid = room.surfaces[i].id
+                if let url = baked.wallTextureURLs[sid] {
+                    let id = try await save(url, "jpg")
+                    room.surfaces[i].texture = id
+                    textures[id] = url
                 }
-                if !uploadedFrames.isEmpty {
-                    let manifestURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(UUID().uuidString + ".json")
-                    let data = try JSONSerialization.data(withJSONObject: ["frames": uploadedFrames])
-                    try data.write(to: manifestURL, options: .atomic)
-                    tempFiles.append(manifestURL)
-                    room.frames = try await save(manifestURL, "json")
+            }
+            for i in room.furniture.indices {
+                let fid = room.furniture[i].id
+                if let asset = baked.furnitureAssets[fid] {
+                    room.furniture[i].asset = asset
+                    room.furniture[i].assetYaw = 0
                 }
+                if let url = baked.furniturePhotoURLs[fid] {
+                    room.furniture[i].photo = try await save(url, "jpg")
+                }
+                if let url = baked.furnitureFrontTextureURLs[fid] {
+                    let id = try await save(url, "jpg")
+                    room.furniture[i].frontTexture = id
+                    textures[id] = url
+                }
+            }
+            if let zipURL = baked.framesArchiveURL {
+                room.frames = try await save(zipURL, "zip")
             }
             rooms.append(room)
         }
         try await update("rooms", ["rooms": rooms.jsonObject()], revision: state.revision)
-        // 上传后自动执行本地照片级美化（材质采样 + 高清家具模型匹配 + 接触阴影 AO），无需外部 AI 授权。
-        for room in rooms {
-            if let currentRev = self.state?.revision {
-                try? await update("enhance", ["roomId": room.id, "consent": false], revision: currentRev)
-            }
+        // 清理已上传的关键帧临时目录（不影响系统相册；将已烘焙的贴图和 AO 保留在临时缓存供即刻漫游）。
+        let kfFolders = Set(pending.flatMap(\.keyframes).map { $0.file.deletingLastPathComponent() })
+        for folder in kfFolders { try? FileManager.default.removeItem(at: folder) }
+        // 刷新状态前先确保本地 textures/floorAOs 字典里的 URL 仍然存在。
+        for url in media.keys where !url.lastPathComponent.hasPrefix("wall-")
+            && !url.lastPathComponent.hasPrefix("front-")
+            && url.lastPathComponent != "floorTexture.jpg"
+            && url.lastPathComponent != "floorAO.png" {
+            try? FileManager.default.removeItem(at: url)
         }
         pending = []
-        for url in media.keys { try? FileManager.default.removeItem(at: url) }
-        for url in tempFiles { try? FileManager.default.removeItem(at: url) }
     }
 }

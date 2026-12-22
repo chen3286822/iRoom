@@ -7,6 +7,15 @@ import ARKit
 import simd
 #endif
 
+struct CloudPoint {
+    var x: Float
+    var y: Float
+    var z: Float
+    var r: UInt8
+    var g: UInt8
+    var b: UInt8
+}
+
 struct KeyframeRecord {
     var file: URL
     var pose: [Double]
@@ -21,6 +30,7 @@ struct ScannedRoom {
     var raw: URL
     var structure: URL?
     var keyframes: [KeyframeRecord] = []
+    var points: [CloudPoint] = []
 }
 
 struct ScanView: View {
@@ -179,6 +189,7 @@ private struct RoomRecord {
     let capture: CapturedRoom
     let name: String
     let keyframes: [KeyframeRecord]
+    let points: [CloudPoint]
 
     static func export(_ records: [RoomRecord], to folder: URL) async throws -> [ScannedRoom] {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -200,7 +211,8 @@ private struct RoomRecord {
             let usdz = folder.appendingPathComponent(room.id + ".usdz")
             try JSONEncoder().encode(captured).write(to: raw, options: .atomic)
             try captured.export(to: usdz, exportOptions: .mesh)
-            return ScannedRoom(room: room, usdz: usdz, raw: raw, structure: structureURL, keyframes: record.keyframes)
+            return ScannedRoom(room: room, usdz: usdz, raw: raw, structure: structureURL,
+                               keyframes: record.keyframes, points: record.points)
         }
     }
 }
@@ -230,6 +242,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     let view = RoomCaptureView(frame: .zero)
     @Published private(set) var phase = Phase.ready
     @Published private(set) var coverage = RoomCoverage()
+    @Published private(set) var captureStats = ""
     @Published private(set) var guidance = ""
     @Published private(set) var records: [RoomRecord] = []
     @Published private(set) var interrupted = false
@@ -238,8 +251,12 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     private var task: Task<Void, Never>?
     private var samplerTask: Task<Void, Never>?
     private var currentKeyframes: [KeyframeRecord] = []
+    private var currentPoints: [CloudPoint] = []
+    private var hasLiDARDepth = false
     private var lastFrameTransform: simd_float4x4?
     private let ciContext = CIContext(options: nil)
+    private let maxKeyframes = 200
+    private let maxCloudPoints = 60_000
     private var session: RoomCaptureSession { view.captureSession }
 
     override init() {
@@ -256,21 +273,132 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
 
     private func startKeyframeSampler() {
         samplerTask?.cancel()
+        let oldFolders = Set(currentKeyframes.map { $0.file.deletingLastPathComponent() })
+        for f in oldFolders { try? FileManager.default.removeItem(at: f) }
         currentKeyframes = []
+        currentPoints = []
+        hasLiDARDepth = false
+        captureStats = "3DGS 采集 0/\(maxKeyframes) · 点云 0"
         lastFrameTransform = nil
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kf-" + UUID().uuidString)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         samplerTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 350_000_000)
+                try? await Task.sleep(nanoseconds: 180_000_000)
                 guard let self, !Task.isCancelled, self.phase == .scanning else { break }
                 self.captureKeyframeIfMoved(into: folder)
             }
         }
     }
 
+    private func estimateSharpness(_ cgImage: CGImage) -> Double {
+        let w = 160, h = 120
+        var gray = [UInt8](repeating: 0, count: w * h)
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(data: &gray, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: cs, bitmapInfo: 0) else {
+            return 100
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var sum = 0.0, sumSq = 0.0, count = 0.0
+        for y in 1..<(h - 1) {
+            let row = y * w
+            for x in 1..<(w - 1) {
+                let c = Int(gray[row + x])
+                let lap = Double(Int(gray[row + x - 1]) + Int(gray[row + x + 1]) + Int(gray[row - w + x]) + Int(gray[row + w + x]) - 4 * c)
+                sum += lap
+                sumSq += lap * lap
+                count += 1
+            }
+        }
+        guard count > 0 else { return 100 }
+        let mean = sum / count
+        return max(0, sumSq / count - mean * mean)
+    }
+
+    private func samplePoints(from frame: ARFrame, rgbImage: CGImage, scale: Double) {
+        guard currentPoints.count < maxCloudPoints else { return }
+        let imgW = rgbImage.width, imgH = rgbImage.height
+        var rgba = [UInt8](repeating: 0, count: imgW * imgH * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &rgba, width: imgW, height: imgH, bitsPerComponent: 8, bytesPerRow: imgW * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { return }
+        ctx.draw(rgbImage, in: CGRect(x: 0, y: 0, width: imgW, height: imgH))
+        let t = frame.camera.transform
+        let intr = frame.camera.intrinsics
+        let fx = Double(intr.columns.0.x) * scale
+        let fy = Double(intr.columns.1.y) * scale
+        let cx = Double(intr.columns.2.x) * scale
+        let cy = Double(intr.columns.2.y) * scale
+
+        @inline(__always)
+        func colorAt(u: Int, v: Int) -> (UInt8, UInt8, UInt8) {
+            let uu = max(0, min(imgW - 1, u))
+            let vv = max(0, min(imgH - 1, v))
+            let off = (vv * imgW + uu) * 4
+            return (rgba[off], rgba[off + 1], rgba[off + 2])
+        }
+
+        if let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
+            hasLiDARDepth = true
+            let dBuf = depthData.depthMap
+            let cBuf = depthData.confidenceMap
+            CVPixelBufferLockBaseAddress(dBuf, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(dBuf, .readOnly) }
+            if let cBuf { CVPixelBufferLockBaseAddress(cBuf, .readOnly) }
+            defer { if let cBuf { CVPixelBufferUnlockBaseAddress(cBuf, .readOnly) } }
+            guard let dBase = CVPixelBufferGetBaseAddress(dBuf) else { return }
+            let dw = CVPixelBufferGetWidth(dBuf), dh = CVPixelBufferGetHeight(dBuf)
+            let dStride = CVPixelBufferGetBytesPerRow(dBuf) / MemoryLayout<Float32>.stride
+            let dPtr = dBase.assumingMemoryBound(to: Float32.self)
+            let cBase = cBuf.flatMap { CVPixelBufferGetBaseAddress($0)?.assumingMemoryBound(to: UInt8.self) }
+            let cStride = cBuf.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
+            let step = 8
+            for dy in stride(from: 4, to: dh - 4, by: step) {
+                for dx in stride(from: 4, to: dw - 4, by: step) {
+                    if currentPoints.count >= maxCloudPoints { return }
+                    if let cBase, cBase[dy * cStride + dx] < 2 { continue }
+                    let depth = Double(dPtr[dy * dStride + dx])
+                    guard depth.isFinite, depth >= 0.25, depth <= 6.5 else { continue }
+                    let u = (Double(dx) + 0.5) / Double(dw) * Double(imgW)
+                    let v = (Double(dy) + 0.5) / Double(dh) * Double(imgH)
+                    // ARKit 相机坐标：+X 右、+Y 上、-Z 前
+                    let camX = (u - cx) / fx * depth
+                    let camY = -(v - cy) / fy * depth
+                    let camZ = -depth
+                    let wp = t * SIMD4<Float>(Float(camX), Float(camY), Float(camZ), 1)
+                    let rgb = colorAt(u: Int(u), v: Int(v))
+                    currentPoints.append(CloudPoint(x: wp.x, y: wp.y, z: wp.z, r: rgb.0, g: rgb.1, b: rgb.2))
+                }
+            }
+            return
+        }
+
+        // 若 RoomCaptureSession 未开放 sceneDepth，回退采集 ARKit 实时特征点并从当前画面上色
+        if let raw = frame.rawFeaturePoints {
+            let pts = raw.points
+            let inv = t.inverse
+            let limit = min(pts.count, 180)
+            let step = max(1, pts.count / max(1, limit))
+            for i in stride(from: 0, to: pts.count, by: step) {
+                if currentPoints.count >= maxCloudPoints { return }
+                let wp = pts[i]
+                let cp = inv * SIMD4<Float>(wp.x, wp.y, wp.z, 1)
+                if cp.z >= -0.25 { continue }
+                let d = Double(-cp.z)
+                let u = fx * (Double(cp.x) / d) + cx
+                let v = fy * (-Double(cp.y) / d) + cy
+                guard u >= 0, u < Double(imgW), v >= 0, v < Double(imgH) else { continue }
+                let rgb = colorAt(u: Int(u), v: Int(v))
+                currentPoints.append(CloudPoint(x: wp.x, y: wp.y, z: wp.z, r: rgb.0, g: rgb.1, b: rgb.2))
+            }
+        }
+    }
+
     private func captureKeyframeIfMoved(into folder: URL) {
-        guard currentKeyframes.count < 60,
+        guard currentKeyframes.count < maxKeyframes,
               let frame = session.arSession.currentFrame,
               case .normal = frame.camera.trackingState else { return }
         let t = frame.camera.transform
@@ -282,20 +410,28 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             let z1 = SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
             let cosAngle = max(-1, min(1, simd_dot(z0, z1)))
             let rotated = acos(cosAngle)
-            if moved < 0.28 && rotated < 0.24 { return }
+            if moved < 0.14 && rotated < 0.20 { return }
         }
         let buffer = frame.capturedImage
         let ciImage = CIImage(cvPixelBuffer: buffer)
         let origW = ciImage.extent.width
         let origH = ciImage.extent.height
         let maxSide = max(origW, origH)
-        let scale = maxSide > 1024 ? (1024.0 / maxSide) : 1.0
+        let scale = maxSide > 1440 ? (1440.0 / maxSide) : 1.0
         let scaled = scale < 1.0 ? ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ciImage
-        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent),
-              let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.72) else { return }
-        let outURL = folder.appendingPathComponent(UUID().uuidString + ".jpg")
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return }
+
+        // 运动模糊过滤：前 5 帧跳过阈值避免冷启动误拒；其余明显模糊帧直接丢弃
+        let sharpness = estimateSharpness(cgImage)
+        if currentKeyframes.count >= 5 && sharpness < 18.0 { return }
+
+        guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.85) else { return }
+        let outURL = folder.appendingPathComponent(String(format: "frame_%04d.jpg", currentKeyframes.count))
         guard (try? jpeg.write(to: outURL, options: .atomic)) != nil else { return }
+
         let s = Double(scale)
+        samplePoints(from: frame, rgbImage: cgImage, scale: s)
+
         let intr = frame.camera.intrinsics
         let pose: [Double] = [
             Double(t.columns.0.x), Double(t.columns.0.y), Double(t.columns.0.z), Double(t.columns.0.w),
@@ -316,6 +452,8 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             height: Double(scaled.extent.height)
         ))
         lastFrameTransform = t
+        let src = hasLiDARDepth ? "LiDAR" : "特征点"
+        captureStats = "3DGS 采集 \(currentKeyframes.count)/\(maxKeyframes) · 点云 \(currentPoints.count) (\(src))"
     }
 
     func start() {
@@ -398,8 +536,11 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         guard phase == .naming, let pending else { return }
         records.append(RoomRecord(capture: pending,
                                   name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  keyframes: currentKeyframes))
+                                  keyframes: currentKeyframes,
+                                  points: currentPoints))
         currentKeyframes = []
+        currentPoints = []
+        captureStats = ""
         lastFrameTransform = nil
         self.pending = nil
         phase = .ready
@@ -458,6 +599,9 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         session.delegate = nil
         if scanning { session.stop() }
         session.arSession.pause()
+        let unsavedFolders = Set(currentKeyframes.map { $0.file.deletingLastPathComponent() })
+        for folder in unsavedFolders { try? FileManager.default.removeItem(at: folder) }
+        currentKeyframes = []
     }
 }
 
@@ -480,6 +624,9 @@ private struct RoomScanner: View {
             VStack(spacing: 10) {
                 if [.scanning, .building, .naming].contains(scan.phase) {
                     Text(scan.coverage.counts).font(.subheadline.monospacedDigit())
+                    if !scan.captureStats.isEmpty {
+                        Text(scan.captureStats).font(.caption.monospacedDigit()).foregroundStyle(.mint)
+                    }
                     if !scan.coverage.warning.isEmpty {
                         Text(scan.coverage.warning).font(.footnote).foregroundStyle(.orange).lineLimit(3)
                     }

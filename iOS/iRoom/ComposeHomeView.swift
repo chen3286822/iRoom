@@ -262,7 +262,7 @@ struct ComposeHomeView: View {
             let midZ = CGFloat(minZ + maxZ) / 2
             let overlap = hasOverlap
 
-            func toPx(_ p: Point) -> CGPoint {
+            let toPx: (Point) -> CGPoint = { p in
                 CGPoint(x: size.width / 2 + (CGFloat(p.x) - midX) * scale,
                         y: size.height / 2 + (CGFloat(p.z) - midZ) * scale)
             }
