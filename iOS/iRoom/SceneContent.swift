@@ -206,7 +206,11 @@ final class FurnitureNode {
         }
     }
 
-    func update(_ furniture: Furniture, url: URL?) {
+    func update(_ furniture: Furniture, url uploaded: URL?) {
+        let url = uploaded ?? furniture.sampleAsset.flatMap { name -> URL? in
+            guard furniture.model == nil, name.allSatisfy({ $0.isASCII && $0.isLowercase }) else { return nil }
+            return Bundle.main.url(forResource: name, withExtension: "usdz")
+        }
         self.furniture = furniture
         guard url != source else {
             if url == nil { status = furniture.model == nil ? "未重建" : "模型未就绪" }
@@ -238,6 +242,9 @@ final class FurnitureNode {
     private func fit(_ asset: Entity) {
         // 保留 USDZ 内部节点变换和材质，在外层按扫描尺寸缩放并抵消原点偏移。
         let container = Entity()
+        if furniture.model == nil, let angle = furniture.sampleYaw {
+            asset.orientation = simd_quatf(angle: Float(angle), axis: [0, 1, 0]) * asset.orientation
+        }
         container.addChild(asset)
         let bounds = container.visualBounds(relativeTo: container)
         guard let fit = furniture.size.fitModel(center: bounds.center, extents: bounds.extents) else {
@@ -248,7 +255,7 @@ final class FurnitureNode {
         container.position = fit.offset
         root.addChild(container)
         model = container
-        status = "实拍重建"
+        status = furniture.model == nil ? "示例模型" : "实拍重建"
         updateAppearance()
     }
 }

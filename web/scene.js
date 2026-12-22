@@ -140,6 +140,9 @@ function findSpawnPoint(room) {
     return true;
   }
   let best = { x: center.x, z: center.z, y: floor + 1.6 };
+  if (room.sampleSpawn && isClear(room.sampleSpawn.x, room.sampleSpawn.z)) {
+    return { ...room.sampleSpawn, y: floor + 1.6 };
+  }
   if (isClear(center.x, center.z, 0.38)) return best;
   for (const pad of [0.38, 0.25]) {
     let bestDist = Infinity;
@@ -583,6 +586,9 @@ function createWebGLWalk(overlayCanvas) {
           }
         } else {
           const isWin = s.kind === "window";
+          if (r.group === "exampleHome" && s.id === "exLivEntry") {
+            addPart([s.pose.x, s.pose.y, s.pose.z], [s.size.width, s.size.height, .075], s.pose.yaw, "woodDark");
+          }
           const frameMat = isWin ? "metalDark" : "woodDark";
           const hw = s.size.width / 2, hh = s.size.height / 2;
           const bar = 0.055, dep = Math.max(0.068, s.size.depth + 0.032);
@@ -738,9 +744,33 @@ function createWebGLWalk(overlayCanvas) {
   };
 }
 
-function makeScene(canvas, select, onWalkState) {
+function makeScene(canvas, select, onWalkState, previewRenderer = null) {
   const ctx = canvas.getContext("2d");
-  const glWalk = createWebGLWalk(canvas);
+  let glWalk, loadingWalk = false;
+  function useLegacyWalk() {
+    glWalk = createWebGLWalk(canvas);
+    previewRenderer?.status(glWalk ? "WebGL 1 兼容模式" : "二维示意模式 · 三维渲染不可用");
+    schedule();
+  }
+  function useAlternateWalk() {
+    if (previewRenderer) glWalk = previewRenderer.create(canvas, schedule, useLegacyWalk);
+    else useLegacyWalk();
+  }
+  function loadWalk() {
+    if (loadingWalk) return;
+    loadingWalk = true;
+    if (previewRenderer?.force || typeof WebGL2RenderingContext === "undefined") {
+      useAlternateWalk();
+      return;
+    }
+    previewRenderer?.status("正在加载三维模型和材质…", true);
+    import("./interior.js")
+      .then(module => { glWalk = module.createInterior(canvas, schedule); })
+      .catch(error => {
+        console.warn("WebGL 2 初始化失败", error);
+        useAlternateWalk();
+      }).finally(schedule);
+  }
   let rooms = [], active, selected, poses, hits = [];
   let angle, elevation, zoom, dx, dy, top, viewMode = "orbit", drag, pending;
   // 第一人称漫游相机状态（eye height 约 1.6m，yaw=0 朝向 -Z）。
@@ -793,7 +823,9 @@ function makeScene(canvas, select, onWalkState) {
     walk.z = spawn.z;
     walk.y = floor + walk.eye;
     walk.yaw = targetYaw;
-    walk.pitch = -0.06;
+    const focus = r.sampleTarget;
+    if (focus) walk.yaw = Math.atan2(spawn.x - focus.x, spawn.z - focus.z);
+    walk.pitch = focus ? -0.34 : -0.14;
     walk.roomId = r.id;
     walk.initialized = true;
     notifyWalk();
@@ -813,7 +845,7 @@ function makeScene(canvas, select, onWalkState) {
     const segs = [];
     for (const r of rooms) {
       const floor = roomFloor(r);
-      const aps = r.surfaces.filter(s => s.kind === "door" || s.kind === "opening");
+      const aps = r.surfaces.filter(s => (s.kind === "door" && !(r.group === "exampleHome" && s.id === "exLivEntry")) || s.kind === "opening");
       for (const s of r.surfaces) {
         if (s.kind !== "wall") continue;
         for (const p of wallPanels(s, aps)) {
@@ -968,9 +1000,22 @@ function makeScene(canvas, select, onWalkState) {
     }
 
     const currentRoom = locateWalkRoom();
-    const renderedGL = !!glWalk;
-    if (renderedGL) {
-      glWalk.render(w, h, ratio, rooms, active, selected, poses, currentRoom, walk);
+    loadWalk();
+    let renderedGL = false;
+    if (glWalk) {
+      try {
+        renderedGL = glWalk.render(w, h, ratio, rooms, active, selected, poses, currentRoom, walk) !== false;
+      } catch (error) {
+        if (!previewRenderer || !glWalk.isInterior) throw error;
+        console.warn("WebGL 2 绘制失败", error);
+        glWalk.show(false);
+        glWalk.invalidate();
+        useAlternateWalk();
+        schedule();
+      }
+      if (renderedGL && glWalk.isInterior) {
+        previewRenderer?.status(["本机 WebGL 2 渲染", glWalk.deviceName].filter(Boolean).join(" · "));
+      }
     }
 
     function drawPoly3D(worldPts, fill, stroke, line = 1, alpha = 1, meta = null) {

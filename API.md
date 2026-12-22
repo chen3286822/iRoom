@@ -4,6 +4,7 @@
 
 静态网页 `/`，所有 `/api/` 要求 `Authorization: Bearer <配对码>`。错误 JSON `{error:消息}`。POST 默认 JSON，除媒体、AI 外必须传当前 `revision`（不匹配返回 409，刷新再编辑），成功直接返回最新 State。
 
+- 示例房间的 `sampleSpawn` 和 `sampleTarget` 是漫游起点与朝向目标，均为米制 x/z 坐标。示例家具的 `sampleAsset` 是本地 GLB 和 USDZ 的文件名主干，`sampleYaw` 为模型装入包围盒前绕 Y 轴旋转的弧度。示例房间的 `sampleDecor` 数组记录装饰模型的 `asset`、世界坐标 `x/y/z` 和统一缩放比例 `scale`。以上字段均可省略，不占用实拍媒体 ID。
 - `GET /api/state` → State；`GET /api/example` → 内置 7 房间典型家庭只读示例 State（含 `isExample:true`，不写入数据库）；`GET /api/search?q=护照在哪`（可选 `&example=1` 搜索示例家庭）→ `{hits:[Hit]}`。
 - `POST /api/media?ext=usdz|json|jpg` 原始文件 → `{id}`；`GET /api/media/{id}` → 原始文件。
 - `POST /api/rooms` `{revision,rooms:[Room]}` 只新增单次扫描（包括连续扫描）；`POST /api/room` `{revision,room:Room}` 更新单个房间的名字、家具名字/别名/属性/可移动/照片/模型、容器与库存（整份提交，几何不可改）。新增或修改物品时服务器写入 confirmedAt。`POST /api/delete` `{revision,roomId}` 删除房间和相关布局。

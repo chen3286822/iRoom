@@ -19,6 +19,7 @@ function createMaterialLibrary(gl) {
   }
 
   function upload(canvas, repeat = true) {
+    if (!gl) return canvas;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
@@ -214,26 +215,26 @@ function createMaterialLibrary(gl) {
   }
 
   function makeRug() {
-    const S = 256;
-    const [c, g] = makeCanvas(S);
+    const S = 1024;
+    const [c,g] = makeCanvas(S);
     const rand = seeded(303);
-    g.fillStyle = "#dfd6c7";
-    g.fillRect(0, 0, S, S);
-    for (let y = 0; y < S; y += 3) {
-      g.fillStyle = `rgba(120,110,96,${(0.05 + rand() * 0.06).toFixed(3)})`;
-      g.fillRect(0, y, S, 1.5);
+    const cloth = g.createImageData(S,S);
+    for (let y=0; y<S; y++) {
+      const yarn = 10*(rand()-.5);
+      for (let x=0; x<S; x++) {
+        const edge = Math.min(x,y,S-1-x,S-1-y);
+        const border = edge<5 || (edge>23 && edge<28) || (edge>37 && edge<40);
+        const stitch = ((x>>1)+(y>>2))%2;
+        const fiber = yarn + 54*(rand()-.5) + (stitch ? 6 : -6);
+        const tone = (border ? 119 : 206) + fiber;
+        const k = 4*(y*S+x);
+        cloth.data[k] = tone;
+        cloth.data[k+1] = tone-12;
+        cloth.data[k+2] = tone-29;
+        cloth.data[k+3] = 255;
+      }
     }
-    g.strokeStyle = "rgba(85,96,90,0.22)";
-    g.lineWidth = 4;
-    for (let i = 16; i < S; i += 48) {
-      g.beginPath();
-      g.moveTo(0, i);
-      g.lineTo(S, i + 16);
-      g.stroke();
-    }
-    g.strokeStyle = "rgba(102,94,82,0.34)";
-    g.lineWidth = 10;
-    g.strokeRect(10, 10, S - 20, S - 20);
+    g.putImageData(cloth,0,0);
     return upload(c, false);
   }
 
@@ -839,7 +840,7 @@ function buildFurnitureModel(room, f, pose, floorY, isSelected, addPart, addShad
 }
 
 // 为整屋添加软装氛围细节（客厅地毯、窗前阳光光斑、天花板筒灯、绿植、挂画）。
-function buildRoomDecor(room, floorY, ceilY, addPart, addShadow, addDecal) {
+function buildRoomDecor(room, floorY, ceilY, addPart, addShadow, addDecal, customPlant = false) {
   const name = room.name || "";
   const center = roomCenter(room.polygon);
   const xs = room.polygon.map(p => p.x), zs = room.polygon.map(p => p.z);
@@ -881,24 +882,26 @@ function buildRoomDecor(room, floorY, ceilY, addPart, addShadow, addDecal) {
       const rz = sofa.pose.z;
       addPart([rx, floorY + 0.008, rz], [2.4, 0.014, 3.0], 0, "rug", null);
     }
-    // 客厅窗边落地绿植（双层陶瓷花盆 + 土壤 + 放射状层叠叶片）
-    const px = minX + 0.56, pz = minZ + 0.56;
-    addShadow(px, floorY + 0.004, pz, 0.68, 0.68, 0);
-    addPart([px, floorY + 0.14, pz], [0.28, 0.28, 0.28], 0, "ceramic", null);
-    addPart([px, floorY + 0.31, pz], [0.34, 0.14, 0.34], 0, "ceramic", null);
-    addPart([px, floorY + 0.39, pz], [0.30, 0.03, 0.30], 0, "woodDark", null);
-    const leaves = [
-      [0.0, 0.72, 0.0, 0.04, 0.66, 0.04, 0.0, "woodDark"],
-      [-0.14, 0.68, 0.12, 0.28, 0.03, 0.18, 0.65, "plant"],
-      [0.16, 0.74, 0.10, 0.30, 0.03, 0.19, -0.55, "plantDark"],
-      [-0.12, 0.84, -0.14, 0.32, 0.03, 0.20, 2.35, "plantDark"],
-      [0.14, 0.90, -0.10, 0.28, 0.03, 0.18, -2.45, "plant"],
-      [0.0, 0.98, 0.15, 0.28, 0.03, 0.18, 0.15, "plant"],
-      [-0.08, 1.06, -0.02, 0.26, 0.03, 0.17, 1.15, "plantDark"],
-      [0.06, 1.14, 0.04, 0.22, 0.03, 0.15, -1.05, "plant"]
-    ];
-    for (const [ox, oy, oz, sx, sy_, sz, ry, mat] of leaves) {
-      addPart([px + ox, floorY + oy, pz + oz], [sx, sy_, sz], ry, mat, null);
+    if (!customPlant) {
+      // 客厅窗边落地绿植（双层陶瓷花盆 + 土壤 + 放射状层叠叶片）
+      const px = minX + 0.56, pz = minZ + 0.56;
+      addShadow(px, floorY + 0.004, pz, 0.68, 0.68, 0);
+      addPart([px, floorY + 0.14, pz], [0.28, 0.28, 0.28], 0, "ceramic", null);
+      addPart([px, floorY + 0.31, pz], [0.34, 0.14, 0.34], 0, "ceramic", null);
+      addPart([px, floorY + 0.39, pz], [0.30, 0.03, 0.30], 0, "woodDark", null);
+      const leaves = [
+        [0.0, 0.72, 0.0, 0.04, 0.66, 0.04, 0.0, "woodDark"],
+        [-0.14, 0.68, 0.12, 0.28, 0.03, 0.18, 0.65, "plant"],
+        [0.16, 0.74, 0.10, 0.30, 0.03, 0.19, -0.55, "plantDark"],
+        [-0.12, 0.84, -0.14, 0.32, 0.03, 0.20, 2.35, "plantDark"],
+        [0.14, 0.90, -0.10, 0.28, 0.03, 0.18, -2.45, "plant"],
+        [0.0, 0.98, 0.15, 0.28, 0.03, 0.18, 0.15, "plant"],
+        [-0.08, 1.06, -0.02, 0.26, 0.03, 0.17, 1.15, "plantDark"],
+        [0.06, 1.14, 0.04, 0.22, 0.03, 0.15, -1.05, "plant"]
+      ];
+      for (const [ox, oy, oz, sx, sy_, sz, ry, mat] of leaves) {
+        addPart([px + ox, floorY + oy, pz + oz], [sx, sy_, sz], ry, mat, null);
+      }
     }
     // 客厅实墙装饰挂画（避开门洞）
     const eastArtX = maxX - 0.048;

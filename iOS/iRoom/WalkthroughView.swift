@@ -52,7 +52,7 @@ private enum WalkGeometry {
             return !room.furniture.contains { isInsideFurniture($0, x: x, z: z, pad: 0.28) }
         }
 
-        var spawn = Point(x: center.x, z: center.z)
+        var spawn = room.sampleSpawn ?? center
         if !isClear(spawn.x, spawn.z) {
             var bestDist = Double.infinity
             var gx = minX + 0.35
@@ -73,7 +73,9 @@ private enum WalkGeometry {
         }
 
         var yaw: Float = 0
-        if let first = room.furniture.first {
+        if let target = room.sampleTarget {
+            yaw = Float(atan2(spawn.x - target.x, spawn.z - target.z))
+        } else if let first = room.furniture.first {
             yaw = Float(atan2(-(first.pose.x - spawn.x), -(first.pose.z - spawn.z)))
         } else if hypot(center.x - spawn.x, center.z - spawn.z) > 0.2 {
             yaw = Float(atan2(-(center.x - spawn.x), -(center.z - spawn.z)))
@@ -91,7 +93,10 @@ private enum WalkGeometry {
         var segments: [WallSegment] = []
         for room in rooms {
             let floor = Double(room.floorHeight)
-            let apertures = room.surfaces.filter { $0.kind == "door" || $0.kind == "opening" }
+            let apertures = room.surfaces.filter {
+                ($0.kind == "door" || $0.kind == "opening") &&
+                    !(room.group == "exampleHome" && $0.id == "exLivEntry")
+            }
             for surface in room.surfaces where surface.kind == "wall" {
                 for panel in surface.wallPanels(excluding: apertures) {
                     let wy0 = surface.pose.y + Double(panel.minY)
@@ -127,6 +132,26 @@ private enum WalkGeometry {
         return false
     }
 
+    private static func surfaceMaterial(_ name: String, fallback: UIColor) -> PhysicallyBasedMaterial {
+        var material = PhysicallyBasedMaterial()
+        material.baseColor.tint = fallback
+        material.roughness = name == "plasterWall" ? 0.9 : 0.53
+        if let url = Bundle.main.url(forResource: name + "_diff", withExtension: "jpg"),
+           let color = try? TextureResource.load(contentsOf: url, options: .init(semantic: .color)) {
+            material.baseColor = .init(tint: .white, texture: .init(color))
+        }
+        if let url = Bundle.main.url(forResource: name + "_nor_gl", withExtension: "jpg"),
+           let normal = try? TextureResource.load(contentsOf: url, options: .init(semantic: .normal)) {
+            material.normal.texture = .init(normal)
+        }
+        return material
+    }
+
+    private static let oak = surfaceMaterial("oakFloor", fallback: .systemBrown)
+    private static let stone = surfaceMaterial("stoneFloor", fallback: .lightGray)
+
+    private static let plaster = surfaceMaterial("plasterWall", fallback: .white)
+
     static func indoorStructure(_ room: Room) -> Entity {
         let root = Entity()
         let height = room.floorHeight
@@ -135,13 +160,28 @@ private enum WalkGeometry {
             var floor = MeshDescriptor(name: room.id + "-floor")
             floor.positions = .init(room.polygon.map { [Float($0.x), height, Float($0.z)] })
             floor.normals = .init(Array(repeating: [0, 1, 0], count: room.polygon.count))
+            floor.textureCoordinates = .init(room.polygon.map { [Float($0.x / 2), Float(-$0.z / 2)] })
             floor.primitives = .triangles(indices)
             if let mesh = try? MeshResource.generate(from: [floor]) {
-                let mat = SimpleMaterial(
-                    color: UIColor(red: 0.90, green: 0.87, blue: 0.81, alpha: 1),
-                    roughness: 0.9, isMetallic: false
-                )
+                let wet = room.name.contains { "厨卫厕浴".contains($0) }
+                let mat = wet ? stone : oak
                 root.addChild(ModelEntity(mesh: mesh, materials: [mat]))
+            }
+        }
+
+        // 示例户型固定，用独立 UV 叠加离线计算的地面遮挡。
+        if room.group == "exampleHome", room.polygon.count == 4,
+           let url = Bundle.main.url(forResource: room.id + "Floor", withExtension: "png"),
+           let texture = try? TextureResource.load(contentsOf: url, options: .init(semantic: .color)) {
+            var shadow = UnlitMaterial()
+            shadow.color = .init(tint: .white, texture: .init(texture))
+            shadow.blending = .transparent(opacity: .init(scale: 1))
+            var layer = MeshDescriptor(name: room.id + "-occlusion")
+            layer.positions = .init(room.polygon.map { [Float($0.x), height + 0.002, Float($0.z)] })
+            layer.textureCoordinates = .init([[0, 1], [1, 1], [1, 0], [0, 0]])
+            layer.primitives = .triangles(indices)
+            if let mesh = try? MeshResource.generate(from: [layer]) {
+                root.addChild(ModelEntity(mesh: mesh, materials: [shadow]))
             }
         }
 
@@ -170,10 +210,6 @@ private enum WalkGeometry {
 
         let unit = MeshResource.generateBox(size: 1)
         let apertures = room.surfaces.filter { $0.kind != "wall" }
-        let wallMat = SimpleMaterial(
-            color: UIColor(red: 0.93, green: 0.94, blue: 0.91, alpha: 1),
-            roughness: 0.92, isMetallic: false
-        )
         let baseboardColor = UIColor(red: 0.72, green: 0.67, blue: 0.59, alpha: 1)
 
         for surface in room.surfaces {
@@ -185,6 +221,8 @@ private enum WalkGeometry {
                 let depth = max(0.08, size.z)
                 for panel in surface.wallPanels(excluding: apertures) {
                     let width = Float(panel.width), x = Float(panel.midX)
+                    var wallMat = plaster
+                    wallMat.textureCoordinateTransform.scale = [width / 2, Float(panel.height) / 2]
                     let wallEntity = ModelEntity(mesh: unit, materials: [wallMat])
                     wallEntity.scale = [width, Float(panel.height), depth]
                     wallEntity.position = [x, Float(panel.midY), 0]
@@ -198,9 +236,15 @@ private enum WalkGeometry {
                     }
                 }
             } else {
+                if room.group == "exampleHome" && surface.id == "exLivEntry" {
+                    node.addChild(SceneContent.block([size.x, size.y, 0.075], at: .zero,
+                                                     color: UIColor(red: 0.36, green: 0.21, blue: 0.12, alpha: 1)))
+                    node.addChild(SceneContent.block([0.16, 0.03, 0.16], at: [-size.x * 0.3, -0.08, 0],
+                                                     color: .systemBrown))
+                }
                 let window = surface.kind == "window"
                 let trim = window
-                    ? UIColor(red: 0.34, green: 0.63, blue: 0.75, alpha: 1)
+                    ? UIColor(red: 0.21, green: 0.23, blue: 0.24, alpha: 1)
                     : UIColor(red: 0.68, green: 0.45, blue: 0.25, alpha: 1)
                 for side: Float in [-1, 1] {
                     node.addChild(SceneContent.bar([0.05, size.y, 0.09], at: [side * size.x / 2, 0, 0], color: trim))
@@ -210,7 +254,7 @@ private enum WalkGeometry {
                 }
                 if window {
                     node.addChild(SceneContent.bar([size.x, 0.05, 0.09], at: [0, -size.y / 2, 0], color: trim))
-                    node.addChild(SceneContent.bar([size.x, size.y, 0.012], at: .zero, color: trim, opacity: 0.26))
+                    node.addChild(SceneContent.bar([size.x, size.y, 0.012], at: .zero, color: .white, opacity: 0.12))
                 }
             }
             root.addChild(node)
@@ -250,8 +294,30 @@ private final class WalkthroughARView: UIView {
     private let anchor = AnchorEntity(world: SIMD3<Float>.zero)
     private let camera = PerspectiveCamera()
     private let content = Entity()
-    private let playerLight = PointLight()
+    private let ceilingLight = PointLight()
     private var structure = Entity()
+    private var decorLoads = Set<AnyCancellable>()
+
+    private func loadDecor(_ rooms: [Room]) {
+        decorLoads.removeAll()
+        let items = rooms.flatMap { $0.sampleDecor ?? [] }
+        for (name, placements) in Dictionary(grouping: items, by: \.asset) {
+            guard ["planter", "vase"].contains(name),
+                  let url = Bundle.main.url(forResource: name, withExtension: "usdz") else { continue }
+            Entity.loadAsync(contentsOf: url)
+                .receive(on: DispatchQueue.main)
+                .sink(receiveCompletion: { _ in }, receiveValue: { [weak structure = self.structure] source in
+                    for item in placements {
+                        let node = source.clone(recursive: true)
+                        node.position = [item.x, item.y, item.z]
+                        node.scale = SIMD3<Float>(repeating: item.scale)
+                        structure?.addChild(node)
+                    }
+                })
+                .store(in: &decorLoads)
+        }
+    }
+
     private var nodes: [String: FurnitureNode] = [:]
     private var walls: [WalkGeometry.WallSegment] = []
     private var rooms: [Room] = []
@@ -264,14 +330,21 @@ private final class WalkthroughARView: UIView {
         super.init(frame: .zero)
         addSubview(view)
         view.environment.background = .color(UIColor(red: 0.89, green: 0.93, blue: 0.91, alpha: 1))
+        if let daylight = try? EnvironmentResource.load(named: "Daylight") {
+            view.environment.background = .skybox(daylight)
+            view.environment.lighting.resource = daylight
+            view.environment.lighting.intensityExponent = -1
+        }
         view.scene.addAnchor(anchor)
         anchor.addChild(content)
         anchor.addChild(camera)
         camera.camera.fieldOfViewInDegrees = 65
 
         let sun = DirectionalLight()
-        sun.light.intensity = 1500
-        sun.look(at: .zero, from: [-4, 8, 5], relativeTo: nil)
+        sun.light.intensity = 2300
+        sun.light.color = UIColor(red: 1, green: 0.92, blue: 0.82, alpha: 1)
+        sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 20, depthBias: 1)
+        sun.look(at: .zero, from: [-5, 7, -16], relativeTo: nil)
         anchor.addChild(sun)
 
         let fill = DirectionalLight()
@@ -279,10 +352,10 @@ private final class WalkthroughARView: UIView {
         fill.look(at: .zero, from: [5, 6, -4], relativeTo: nil)
         anchor.addChild(fill)
 
-        playerLight.light.intensity = 1600
-        playerLight.light.attenuationRadius = 9
-        playerLight.light.color = UIColor(red: 1.0, green: 0.98, blue: 0.94, alpha: 1)
-        anchor.addChild(playerLight)
+        ceilingLight.light.intensity = 850
+        ceilingLight.light.attenuationRadius = 9
+        ceilingLight.light.color = UIColor(red: 1.0, green: 0.98, blue: 0.94, alpha: 1)
+        anchor.addChild(ceilingLight)
 
         let lookPan = UIPanGestureRecognizer(target: self, action: #selector(handleLook))
         lookPan.maximumNumberOfTouches = 1
@@ -295,7 +368,7 @@ private final class WalkthroughARView: UIView {
             let spawn = WalkGeometry.spawnPoint(in: first)
             state.position = [spawn.pos.x, first.floorHeight + state.eyeHeight, spawn.pos.z]
             state.yaw = spawn.yaw
-            state.pitch = -0.05
+            state.pitch = first.sampleTarget == nil ? -0.14 : -0.34
             state.currentRoomID = first.id
         }
         applyCamera()
@@ -319,7 +392,7 @@ private final class WalkthroughARView: UIView {
     func sync(rooms: [Room], models: [String: URL], state: WalkCameraState) {
         self.state = state
         let roomsChanged = structure.parent == nil || !self.rooms.elementsEqual(rooms) {
-            $0.id == $1.id && $0.polygon == $1.polygon && $0.surfaces == $1.surfaces
+            $0.id == $1.id && $0.polygon == $1.polygon && $0.surfaces == $1.surfaces && $0.sampleDecor == $1.sampleDecor
         }
         self.rooms = rooms
         if roomsChanged {
@@ -327,6 +400,7 @@ private final class WalkthroughARView: UIView {
             structure = Entity()
             for r in rooms { structure.addChild(WalkGeometry.indoorStructure(r)) }
             content.addChild(structure)
+            loadDecor(rooms)
             walls = WalkGeometry.solidWalls(for: rooms)
         }
 
@@ -346,6 +420,7 @@ private final class WalkthroughARView: UIView {
             }
             guard let node = nodes[item.id] else { continue }
             node.setStyle(.solid)
+            node.move(to: item.pose)
             node.update(item, url: item.model.flatMap { models[$0] })
             node.highlight(item.id == state.selectedFurnitureID)
         }
@@ -371,7 +446,7 @@ private final class WalkthroughARView: UIView {
                 let spawn = WalkGeometry.spawnPoint(in: req.room)
                 state.position = [spawn.pos.x, req.room.floorHeight + state.eyeHeight, spawn.pos.z]
                 state.yaw = spawn.yaw
-                state.pitch = -0.05
+                state.pitch = req.room.sampleTarget == nil ? -0.14 : -0.34
             }
             state.currentRoomID = req.room.id
             applyCamera()
@@ -414,7 +489,10 @@ private final class WalkthroughARView: UIView {
         let qYaw = simd_quatf(angle: state.yaw, axis: [0, 1, 0])
         let qPitch = simd_quatf(angle: state.pitch, axis: [1, 0, 0])
         camera.orientation = qYaw * qPitch
-        playerLight.position = state.position + [0, 0.35, 0]
+        if let room = rooms.first(where: { $0.id == state.currentRoomID }) {
+            let center = WalkGeometry.roomCenter(room)
+            ceilingLight.position = [Float(center.x), WalkGeometry.ceilingHeight(room) - 0.2, Float(center.z)]
+        }
     }
 
     @objc private func handleLook(_ gesture: UIPanGestureRecognizer) {

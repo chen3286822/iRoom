@@ -2,6 +2,18 @@
 
 iPhone 扫描房间，在配对的 Mac 保存场景和家具库存。App 与 Web 使用同一份当前布局。默认单户、一层、中文界面。跨端数据契约见 [API.md](API.md)。
 
+## 第一人称漫游
+
+只想体验示例家庭时，在仓库根目录运行 `python3 -m tools.interior.preview`，用同一台电脑的浏览器打开 http://127.0.0.1:3000/ 。这个入口只读，不连接家庭数据库。
+
+Web 端在「设置」开启「显示示例家庭」，选择「漫游」。用 WASD 移动、拖动环视，或用房间按钮直接切换。当前版本的服务端、网页和 iOS App 需要一起更新，旧服务端提供的示例不含模型索引。
+
+独立预览左上角会显示渲染状态。WebGL 2 初始化失败时，预览服务会尝试在本机后台使用 Chromium 渲染示例家庭。也可以打开 http://127.0.0.1:3000/?render=server 直接选择服务端渲染。服务端渲染需要安装 Playwright 和 Chromium（`python3 -m pip install playwright`、`python3 -m playwright install chromium`）。浏览器传给预览服务的只有示例房间、相机位置、朝向和画面尺寸。没有这些依赖时，页面会显示兼容模式提示。
+
+WebGL 2 浏览器按需加载本地 Three.js、GLB、HDR 全景和材质。支持浮点渲染目标的桌面浏览器额外启用 GTAO 环境光遮蔽和 FXAA 抗锯齿。触屏设备降低渲染分辨率上限并省略后期处理。WebGL 1 使用原有拼装家具，禁用 WebGL 时使用 Canvas 示意图。
+
+iOS 端用 RealityKit 加载随 App 分发的 USDZ。示例模型与实拍重建使用各自的资源路径。服务端运行不需要安装建模工具。资源来源与重建步骤见 [室内资源](tools/interior/README.md)。
+
 ## 启动
 
 Mac 需要 Python 3.9+；正式服务仅用标准库。项目根目录运行：

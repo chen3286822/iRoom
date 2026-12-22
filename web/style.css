@@ -285,3 +285,4 @@ dialog .entry .icon { margin-top: 2px }
   #walk-hud { bottom: 34px; left: 10px; right: 56px }
 }
 
+.walking .stamp { display: none }
