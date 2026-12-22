@@ -12,7 +12,41 @@ Web 端在「设置」开启「显示示例家庭」，选择「漫游」。用 
 
 WebGL 2 浏览器按需加载本地 Three.js、GLB、HDR 全景和材质。支持浮点渲染目标的桌面浏览器额外启用 GTAO 环境光遮蔽和 FXAA 抗锯齿。触屏设备降低渲染分辨率上限并省略后期处理。WebGL 1 使用原有拼装家具，禁用 WebGL 时使用 Canvas 示意图。
 
-iOS 端用 RealityKit 加载随 App 分发的 USDZ。示例模型与实拍重建使用各自的资源路径。服务端运行不需要安装建模工具。资源来源与重建步骤见 [室内资源](tools/interior/README.md)。
+iOS 端用 RealityKit 加载随 App 分发的 USDZ，并在扫描房间包含 `room.splat` 时默认启用零依赖原生 Metal 3DGS 实景渲染（支持一键在「3DGS 实景」与「结构白模」之间切换）。示例模型与实拍重建使用各自的资源路径。服务端运行不需要安装建模工具。资源来源与重建步骤见 [室内资源](tools/interior/README.md)。
+
+## 3DGS 照片级实景重建
+
+实拍房间支持 **RoomPlan 结构几何 + 3D Gaussian Splatting（3DGS）实景** 双模数字孪生：计算放在 iPhone 与 Mac，低算力 NAS 仅负责纯标准库存储与分发，无需安装 Pillow、PyTorch 等第三方依赖。
+
+1. **iPhone 采集与打包**：扫描时自动以 `1440px`、最高 `200` 帧采集高清防抖关键帧（拉普拉斯清晰度过滤），结合 LiDAR 深度与特征点生成彩色 `points3d.ply`（最多 `60,000` 点）及 Nerfstudio `transforms.json`，统一打包为单个 `frames.zip` 上传。**不会向系统相册写入任何照片**，上传或关闭后自动清理临时缓存。
+2. **Mac Apple Silicon 训练与打包**：安装 [Brush](https://github.com/ArthurBrussee/brush)（如放在 `/Applications/Brush/brush_app`），在仓库根目录启动自动轮询 worker：
+
+   ```sh
+   python3 -m tools.splat.worker \
+     --url http://<NAS-IP>:8765 \
+     --code <PAIR_CODE> \
+     --brush /Applications/Brush/brush_app \
+     --steps 30000
+   ```
+
+   也支持上传已训练好的 `.ply` 文件：
+
+   ```sh
+   python3 -m tools.splat.worker \
+     --url http://<NAS-IP>:8765 \
+     --code <PAIR_CODE> \
+     --upload-ply path/to/output.ply \
+     --room-id <ROOM_ID> \
+     --max-splats 0
+   ```
+
+   `tools/splat/ply_to_splat.py` 默认输出紧凑高精度 **`IRGS` v1** 格式（`32B` 文件头 + `32B/splat`：`float32 pos + float16 scale[3] + float16 alpha + float16 rot[4] + uint8 rgb[4]`，保留与 Brush 一致的浮点精度且总字节数仍可被 `32` 整除，兼容既有服务端校验），同时向后兼容旧版 antimatter15 `.splat`。`--max-splats 0` 可保留全部高斯点以避免玻璃、纯色柜门等半透明区域出现发暗或空洞。
+
+3. **双端实时漫游渲染**：
+   - **iOS**：[iOS/iRoom/SplatView.swift](iOS/iRoom/SplatView.swift) 原生 Metal 渲染，零第三方 SPM/MetalToolchain 依赖，sRGB 预乘混合对齐 Brush，内置 `2×` 缩放、`16384` 桶零堆分配计数排序与背面可见性裁剪，与 RoomPlan 共享摇杆、小地图和防穿墙碰撞。
+   - **Web**：[web/splat.js](web/splat.js) 零依赖 WebGL2 渲染器（离线可用，符合 `default-src 'self'` CSP），同时支持 `IRGS` v1 与旧版 `.splat`。
+
+4. **拍摄建议**：尽量横屏持机，在房间两端和走廊内慢速平移，分 **低（地面/地柜）→ 中（台面/电器）→ 上（吊柜/天花）** 三层覆盖；对透明玻璃、不锈钢等反光物体多换 2~3 个角度，减少训练边缘区域的细长浮渣。
 
 ## 启动
 
@@ -34,7 +68,7 @@ python3 -m server --host 0.0.0.0
 
 ### 方式一：Docker Compose（推荐）
 
-适用于群晖 Container Manager、威联通 Container Station、飞牛 fnOS、绿联 UGOS、Unraid、TrueNAS 等支持 Docker 的 NAS（基础镜像为 `python:3.12-alpine`，支持 `linux/amd64` 与 `linux/arm64`）。
+适用于群晖 Container Manager、威联通 Container Station、飞牛 fnOS、绿联 UGOS、Unraid、TrueNAS 等支持 Docker 的 NAS（默认基础镜像为 `python:3.12-alpine`，可通过 `BASE_IMAGE` 覆盖，零第三方 Python 依赖，支持 `linux/amd64` 与 `linux/arm64`）。
 
 1. 将项目文件复制到 NAS 上的目录（如 `/volume1/docker/iroom`）。
 2. 复制环境变量模板并按需修改：
@@ -71,7 +105,7 @@ IROOM_HOST=0.0.0.0 IROOM_PORT=8765 IROOM_DATA=/path/to/data IROOM_PAIR_CODE=myRo
 
 ## 典型流程
 
-- **扫描**：逐间缓慢扫描墙根、转角、门窗、家具。界面显示已识别数量、低置信度和 RoomPlan 提示，不把识别数量当成完整覆盖率。命名后保存或保持跟踪继续下一间。连续扫描在手机用 StructureBuilder 合并并导出 USDZ，同时保留每间原始 JSON 和 USDZ。上传失败时请保持 App 打开，恢复连接后刷新并重试。
+- **扫描**：逐间缓慢扫描墙根、转角、门窗、家具。界面显示已识别数量、低置信度和 RoomPlan 提示，不把识别数量当成完整覆盖率。命名后保存或保持跟踪继续下一间。连续扫描在手机用 StructureBuilder 合并并导出 USDZ，同时保留每间原始 JSON、USDZ 和打包后的单个 `frames.zip`（含 `transforms.json`、`points3d.ply` 与高清关键帧）。不需要的房间可在工具栏菜单「删除当前房间」或长按房间胶囊菜单中确认删除。上传失败时请保持 App 打开，恢复连接后刷新并重试。
 - **实物**：家具「管理 → 绕拍并重建 USDZ」，按提示框选、绕拍、补不同高度视角，保持前台，完成后保存。设备还需支持 Object Capture 和摄影测量。原始绕拍照片在手机处理，仅重建模型同步到 Mac。反光、无纹理、靠墙或体积过大的家具可能无法完整重建；失败时需补拍，不使用款式库或贴图替代。App 的线框和 Web 的结构示意都不是实物模型，Web 可下载实拍 USDZ。
 - **录入**：可手改名称、属性、别名，添加抽屉和物品。AI 识别需要单独选择照片、授权、勾选候选并核对名称。App 返回家具页后还需点「保存」。Web 可编辑或移动物品、审核标签、管理房间。两端同时改动时，旧版本提交被拒绝，刷新后重做编辑。
 - **寻物**：输入「护照放在哪里」或使用本机中文语音。手机先获取最新数据，命中后点路径以高亮家具。查询使用名称、别名、常用同义表达、属性和近似字串，不将家庭索引发往外部模型；非通用向量问答。语音不可用时可打字。
@@ -99,7 +133,7 @@ xcodebuild -project iOS/iRoom.xcodeproj -scheme iRoom -destination 'platform=iOS
 其余测试使用临时 HTTP 服务、SQLite 和本机模型替身，需要 Pillow 和 macOS Swift/JavaScriptCore：
 
 ```sh
-python3 -B -m unittest AITest.Geometry.test_geometry AITest.Integration.test_workflow AITest.Web.test_web -v
+python3 -B -m unittest AITest.Integration.test_enhance AITest.Geometry.test_geometry AITest.Integration.test_workflow AITest.Web.test_web -v
 ```
 
 模拟器、合成户型和本机模型替身不能验证 LiDAR 实测精度、绕拍质量、真实中文语音或第三方模型效果。真机验收建议连续扫描一间书房和相邻走廊，另做一次分次扫描；绕拍一件可移动家具，补拍抽屉后只勾选一件物品；在 Web 改名，手机用语音寻物；比较、应用并恢复一次布局，确认名称、库存和模型保持一致。
