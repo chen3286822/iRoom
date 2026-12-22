@@ -6,7 +6,6 @@
 
 | 项目文件名 | 原始资源标识 |
 | --- | --- |
-| sofa | Sofa_01，另加两个靠垫 |
 | chair、dining | dining_chair_02、dining_table |
 | console、coffee、lounge | modern_wooden_cabinet、modern_coffee_table_01、modern_arm_chair_01 |
 | planter、vase | potted_plant_04、ceramic_vase_01 |
@@ -14,7 +13,19 @@
 | 家具木纹与织物法线 | oak_veneer_01、rough_linen |
 | daylight.hdr | green_point_park |
 
-其余 19 款模型由 models.py 在 Blender 中建模。示例中的同款家具共用资源，按每件家具原有包围盒居中和缩放。文件名与方向由 server/example.py 指定。所有运行时资源均在本地，浏览器仅在进入漫游后加载 3D 资源。
+其余 20 款模型由 models.py 在 Blender 中建模。示例中的同款家具共用资源，按每件家具原有包围盒居中和缩放。文件名与方向由 server/example.py 指定。所有运行时资源均在本地，浏览器仅在进入漫游后加载 3D 资源。
+
+## 本地重建软包和柜体
+
+仓库内的 `textures/oak.jpg` 和 `textures/weave.jpg` 复用原版 GLB 内嵌的 Poly Haven CC0 贴图。仅重建以下四款时无需额外下载。沙发、床品的接触遮挡由 Cycles 烘焙到 GLB 顶点颜色，USDZ 转换只保留几何和材质。使用 Blender 4.3 在仓库根目录执行以下 PowerShell 命令。
+
+```powershell
+$env:ONLY = "sofa,bed,buffet,wardrobe"
+blender -b --factory-startup --python-exit-code 1 -P tools/interior/models.py -- "$PWD/web"
+Remove-Item Env:ONLY
+```
+
+更新网格后按下方步骤同步 USDZ 和房间光照贴图。独立预览的「客厅离线效果图」使用固定相机、示例家具和独立的布光与装饰。执行 `blender -b --factory-startup --python-exit-code 1 -P tools/interior/photo.py` 重建 1920 × 1200 的 `web/living-cycles.jpg`。脚本优先使用 OptiX，仅修改当前后台进程的渲染偏好。
 
 ## 重新生成
 

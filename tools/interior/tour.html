@@ -16,7 +16,7 @@
     #intro strong { font-size:19px; color:var(--pine) }
     #intro span { margin-left:12px; font-size:15px; font-weight:600 }
     #renderer { display:block; font-size:12px; color:#42645a; margin-top:5px }
-    #switch { font-size:12px; color:var(--pine); pointer-events:auto; text-decoration:underline }
+    #intro a { font-size:12px; color:var(--pine); pointer-events:auto; text-decoration:underline }
     #renderer[aria-busy=true]::before { content:""; display:inline-block; width:9px; height:9px;
       margin-right:7px; border:2px solid #cadad5; border-top-color:var(--pine);
       border-radius:50%; animation:spin 1s linear infinite; vertical-align:-2px }
@@ -40,6 +40,7 @@
   <div id="intro"><strong>iRoom</strong><span id="room">正在载入示例家庭</span>
     <div id="renderer" role="status" aria-busy="true">正在连接…</div>
     <a id="switch" href="?render=server">切换到服务端渲染</a>
+    <a href="/living-cycles.jpg" target="_blank" rel="noopener" style="margin-left:12px">客厅离线效果图</a>
     <div id="hint">拖动环视 · WASD 移动 · Q / E 转向 · 点击家具查看名称</div>
   </div>
   <div id="walk-hud">

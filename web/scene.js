@@ -1013,7 +1013,9 @@ function makeScene(canvas, select, onWalkState, previewRenderer = null) {
         useAlternateWalk();
         schedule();
       }
-      if (renderedGL && glWalk.isInterior) previewRenderer?.status("本机 WebGL 2 渲染");
+      if (renderedGL && glWalk.isInterior) {
+        previewRenderer?.status(["本机 WebGL 2 渲染", glWalk.deviceName].filter(Boolean).join(" · "));
+      }
     }
 
     function drawPoly3D(worldPts, fill, stroke, line = 1, alpha = 1, meta = null) {

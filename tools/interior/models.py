@@ -1,6 +1,8 @@
 """Blender 4.3. Run in the source asset directory with -- <output directory>."""
 import bpy
+import bmesh
 import math
+from math import sin, cos, exp, copysign
 import os
 import random
 import sys
@@ -19,6 +21,12 @@ palette = {
 }
 
 
+def texture_path(file):
+    if os.path.isfile(file):
+        return os.path.abspath(file)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "textures", file)
+
+
 def material(name):
     if name in bpy.data.materials:
         return bpy.data.materials[name]
@@ -32,13 +40,14 @@ def material(name):
     bs.inputs["Metallic"].default_value = metal
     if name == "oak":
         tex = tree.nodes.new("ShaderNodeTexImage")
-        tex.image = bpy.data.images.load(os.path.abspath("oak.jpg"))
+        tex.image = bpy.data.images.load(texture_path("oak.jpg"))
         tree.links.new(tex.outputs[0], bs.inputs["Base Color"])
     if name in ("linen", "sage", "sand", "rust"):
         tex = tree.nodes.new("ShaderNodeTexImage")
-        tex.image = bpy.data.images.load(os.path.abspath("weave.jpg"), check_existing=True)
+        tex.image = bpy.data.images.load(texture_path("weave.jpg"), check_existing=True)
         tex.image.colorspace_settings.name = "Non-Color"
         normal = tree.nodes.new("ShaderNodeNormalMap")
+        normal.inputs["Strength"].default_value = .54
         tree.links.new(tex.outputs[0], normal.inputs["Color"])
         tree.links.new(normal.outputs[0], bs.inputs["Normal"])
     return mat
@@ -84,39 +93,130 @@ def cabinet(w, d, h, cols, rows, finish="white"):
         for j in range(rows):
             x, z = (i+.5)*dx-w/2, .09+(j+.5)*dz
             part(finish, (x, -d/2, z), (dx-.009, .028, dz-.009), .004)
+            if rows==1 or (cols==3 and j==0):
+                # Recessed field with an oak border and fine inner reveal.
+                for side in (-1,1):
+                    part("oak",(x+side*(dx/2-.019),-d/2-.019,z),(.026,.013,dz-.015),.003)
+                    part("oak",(x,-d/2-.019,z+side*(dz/2-.019)),(dx-.064,.013,.026),.003)
             vertical = dz > 1
             part("brass", (x, -d/2-.027, z if vertical else z+dz*.27),
                  (.015, .032, .26) if vertical else (.132, .032, .014))
 
 
-def cushion(name, x, tilt):
-    # Two quilted panels sharing the pinched perimeter.
-    n = 28
-    verts, faces, uv = [], [], []
-    for side in (1, -1):
-        offset = len(verts)
-        for i in range(n+1):
-            for j in range(n+1):
-                u, v = 2*i/n-1, 2*j/n-1
-                loft = max(0, (1-u*u)*(1-v*v))**.46
-                crease = .007*math.sin(28*u+v)*v**6 + .005*math.cos(33*v-u)*u**6
-                verts.append((x+.166*u*(1+.08*v*v), .104+.04*v+side*(.105+crease)*loft,
-                              .514+.167*v*(1+.06*u*u)+tilt*u+.007*math.cos(6*u)*v**6))
-                uv.append((u*.5+.5, v*.5+.5))
-                if i and j:
-                    a = offset+i*(n+1)+j
-                    face = (a-n-2, a-n-1, a, a-1)
-                    faces.append(face if side==1 else face[::-1])
-    mesh = bpy.data.meshes.new("Cushion")
+def grid(name, cols, rows, point, center, tilt, uv_scale, wrap=False):
+    """UV grid with split texture seam and shared normals along closed rings."""
+    verts, faces = [], []
+    stride = cols if wrap else cols+1
+    for j in range(rows+1):
+        for i in range(stride):
+            verts.append(point(i/cols, j/rows))
+        if j:
+            for i in range(cols):
+                a = (j-1)*stride+i
+                b = (j-1)*stride+(i+1)%stride
+                faces.append((a,b,b+stride,a+stride))
+    mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(verts, [], faces)
     layer = mesh.uv_layers.new()
-    for loop in mesh.loops:
-        layer.data[loop.index].uv = uv[loop.vertex_index]
     for poly in mesh.polygons:
         poly.use_smooth = True
-    obj = bpy.data.objects.new("Cushion", mesh)
+        j,i = divmod(poly.index,cols)
+        for k,(du,dv) in zip(poly.loop_indices, ((0,0),(1,0),(1,1),(0,1))):
+            layer.data[k].uv = ((i+du)*uv_scale[0]/cols,(j+dv)*uv_scale[1]/rows)
+    obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
     obj.data.materials.append(material(name))
+    obj.location = center
+    obj.rotation_euler = tilt
+    return obj
+
+
+def pad(name, center, size, tilt=(0,0,0), softness=.39, piping=True):
+    # Upholstered panels with a compressed seam, piping and gathered fabric.
+    a,b,c = [x/2 for x in size]
+    phase = rng.random()*6
+    def panel(u,v):
+        # Sample the superellipse by ray intersection. Uniform latitude
+        # would leave most of a flat seat as a single fan of triangles.
+        angle = 2*pi*u
+        x,y = cos(angle),sin(angle)
+        n = 2/(softness*.78)
+        dist = (abs(x)**n+abs(y)**n)**(1/n)
+        x,y = x/dist,y/dist
+        latitude = pi*(v-.5)
+        h,r = sin(latitude),cos(latitude)
+        n = 2/softness
+        dist = (abs(h)**n+r**n)**(1/n)
+        h,r = h/dist,r/dist
+        gather = sin(31*x+15*y+phase+4*h)*cos(9*y-7*x+phase)
+        pinch = .008*exp(-h*h*120)
+        offset = .004*gather*r-pinch
+        return ((a+offset)*x*r,(b+offset)*y*r,c*h+.003*gather*r**6)
+    obj = grid(name,96,32,panel,center,tilt,((a+b)*4,c*4),True)
+    # Planar fabric grain across the seat, including the centre of each cap.
+    mesh = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=.00001)
+    bm.to_mesh(mesh)
+    bm.free()
+    for loop in mesh.loops:
+        x,y,z = mesh.vertices[loop.vertex_index].co
+        mesh.uv_layers.active.data[loop.index].uv = (2*x+z,2*y+.63*z)
+    if piping:
+        def cord(u,v):
+            x,y,z = panel(u,.5)
+            t = 2*pi*v
+            k = .009+.0045*cos(t)
+            return (x*(1+k/a),y*(1+k/b),z+.0035*sin(t))
+        grid(name,96,6,cord,center,tilt,((a+b)*4,.03),True)
+
+
+def sofa():
+    for x in (-1.01,1.01):
+        for y in (-.32,.32):
+            part("brass",(x,y,.061),(.061,.061,.122),.005,"disc")
+    part("oak",(0,0,.12),(2.26,.83,.06),.025)
+    part("linen",(0,0,.213),(2.38,.92,.155),.064)
+    part("linen",(0,.374,.485),(2.36,.19,.54),.088)
+    for side in (-1,1):
+        pad("linen",(side*1.077,0,.426),(.249,.947,.41),softness=.31)
+        pad("linen",(side*.476,-.083,.361),(.957,.794,.194),softness=.27)
+        pad("linen",(side*.476,.204,.631),(.969,.485,.232),(-1.35,0,side*.022),.44)
+        pad("sage" if side<0 else "rust",(side*.733,-.035,.633),
+            (.451,.45,.192),(-1.27,side*.14,side*.26),.68)
+
+
+def bedding():
+    part("slate",(0,0,.09),(1.48,1.86,.18))
+    part("oak",(0,0,.19),(1.7,2,.16),.05)
+    part("white",(0,0,.35),(1.67,1.97,.23),.09)
+    for i in range(8):
+        part("sage",((i-3.5)*.218,.98,.43),(.216,.13,.71),.049)
+    for side in (-1,1):
+        pad("linen",(side*.405,.66,.568),(.81,.545,.226),(.36,0,side*.05),.61)
+        pad("sand",(side*.39,.455,.598),(.639,.397,.193),(.61,0,side*.12),.67)
+
+    def cloth(u,v):
+        # Excess width wraps down over both mattress edges and the foot.
+        x,y = (2*u-1)*1.08,1.54*v-1.2
+        dx,dy = max(0,abs(x)-.79),max(0,-y-.925)
+        roll = .009*sin(11*x+4*y)+.007*cos(19*y-6*x)+.004*sin(23*x+9*y)
+        for a,b,slope,width in ((-.48,.21,.45,.026),(.48,-.14,-.31,.041),
+                                (.23,-.83,.22,.018),(-.76,-.61,-.2,.023)):
+            t = (x-a+slope*(y-b)+.035*sin(7*y))/width
+            roll += .027*(1-1.4*t*t)*exp(-t*t-7*(y-b)**2)
+        folds = .007*sin(34*x+7*y)*exp(-4*v)+.012*cos(32*y+3*x)*abs(2*u-1)**4
+        z = .556+roll+folds + .038*exp(-((v-.94)*27)**2)
+        return (x-copysign(dx-.087*math.tanh(dx/.087),x),
+                y+dy-.097*math.tanh(dy/.097),z-math.hypot(dx,dy)**1.26)
+    duvet = grid("linen",86,62,cloth,(0,0,0),(0,0,0),(3,2))
+    duvet.modifiers.new("Hem","SOLIDIFY").thickness = .033
+    def runner(u,v):
+        x,y,z = cloth(u,.079+.316*v+.015*sin(5*u))
+        return x*1.016,y-.012,z+.031+.005*sin(42*u+4*v)
+    throw = grid("sage",80,26,runner,(0,0,0),(0,0,0),(3,.7))
+    throw.modifiers.new("Hem","SOLIDIFY").thickness = .012
 
 
 def basin(finish, x0, y0, z0, w, d, h):
@@ -145,18 +245,9 @@ def basin(finish, x0, y0, z0, w, d, h):
 def custom(name):
     front = (pi/2, 0, 0)
     if name == "bed":
-        part("slate", (0, 0, .09), (1.48, 1.86, .18))
-        part("oak", (0, 0, .19), (1.7, 2, .16), .05)
-        part("white", (0, 0, .35), (1.67, 1.97, .23), .09)
-        part("sage", (0, .98, .42), (1.71, .1, .68), .049)
-        for i in (-1, 1):
-            part("linen", (i*.405, .65, .53), (.79, .51, .21), .102, tilt=(.12, 0, i*.07))
-            part("sand", (i*.39, .49, .60), (.58, .36, .18), .085, tilt=(.4, 0, i*.1))
-        part("linen", (0, -.30, .45), (1.77, 1.52, .24), .119)
-        part("linen", (0, .265, .555), (1.78, .32, .10), .049)
-        part("sage", (0, -.72, .555), (1.79, .55, .09), .044)
-        for i in range(5):
-            part("sand", (0, -.94+i*.023, .6), (1.73, .009, .004))
+        bedding()
+    elif name == "sofa":
+        sofa()
     elif name == "desk":
         part("oak", (0, 0, .72), (1.55, .72, .06), .016)
         for i in (-1, 1):
@@ -239,19 +330,19 @@ def custom(name):
                   "buffet": (1.4,.43,.96,3,2), "vanity": (.92,.43,1.85,2,3,"oak")}[name])
 
 
-sources = {"sofa":"Sofa_01", "dining":"dining_table", "chair":"dining_chair_02",
+sources = {"dining":"dining_table", "chair":"dining_chair_02",
            "lounge":"modern_arm_chair_01", "coffee":"modern_coffee_table_01",
            "console":"modern_wooden_cabinet", "planter":"potted_plant_04", "vase":"ceramic_vase_01"}
-for name in [*sources, *"bed desk office shelf tv fridge washer oven dishwasher stove sink double kitchen tub toilet wardrobe drawer buffet vanity".split()]:
+for name in [*sources, *"sofa bed desk office shelf tv fridge washer oven dishwasher stove sink double kitchen tub toilet wardrobe drawer buffet vanity".split()]:
+    rng.seed(name)
+    if os.environ.get("ONLY") and name not in os.environ["ONLY"].split(","):
+        continue
     if os.environ.get("DECOR_ONLY") and name not in ("planter", "vase"):
         continue
     bpy.ops.wm.read_factory_settings(use_empty=True)
     if name in sources:
         src = sources[name]
         bpy.ops.import_scene.gltf(filepath=os.path.abspath(f"{src}/{src}.gltf"))
-        if name=="sofa":
-            cushion("sage", -.495, -.04)
-            cushion("rust", .495, .03)
     else:
         custom(name)
     bpy.ops.object.select_all(action="SELECT")
@@ -264,4 +355,13 @@ for name in [*sources, *"bed desk office shelf tv fridge washer oven dishwasher 
     obj.name = name
     if name=="sofa":
         obj.data.transform(Matrix.Rotation(pi/2, 4, 'Z'))
-    bpy.ops.export_scene.gltf(filepath=os.path.join(out, name+".glb"), use_selection=True, export_image_format="AUTO")
+    if name in ("bed", "sofa"):
+        scene = bpy.context.scene
+        scene.render.engine = "CYCLES"
+        scene.cycles.samples = 64
+        colors = obj.data.color_attributes.new(name="Contact", type="FLOAT_COLOR", domain="POINT")
+        bpy.ops.object.bake(type="AO", target="VERTEX_COLORS")
+        for value in colors.data:
+            shade = .32 + .68*value.color[0]
+            value.color = (shade,shade,shade,1)
+    bpy.ops.export_scene.gltf(filepath=os.path.join(out, name+".glb"), use_selection=True, export_vertex_color="ACTIVE", export_all_vertex_colors=False, export_image_format="AUTO")
