@@ -29,7 +29,7 @@ def align(poses, reference):
     return result
 
 
-def solve(data, images, work):
+def solve(data, images, work, anchored=False):
     frames = data["frames"]
     names = [Path(f["file_path"]).name for f in frames]
     if len(set(names)) != len(names) or len(names) < 4:
@@ -66,26 +66,53 @@ def solve(data, images, work):
     output = work / "triangulated"
     output.mkdir()
     initial = pc.Reconstruction(str(work))
-    pc.match_sequential(database, device=pc.Device.cpu)
+    if anchored:
+        pairing = pc.SequentialPairingOptions(overlap=22, quadratic_overlap=False)
+        pc.match_sequential(database, pairing_options=pairing, device=pc.Device.cpu)
+    else:
+        pc.match_sequential(database, device=pc.Device.cpu)
     model = pc.triangulate_points(initial, database, str(images), str(output))
-    if any(model.images[i].num_points3D < 12 for i in ids):
-        raise ValueError("Insufficient triangulated observations in at least one frame")
+    observations = [model.images[i].num_points3D for i in ids]
+    weak = [name for name, n in zip(names, observations) if n < 12]
+    if weak and not anchored:
+        raise ValueError(f"Insufficient triangulated observations in {len(weak)} frames: {weak[:10]}")
     model.update_point_3d_errors()
     before = model.compute_mean_reprojection_error()
     opts = pc.BundleAdjustmentOptions()
     opts.refine_focal_length = opts.refine_extra_params = opts.refine_principal_point = False
     opts.loss_function_type = pc.LossFunctionType.SOFT_L1
-    pc.bundle_adjustment(model, opts)
+    if anchored:
+        # Keep the ARKit reference frame, even across low-texture stretches.
+        fixed = [j for j, n in enumerate(observations) if n < 30 or j % 12 == 0 or j == len(ids) - 1]
+        if len(ids) - len(fixed) < 2:
+            raise ValueError("Too few well-observed frames for anchored refinement")
+        config = pc.BundleAdjustmentConfig()
+        for i in ids:
+            config.add_image(i)
+        for j in fixed:
+            config.set_constant_rig_from_world_pose(model.images[ids[j]].frame_id)
+        summary = pc.create_default_bundle_adjuster(opts, config, model).solve()
+        if not summary.IsSolutionUsable():
+            raise ValueError(f"Anchored adjustment failed: {summary.BriefReport()}")
+    else:
+        pc.bundle_adjustment(model, opts)
     model.update_point_3d_errors()
     after = model.compute_mean_reprojection_error()
     poses = np.array([np.vstack([model.images[i].cam_from_world().inverse().matrix(), [0, 0, 0, 1]])
                       @ FLIP for i in ids])
-    aligned = align(poses, reference)
+    if anchored:
+        aligned = poses
+        aligned[fixed] = reference[fixed]
+    else:
+        aligned = align(poses, reference)
     shift = np.linalg.norm(aligned[:, :3, 3] - reference[:, :3, 3], axis=1)
     cos = ((aligned[:, :3, :3] * reference[:, :3, :3]).sum((1, 2)) - 1) / 2
     angle = np.degrees(np.arccos(cos.clip(-1, 1)))
     report = dict(frames=len(ids), before_px=before, after_px=after,
                   max_shift_m=float(shift.max()), max_rotation_deg=float(angle.max()))
+    if anchored:
+        report.update(fixed_frames=[names[j] for j in fixed], weak_frames=weak,
+                      termination=summary.termination_type.name)
     print(json.dumps(report))
     if not (after <= before and after <= 3 and shift.max() <= .15 and angle.max() <= 6):
         raise ValueError("Pose refinement failed quality checks; original dataset unchanged")
@@ -94,13 +121,13 @@ def solve(data, images, work):
     return report
 
 
-def refine(source, destination):
+def refine(source, destination, *, anchored=False):
     source, destination = source.resolve(), destination.resolve()
     if destination.exists() or source in destination.parents:
         raise ValueError("Choose a new directory outside the original dataset")
     data = json.loads((source / "transforms.json").read_text(encoding="utf8"))
     with tempfile.TemporaryDirectory() as tmp:
-        report = solve(data, source / "images", Path(tmp))
+        report = solve(data, source / "images", Path(tmp), anchored=anchored)
     shutil.copytree(source, destination)
     (destination / "transforms.json").write_text(json.dumps(data, indent=2), encoding="utf8")
     (destination / "refinement.json").write_text(json.dumps(report, indent=2), encoding="utf8")
@@ -110,5 +137,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--anchored", action="store_true", help="Keep sparse and periodic ARKit poses fixed")
     args = parser.parse_args()
-    refine(args.source, args.destination)
+    refine(args.source, args.destination, anchored=args.anchored)

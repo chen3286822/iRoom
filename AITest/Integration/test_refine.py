@@ -37,3 +37,17 @@ class Refinement(unittest.TestCase):
             poses = json.loads((dst / "transforms.json").read_text())["frames"]
             for a, b in zip(poses, data["frames"]):
                 np.testing.assert_allclose(a["transform_matrix"], b["transform_matrix"], atol=.015)
+
+            # A textureless intermediate image should retain its original pose.
+            Image.new("L", (640, 480), 128).save(src / "images/3.jpg")
+            with self.assertRaisesRegex(ValueError, "Insufficient triangulated observations"):
+                refine(src, dst.parent / "strict")
+            anchored = dst.parent / "anchored"
+            refine(src, anchored, anchored=True)
+            report = json.loads((anchored / "refinement.json").read_text())
+            self.assertIn("3.jpg", report["weak_frames"])
+            self.assertLess(report["after_px"], report["before_px"])
+            result = json.loads((anchored / "transforms.json").read_text())["frames"]
+            for i in (0, 3, 7):
+                self.assertEqual(result[i], data["frames"][i])
+            self.assertEqual(raw, (src / "transforms.json").read_text())

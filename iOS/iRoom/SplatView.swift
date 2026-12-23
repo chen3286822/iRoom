@@ -43,6 +43,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
     private var splatCount = 0
     private var formatVersion: Int32 = 0
     private var positions: [SIMD3<Float>] = []
+    // 下面三个临时数组只由串行 sortQueue 读写，主线程换房时不重置。
     private var sortDepths: [Float] = []
     private var sortCounts: [Int] = []
     private var sortOffsets: [Int] = []
@@ -67,7 +68,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         super.init(frame: .zero)
 
         mtkView.device = device
-        // 2x 缩放显著降低片元填充开销，在 6.9" OLED 上清晰且流畅。
+        // 采用屏幕原生倍率，便于对照同一机位的高清细节。
         mtkView.contentScaleFactor = UIScreen.main.scale
         // 与 Brush / 3DGS 训练一致：在 sRGB 空间直接预乘混合，避免 pow(2.2) 导致的色彩和透明度偏移。
         mtkView.colorPixelFormat = .bgra8Unorm
@@ -358,9 +359,6 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
                 guard let self, self.loadedURL == url else { return }
                 self.formatVersion = version
                 self.positions = pts
-                self.sortDepths = [Float](repeating: 0, count: count)
-                self.sortCounts = [Int](repeating: 0, count: self.sortBuckets)
-                self.sortOffsets = [Int](repeating: 0, count: self.sortBuckets)
                 self.splatBuffer = sBuf
                 self.orderBuffers = [oBuf0, oBuf1]
                 self.visibleCounts = [count, count]
@@ -381,11 +379,19 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         lastSortFwd = camFwd
         let targetIdx = 1 - activeOrderIdx
         let dstBuf = orderBuffers[targetIdx]
-        let count = self.splatCount
+        let points = positions
+        let count = points.count
         let buckets = self.sortBuckets
         sortQueue.async { [weak self] in
             guard let self else { return }
-            self.positions.withUnsafeBufferPointer { pts in
+            if self.sortDepths.count != count {
+                self.sortDepths = [Float](repeating: 0, count: count)
+            }
+            if self.sortCounts.isEmpty {
+                self.sortCounts = [Int](repeating: 0, count: buckets)
+                self.sortOffsets = [Int](repeating: 0, count: buckets)
+            }
+            points.withUnsafeBufferPointer { pts in
                 self.sortDepths.withUnsafeMutableBufferPointer { depths in
                     self.sortCounts.withUnsafeMutableBufferPointer { counts in
                         self.sortOffsets.withUnsafeMutableBufferPointer { offsets in
@@ -399,7 +405,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
                             for i in 0..<count {
                                 let p = pts[i]
                                 let d = (p.x - cx) * fx + (p.y - cy) * fy + (p.z - cz) * fz
-                                if d < minD || d > maxD {
+                                if !d.isFinite || d < minD || d > maxD {
                                     depths[i] = -1
                                     continue
                                 }
@@ -424,9 +430,11 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
                             let vis = visible
                             DispatchQueue.main.async { [weak self] in
                                 guard let self else { return }
+                                self.sorting = false
+                                // 加载新模型后，旧任务的可见点数和排序索引都已失效。
+                                guard self.orderBuffers[targetIdx] === dstBuf else { return }
                                 self.visibleCounts[targetIdx] = vis
                                 self.activeOrderIdx = targetIdx
-                                self.sorting = false
                             }
                         }
                     }

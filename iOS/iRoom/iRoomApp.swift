@@ -86,6 +86,8 @@ private struct Editor: Identifiable {
 }
 
 struct HomeView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("keepHomeAwake") private var keepHomeAwake = false
     @EnvironmentObject private var house: Household
     let home: HomeState
     @State private var roomID: String?
@@ -108,6 +110,10 @@ struct HomeView: View {
     @State private var roomToDelete: Room?
     @State private var displayMode: RoomDisplayMode = .wireframe
     @State private var error: String?
+
+    private var shouldStayAwake: Bool {
+        scenePhase == .active && (keepHomeAwake || scanning || walking || uploading)
+    }
 
     private var isShowingExample: Bool {
         home.rooms.isEmpty ? !hideExampleWhenEmpty : showExampleWhenHasHome
@@ -377,6 +383,14 @@ struct HomeView: View {
             }
             .notice($error)
         }
+        .onChange(of: shouldStayAwake) { _, active in
+            UIApplication.shared.isIdleTimerDisabled = active
+        }
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = shouldStayAwake }
+        .onDisappear {
+            // 全屏扫描和漫游会暂时遮住首页。
+            if !scanning && !walking { UIApplication.shared.isIdleTimerDisabled = false }
+        }
     }
 
     private func previewCard(_ room: Room) -> some View {
@@ -554,6 +568,7 @@ struct HomeView: View {
 }
 
 private struct HomeSettingsSheet: View {
+    @AppStorage("keepHomeAwake") private var keepHomeAwake = false
     @Environment(\.dismiss) private var dismiss
     let hasRealHome: Bool
     @Binding var showExample: Bool
@@ -561,6 +576,12 @@ private struct HomeSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("屏幕") {
+                    Toggle("使用 iRoom 时保持亮屏", isOn: $keepHomeAwake)
+                    Text("扫描、上传和漫游时自动保持亮屏。开启后浏览家庭时也保持亮屏，切到后台后恢复系统设置。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Section("示例家庭") {
                     Toggle("显示示例家庭（三室两卫一厨一书房）", isOn: $showExample)
                     Text(hasRealHome

@@ -45,7 +45,7 @@ iOS 端用 RealityKit 加载随 App 分发的 USDZ，并在扫描房间包含 `r
    `tools/splat/ply_to_splat.py` 默认输出紧凑高精度 **`IRGS` v1** 格式（`32B` 文件头 + `32B/splat`：`float32 pos + float16 scale[3] + float16 alpha + float16 rot[4] + uint8 rgb[4]`，只保留固定颜色），同时向后兼容旧版 antimatter15 `.splat`。默认 `--max-splats 0` 不按数量截断，仍过滤低透明度点。使用 `--format irgs2` 可保留球谐系数，需要新版客户端。
 
 3. **双端实时漫游渲染**：
-   - **iOS**：[iOS/iRoom/SplatView.swift](iOS/iRoom/SplatView.swift) 原生 Metal 渲染，零第三方 SPM/MetalToolchain 依赖，sRGB 预乘混合对齐 Brush，内置 `2×` 缩放、`16384` 桶零堆分配计数排序与背面可见性裁剪，与 RoomPlan 共享摇杆、小地图和防穿墙碰撞。
+   - **iOS**：[iOS/iRoom/SplatView.swift](iOS/iRoom/SplatView.swift) 原生 Metal 渲染，零第三方 SPM/MetalToolchain 依赖，sRGB 预乘混合对齐 Brush，采用屏幕原生倍率、复用缓冲区的 `16384` 桶计数排序与深度裁剪，与 RoomPlan 共享摇杆、小地图和防穿墙碰撞。
    - **Web**：[web/splat.js](web/splat.js) 零依赖 WebGL2 渲染器（离线可用，符合 `default-src 'self'` CSP），同时支持 `IRGS` v1 与旧版 `.splat`。
 
 4. **拍摄建议**：尽量横屏持机，在房间两端和走廊内慢速平移，分 **低（地面/地柜）→ 中（台面/电器）→ 上（吊柜/天花）** 三层覆盖；对透明玻璃、不锈钢等反光物体多换 2~3 个角度，减少训练边缘区域的细长浮渣。
