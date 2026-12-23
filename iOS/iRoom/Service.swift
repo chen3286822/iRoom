@@ -47,7 +47,9 @@ struct Service {
     }
 
     func state() async throws -> HomeState {
-        try await decoded(session.data(for: request("state")))
+        var req = request("state")
+        req.timeoutInterval = 8
+        return try await decoded(session.data(for: req))
     }
 
     func example() async throws -> HomeState {
@@ -80,16 +82,8 @@ struct Service {
         return media.id
     }
 
-    func download(_ id: String, ext: String) async throws -> URL {
-        let (file, response) = try await session.download(for: request("media/\(id)"))
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Notice("无法下载附件") }
-        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
-        try FileManager.default.moveItem(at: file, to: target)
-        return target
-    }
-
-    func model(_ id: String) async throws -> URL {
-        try await download(id, ext: "usdz")
+    func download(_ id: String, to file: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL {
+        try await MediaTransfer(file: file, progress: progress).start(request("media/\(id)"))
     }
 
     func recognize(photo: String, furniture: Bool) async throws -> [Candidate] {
@@ -118,80 +112,302 @@ final class Household: ObservableObject {
     @Published var pending: [ScannedRoom] = []
     private(set) var service: Service?
 
-    func pair(_ address: String, code: String) async throws {
-        let api = try Service(address: address, code: code)
-        let data = try await api.state()
-        service = api
-        state = data
+    @Published private(set) var address: String?
+    @Published private(set) var online = false
+    @Published private(set) var busy = false
+    @Published var status = ""
+    @Published private(set) var waiting = 0
+    @Published var received: Int64 = 0
+    @Published var total: Int64 = 0
+    @Published var transferLabel = ""
+    private var disk = LocalHome()
+    private var folder = LocalHome.folder(nil)
+    private var downloads = [URL: Task<URL, Error>]()
+    private var transferID: UUID?
+    private var isTest: Bool { ProcessInfo.processInfo.environment["IROOM_TEST_URL"] != nil }
+    private var localFiles: URL { MediaCache.root.appendingPathComponent("captures") }
+    var paired: Bool { service != nil }
+    var transferring: Bool { !transferLabel.isEmpty }
+
+    init() {
+        do {
+            if isTest { return }
+            if let saved = Pairing.read() {
+                service = try Service(address: saved.address, code: saved.code)
+                address = saved.address
+                folder = LocalHome.folder(saved.address)
+            }
+            let stored = try LocalHome.read(folder)
+            publish(stored)
+            status = paired ? "正在连接，先使用本机数据" : "仅本机"
+        } catch {
+            status = "本机数据读取失败，原文件已保留"
+        }
     }
 
-    func unpair() {
-        for url in models.values { try? FileManager.default.removeItem(at: url) }
-        for url in floorAOs.values { try? FileManager.default.removeItem(at: url) }
-        for url in textures.values { try? FileManager.default.removeItem(at: url) }
-        for url in splats.values { try? FileManager.default.removeItem(at: url) }
+    private func publish(_ next: LocalHome) {
+        disk = next
+        waiting = next.groups.count + next.originals.count
+        state = next.home
+    }
+
+    private func commit(_ next: LocalHome) throws {
+        try next.write(folder)
+        publish(next)
+    }
+
+    private func resetMedia() {
         models = [:]
         floorAOs = [:]
         textures = [:]
         splats = [:]
-        example = nil
-        service = nil
-        state = nil
+        transferID = nil
+        transferLabel = ""
     }
 
-    func refresh() async throws {
-        guard let service else { return }
-        let data = try await service.state()
-        if data.revision >= state?.revision ?? 0 { state = data }
+    func pair(_ address: String, code: String, includeLocal: Bool = false) async throws {
+        guard !busy, pending.isEmpty, !transferring else { throw Notice("请等当前操作完成") }
+        busy = true
+        defer { busy = false }
+        let name = address.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let api = try Service(address: name, code: code)
+        let data = try await api.state()
+        let target = isTest ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : LocalHome.folder(name)
+        var next = try LocalHome.read(target)
+        try next.merge(data)
+        if includeLocal && !paired {
+            for room in disk.home.rooms where !next.home.rooms.contains(where: { $0.id == room.id }) {
+                next.home.rooms.append(room)
+                next.groups.insert(room.group)
+            }
+        }
+        try next.write(target)
+        if !isTest { try Pairing(address: name, code: code).save() }
+        resetMedia()
+        service = api
+        self.address = name
+        folder = target
+        online = true
+        publish(next)
+        status = "已连接"
+    }
+
+    func unpair() throws {
+        guard !busy, !transferring, pending.isEmpty else { throw Notice("请等当前操作完成") }
+        let local = try LocalHome.read(LocalHome.folder(nil))
+        try Pairing.clear()
+        resetMedia()
+        service = nil
+        address = nil
+        online = false
+        folder = LocalHome.folder(nil)
+        publish(local)
+        status = "仅本机"
     }
 
     func loadExample() async throws {
-        guard let service, example == nil else { return }
-        example = try await service.example()
+        guard example == nil else { return }
+        guard let url = Bundle.main.url(forResource: "ExampleHome", withExtension: "json") else {
+            throw Notice("示例资源缺失")
+        }
+        example = try JSONDecoder().decode(HomeState.self, from: Data(contentsOf: url))
     }
 
-    func loadModels(_ rooms: [Room]) async throws {
-        guard let service else { return }
-        for f in rooms.flatMap(\.furniture) {
-            for id in [f.model, f.generatedUsdz].compactMap({ $0 }) where models[id] == nil {
-                try Task.checkCancellation()
-                models[id] = try await service.model(id)
+    func search(_ query: String, example: Bool) async throws -> [Hit] {
+        if let service, online, waiting == 0, !example,
+           let hits = try? await service.search(query) { return hits }
+        return disk.search(query, in: example ? self.example ?? disk.home : disk.home)
+    }
+
+    private func attachment(_ id: String, ext: String, verify: Bool) async throws -> URL {
+        let local = id.hasPrefix("local_")
+        let file = MediaCache.file(local ? localFiles : folder, id: id, ext: ext)
+        if let task = downloads[file] { return try await task.value }
+        let api = service
+        let token = UUID()
+        let task = Task<URL, Error> {
+            defer {
+                if transferID == token { transferLabel = ""; transferID = nil }
+            }
+            if ext == "splat" {
+                transferID = token
+                transferLabel = "校验实景模型"
+                total = 0
+            }
+            if await Task.detached(priority: .utility, operation: { MediaCache.verified(file) }).value {
+                return file
+            }
+            guard !local, let api else { throw Notice("本机附件缺失或损坏") }
+            if ext == "splat" { transferLabel = "下载实景模型" }
+            return try await api.download(id, to: file) { [weak self] bytes, size in
+                Task { @MainActor in
+                    guard let self, self.transferID == token else { return }
+                    self.total = size
+                    self.received = bytes
+                    if bytes == size { self.transferLabel = "校验实景模型" }
+                }
             }
         }
-        for id in rooms.compactMap(\.floorAO) where floorAOs[id] == nil {
-            try Task.checkCancellation()
-            floorAOs[id] = try await service.download(id, ext: "png")
+        downloads[file] = task
+        defer { downloads[file] = nil }
+        return try await task.value
+    }
+
+    func loadModels(_ rooms: [Room], verify: Bool = false) async throws {
+        let origin = folder
+        var list: [(String, String)] = []
+        for room in rooms {
+            if let id = room.splat { list.append((id, "splat")) }
+            if let id = room.floorAO { list.append((id, "png")) }
+            for f in room.furniture {
+                for id in [f.model, f.generatedUsdz].compactMap({ $0 }) { list.append((id, "usdz")) }
+            }
+            let photos = [room.floorTexture].compactMap { $0 } + room.surfaces.compactMap(\.texture) + room.furniture.compactMap(\.frontTexture)
+            list += photos.map { ($0, "jpg") }
         }
-        let texIDs = rooms.flatMap { r in
-            [r.floorTexture].compactMap({ $0 })
-                + r.surfaces.compactMap(\.texture)
-                + r.furniture.compactMap(\.frontTexture)
+        var seen = Set<String>()
+        var firstError: Error?
+        for (id, ext) in list where seen.insert(id).inserted {
+            guard folder == origin else { return }
+            let existing = models[id] ?? floorAOs[id] ?? textures[id] ?? splats[id]
+            if existing != nil && !verify { continue }
+            do {
+                let url = try await attachment(id, ext: ext, verify: verify)
+                guard folder == origin else { return }
+                switch ext {
+                case "splat": splats[id] = url
+                case "usdz": models[id] = url
+                case "png": floorAOs[id] = url
+                default: textures[id] = url
+                }
+            } catch {
+                if firstError == nil { firstError = error }
+                if !online && !id.hasPrefix("local_") { continue }
+            }
         }
-        for id in texIDs where textures[id] == nil {
-            try Task.checkCancellation()
-            textures[id] = try await service.download(id, ext: "jpg")
+        if let firstError { throw firstError }
+    }
+
+    func saveLocal(_ source: URL, ext: String) async throws -> String {
+        let id = "local_" + UUID().uuidString
+        let target = MediaCache.file(localFiles, id: id, ext: ext)
+        try await Task.detached(priority: .utility) {
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: source, to: target)
+            let hash = try MediaCache.digest(target)
+            try hash.write(to: target.appendingPathExtension("sha256"), atomically: true, encoding: .utf8)
+        }.value
+        return id
+    }
+
+    private func uploadLocal(_ id: String, ext: String) async throws -> String {
+        guard id.hasPrefix("local_"), let service else { return id }
+        if let remote = disk.uploads[id] { return remote }
+        let file = try await attachment(id, ext: ext, verify: true)
+        let remote = try await service.upload(file, ext: ext)
+        var next = disk
+        next.uploads[id] = remote
+        try commit(next)
+        if ["jpg", "png", "usdz"].contains(ext) {
+            let dest = MediaCache.file(folder, id: remote, ext: ext)
+            try? FileManager.default.linkItem(at: file, to: dest)
+            try? FileManager.default.linkItem(at: file.appendingPathExtension("sha256"), to: dest.appendingPathExtension("sha256"))
         }
-        for id in rooms.compactMap(\.splat) where splats[id] == nil {
-            try Task.checkCancellation()
-            splats[id] = try await service.download(id, ext: "splat")
+        return remote
+    }
+
+    private func synchronize(_ api: Service) async throws {
+        var remote = try await api.state()
+        online = true
+        var next = disk
+        try next.merge(remote)
+        try commit(next)
+        for group in disk.groups.sorted() {
+            status = "正在同步本机扫描"
+            var batch = disk.waiting.filter { $0.group == group }
+            for i in batch.indices { try await batch[i].resolveMedia(uploadLocal) }
+            remote = try await api.post("rooms", ["revision": remote.revision, "rooms": batch.jsonObject()])
+            next = disk
+            try next.merge(remote)
+            try commit(next)
         }
+        for (id, original) in disk.originals {
+            guard let cloud = remote.rooms.first(where: { $0.id == id }),
+                  var edited = disk.home.rooms.first(where: { $0.id == id }) else { throw Notice("房间已变更") }
+            try await edited.resolveMedia(uploadLocal)
+            if cloud != edited {
+                guard cloud == original else { throw Notice("两端都已编辑「\(original.name)」，本机修改已保留，未覆盖服务器") }
+                remote = try await api.post("room", ["revision": remote.revision, "room": edited.jsonObject()])
+            }
+            next = disk
+            next.originals[id] = nil
+            try next.merge(remote)
+            try commit(next)
+        }
+    }
+
+    func refresh() async throws {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        status = paired ? "正在同步家庭数据…" : "正在校验本地文件…"
+        do {
+            if let service { try await synchronize(service) }
+            try await loadModels(disk.home.rooms, verify: true)
+            status = paired ? "同步完成" : "本机数据已就绪"
+        } catch {
+            online = false
+            status = "同步未完成，已保留本机数据"
+            throw error
+        }
+    }
+
+    func reconnect() async {
+        guard paired, !busy, pending.isEmpty else { return }
+        try? await refresh()
     }
 
     func update(_ action: String, _ fields: [String: Any], revision: Int) async throws {
-        guard let service else { throw Notice("请先配对") }
+        guard !busy, revision == disk.home.revision else { throw Notice("正在同步或数据已变化，请稍后再试") }
+        if action == "room", let value = fields["room"] {
+            let edited = try JSONDecoder().decode(Room.self, from: JSONSerialization.data(withJSONObject: value))
+            var next = disk
+            guard let i = next.home.rooms.firstIndex(where: { $0.id == edited.id }) else { throw Notice("未找到房间") }
+            if !next.groups.contains(edited.group), next.originals[edited.id] == nil {
+                next.originals[edited.id] = next.home.rooms[i]
+            }
+            next.home.rooms[i] = edited
+            try commit(next)
+            if paired { await reconnect() }
+            return
+        }
+        if !paired || !online || waiting > 0 {
+            var next = disk
+            try next.edit(action, fields)
+            try commit(next)
+            return
+        }
+        guard let service else { throw Notice("请先连接同步服务") }
+        busy = true
+        defer { busy = false }
         var body = fields
         body["revision"] = revision
         let result: HomeState = try await service.post(action, body)
-        if result.revision >= state?.revision ?? 0 { state = result }
+        var next = disk
+        try next.merge(result)
+        try commit(next)
     }
 
     func syncScan() async throws {
-        guard let service, let state, !pending.isEmpty else { return }
+        guard !busy, !pending.isEmpty else { throw Notice("正在同步，请稍后重试保存") }
+        busy = true
+        defer { busy = false }
         var media: [URL: String] = [:]
         var tempFolders: [URL] = []
+        defer { for url in tempFolders { try? FileManager.default.removeItem(at: url) } }
         func save(_ file: URL, _ ext: String) async throws -> String {
             if let existing = media[file] { return existing }
-            let id = try await service.upload(file, ext: ext)
+            let id = try await saveLocal(file, ext: ext)
             media[file] = id
             return id
         }
@@ -217,19 +433,16 @@ final class Household: ObservableObject {
             if let aoURL = baked.floorAOURL {
                 let id = try await save(aoURL, "png")
                 room.floorAO = id
-                floorAOs[id] = aoURL
             }
             if let floorURL = baked.floorTextureURL {
                 let id = try await save(floorURL, "jpg")
                 room.floorTexture = id
-                textures[id] = floorURL
             }
             for i in room.surfaces.indices {
                 let sid = room.surfaces[i].id
                 if let url = baked.wallTextureURLs[sid] {
                     let id = try await save(url, "jpg")
                     room.surfaces[i].texture = id
-                    textures[id] = url
                 }
             }
             for i in room.furniture.indices {
@@ -244,7 +457,6 @@ final class Household: ObservableObject {
                 if let url = baked.furnitureFrontTextureURLs[fid] {
                     let id = try await save(url, "jpg")
                     room.furniture[i].frontTexture = id
-                    textures[id] = url
                 }
             }
             if let zipURL = baked.framesArchiveURL {
@@ -254,17 +466,13 @@ final class Household: ObservableObject {
             }
             rooms.append(room)
         }
-        try await update("rooms", ["rooms": rooms.jsonObject()], revision: state.revision)
-        // 清理已上传的关键帧临时目录（不影响系统相册；将已烘焙的贴图和 AO 保留在临时缓存供即刻漫游）。
-        let kfFolders = Set(pending.flatMap(\.keyframes).map { $0.file.deletingLastPathComponent() })
-        for folder in kfFolders { try? FileManager.default.removeItem(at: folder) }
-        // 刷新状态前先确保本地 textures/floorAOs 字典里的 URL 仍然存在。
-        for url in media.keys where !url.lastPathComponent.hasPrefix("wall-")
-            && !url.lastPathComponent.hasPrefix("front-")
-            && url.lastPathComponent != "floorTexture.jpg"
-            && url.lastPathComponent != "floorAO.png" {
-            try? FileManager.default.removeItem(at: url)
-        }
+        var next = disk
+        next.home.rooms += rooms
+        next.groups.formUnion(rooms.map(\.group))
+        try commit(next)
+        let folders = Set(pending.flatMap(\.keyframes).map { $0.file.deletingLastPathComponent() })
+        for folder in folders { try? FileManager.default.removeItem(at: folder) }
         pending = []
+        status = paired ? "已存入本机，等待同步" : "已存入本机"
     }
 }
