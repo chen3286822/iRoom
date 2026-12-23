@@ -23,7 +23,7 @@ from .scene import require, search
 from .store import Conflict, Store
 
 WEB = Path(__file__).resolve().parents[1] / "web"
-LIMITS = {"json": 24, "jpg": 10, "png": 24, "glb": 128, "usdz": 512, "zip": 256, "ply": 512, "splat": 256}
+LIMITS = {"json": 24, "jpg": 10, "png": 24, "glb": 128, "usdz": 512, "zip": 1024, "ply": 512, "splat": 256}
 mimetypes.add_type("model/gltf-binary", ".glb")
 mimetypes.add_type("model/vnd.usdz+zip", ".usdz")
 mimetypes.add_type("application/zip", ".zip")
@@ -70,7 +70,7 @@ class Handler(BaseHTTPRequestHandler):
                     require(chunk, "附件上传中断")
                     stream.write(chunk)
                     size -= len(chunk)
-                stream.flush()
+                stream.close()
                 if ext == "usdz":
                     require(zipfile.is_zipfile(tmp), "无效的 USDZ")
                 elif ext == "zip":
@@ -82,6 +82,13 @@ class Handler(BaseHTTPRequestHandler):
                 elif ext == "splat":
                     file_size = tmp.stat().st_size
                     require(file_size >= 32 and file_size % 32 == 0, "无效的 SPLAT 文件（须为 32 字节整数倍）")
+                    with tmp.open("rb") as model:
+                        header = model.read(12)
+                    if header[:4] == b"IRGS":
+                        version = int.from_bytes(header[4:8], "little")
+                        count = int.from_bytes(header[8:12], "little")
+                        stride = {1: 32, 2: 128}.get(version, 0)
+                        require(stride and count and file_size == 32 + count * stride, "IRGS 版本或点数错误")
                 elif ext == "json":
                     json.loads(tmp.read_bytes())
                 elif ext == "png":
@@ -104,6 +111,7 @@ class Handler(BaseHTTPRequestHandler):
                         require(image.read(3) == b"\xff\xd8\xff", "请选择 JPEG 照片")
                 tmp.replace(folder / f"{uid}.{ext}")
             finally:
+                stream.close()
                 tmp.unlink(missing_ok=True)
         return {"id": uid}
 

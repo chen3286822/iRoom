@@ -34,12 +34,11 @@ def _clamp_u8(v: float) -> int:
 
 
 def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0, format_mode: str = "irgs") -> tuple[int, int]:
-    """Convert 3DGS PLY to compact 32 B/splat.
+    """Convert a standard binary 3DGS PLY.
 
     - `irgs` (default): 32-byte header ("IRGS", version=1, count) + 32 B/splat with
       float32 pos + float16 scale[3] + float16 alpha + float16 rot[4] + uint8 rgb[4].
-      Exact 1:1 precision match with Brush while keeping the same 32 B/splat size
-      and staying divisible by 32 bytes for legacy server validation!
+    - `irgs2`: 128 B/splat, appending 16 half-precision SH RGB triples.
     - `splat`: legacy antimatter15 format (uint8 alpha & rotation).
     """
     with ply_path.open("rb") as f:
@@ -71,13 +70,23 @@ def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0, fo
             if r not in idx:
                 raise ValueError(f"PLY missing required 3DGS property: {r}")
 
+        v2 = format_mode == "irgs2"
+        if v2:
+            n_rest = sum(name.startswith("f_rest_") for name in names)
+            if n_rest not in (9, 24, 45):
+                raise ValueError("IRGS v2 requires a PLY with SH1, SH2 or SH3 coefficients")
+            per_channel = n_rest // 3
+            # Standard 3DGS PLY stores channels separately. Pack RGB triples by basis.
+            sh_indices = [idx[f"f_dc_{c}"] for c in range(3)] + [
+                idx[f"f_rest_{c * per_channel + k}"] for k in range(per_channel) for c in range(3)]
+            sh_pack = struct.Struct(f"<{len(sh_indices)}e{96 - len(sh_indices)*2}x")
         ix, iy, iz = idx["x"], idx["y"], idx["z"]
         is0, is1, is2 = idx["scale_0"], idx["scale_1"], idx["scale_2"]
         iop = idx["opacity"]
         ic0, ic1, ic2 = idx["f_dc_0"], idx["f_dc_1"], idx["f_dc_2"]
         ir0, ir1, ir2, ir3 = idx["rot_0"], idx["rot_1"], idx["rot_2"], idx["rot_3"]
 
-        # Read all vertices and score by opacity * volume so progressive loading looks sharp instantly.
+        # Only rank by opacity and scale when the caller requests a cap.
         raw = f.read()
         expected = vertex_count * stride
         if len(raw) < expected:
@@ -91,7 +100,7 @@ def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0, fo
         for i in range(vertex_count):
             row = unpack_from(row_fmt, raw, i * stride)
             alpha = _sigmoid(row[iop])
-            if alpha < 0.008:
+            if alpha < (1 / 255 if v2 else 0.008):
                 continue
             sx = exp(max(-15.0, min(5.0, row[is0])))
             sy = exp(max(-15.0, min(5.0, row[is1])))
@@ -112,7 +121,7 @@ def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0, fo
                 inv = 1.0 / qlen
                 qw *= inv; qx *= inv; qy *= inv; qz *= inv
 
-            if format_mode == "irgs":
+            if format_mode in ("irgs", "irgs2"):
                 blob = pack(
                     "<fffeeeeeeeeBBBB",
                     x, y, z,
@@ -130,21 +139,25 @@ def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0, fo
                     _clamp_u8(qy * 128.0 + 128.0),
                     _clamp_u8(qz * 128.0 + 128.0),
                 )
+            if v2:
+                blob += sh_pack.pack(*(row[j] for j in sh_indices))
             # Prioritize high-opacity, fine-detail splats; penalize huge blurry background clouds.
             max_s = max(sx, sy, sz)
             sharp_penalty = 1.0 if max_s <= 0.16 else (0.16 / max_s)
             score = alpha * sharp_penalty
             entries.append((score, blob))
 
-    entries.sort(key=lambda pair: -pair[0])
     if max_splats > 0 and len(entries) > max_splats:
+        entries.sort(key=lambda pair: -pair[0])
         entries = entries[:max_splats]
 
+    if not entries:
+        raise ValueError("No visible splats remain")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("wb") as out:
-        if format_mode == "irgs":
+        if format_mode in ("irgs", "irgs2"):
             # 32-byte header (keeps total file size divisible by 32 bytes!)
-            out.write(pack("<4sII20x", b"IRGS", 1, len(entries)))
+            out.write(pack("<4sII20x", b"IRGS", 2 if v2 else 1, len(entries)))
         for _, blob in entries:
             out.write(blob)
 
@@ -156,7 +169,7 @@ def main():
     parser.add_argument("ply", type=Path)
     parser.add_argument("splat", type=Path)
     parser.add_argument("--max-splats", type=int, default=0, help="Optional cap on output splat count")
-    parser.add_argument("--format", choices=("irgs", "splat"), default="irgs")
+    parser.add_argument("--format", choices=("irgs", "irgs2", "splat"), default="irgs")
     args = parser.parse_args()
     src_n, out_n = convert_ply_to_splat(
         args.ply.expanduser().resolve(),

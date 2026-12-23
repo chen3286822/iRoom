@@ -16,9 +16,11 @@ iOS 端用 RealityKit 加载随 App 分发的 USDZ，并在扫描房间包含 `r
 
 ## 3DGS 照片级实景重建
 
+**换 Mac、重训已有厨房或启用 IRGS v2** 请先看 [高清重建与迁移手册](tools/splat/README.md)。先升级服务端和客户端，再启用新版格式。
+
 实拍房间支持 **RoomPlan 结构几何 + 3D Gaussian Splatting（3DGS）实景** 双模数字孪生：计算放在 iPhone 与 Mac，低算力 NAS 仅负责纯标准库存储与分发，无需安装 Pillow、PyTorch 等第三方依赖。
 
-1. **iPhone 采集与打包**：扫描时自动以 `1440px`、最高 `200` 帧采集高清防抖关键帧（拉普拉斯清晰度过滤），结合 LiDAR 深度与特征点生成彩色 `points3d.ply`（最多 `60,000` 点）及 Nerfstudio `transforms.json`，统一打包为单个 `frames.zip` 上传。**不会向系统相册写入任何照片**，上传或关闭后自动清理临时缓存。
+1. **iPhone 采集与打包**：开扫前可选高清（默认，ARKit 原尺寸、JPEG 95%、最多 600 帧）或标准（最长边 1440px、JPEG 85%、最多 200 帧），按移动和清晰度筛选关键帧，结合 LiDAR 深度与特征点生成彩色 `points3d.ply`（最多 `60,000` 点）及 Nerfstudio `transforms.json`，统一打包为单个 `frames.zip` 上传。**不会向系统相册写入任何照片**，上传或关闭后自动清理临时缓存。
 2. **Mac Apple Silicon 训练与打包**：安装 [Brush](https://github.com/ArthurBrussee/brush)（如放在 `/Applications/Brush/brush_app`），在仓库根目录启动自动轮询 worker：
 
    ```sh
@@ -40,7 +42,7 @@ iOS 端用 RealityKit 加载随 App 分发的 USDZ，并在扫描房间包含 `r
      --max-splats 0
    ```
 
-   `tools/splat/ply_to_splat.py` 默认输出紧凑高精度 **`IRGS` v1** 格式（`32B` 文件头 + `32B/splat`：`float32 pos + float16 scale[3] + float16 alpha + float16 rot[4] + uint8 rgb[4]`，保留与 Brush 一致的浮点精度且总字节数仍可被 `32` 整除，兼容既有服务端校验），同时向后兼容旧版 antimatter15 `.splat`。`--max-splats 0` 可保留全部高斯点以避免玻璃、纯色柜门等半透明区域出现发暗或空洞。
+   `tools/splat/ply_to_splat.py` 默认输出紧凑高精度 **`IRGS` v1** 格式（`32B` 文件头 + `32B/splat`：`float32 pos + float16 scale[3] + float16 alpha + float16 rot[4] + uint8 rgb[4]`，只保留固定颜色），同时向后兼容旧版 antimatter15 `.splat`。默认 `--max-splats 0` 不按数量截断，仍过滤低透明度点。使用 `--format irgs2` 可保留球谐系数，需要新版客户端。
 
 3. **双端实时漫游渲染**：
    - **iOS**：[iOS/iRoom/SplatView.swift](iOS/iRoom/SplatView.swift) 原生 Metal 渲染，零第三方 SPM/MetalToolchain 依赖，sRGB 预乘混合对齐 Brush，内置 `2×` 缩放、`16384` 桶零堆分配计数排序与背面可见性裁剪，与 RoomPlan 共享摇杆、小地图和防穿墙碰撞。

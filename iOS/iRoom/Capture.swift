@@ -255,7 +255,11 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     private var hasLiDARDepth = false
     private var lastFrameTransform: simd_float4x4?
     private let ciContext = CIContext(options: nil)
-    private let maxKeyframes = 200
+    @Published var highQuality = true
+    private var maxKeyframes: Int { highQuality ? 600 : 200 }
+    private var capturedBytes = 0
+    private var storageFull = false
+    private var recentSharpness: [Double] = []
     private let maxCloudPoints = 60_000
     private var session: RoomCaptureSession { view.captureSession }
 
@@ -278,6 +282,9 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         currentKeyframes = []
         currentPoints = []
         hasLiDARDepth = false
+        capturedBytes = 0
+        storageFull = false
+        recentSharpness.removeAll()
         captureStats = "3DGS 采集 0/\(maxKeyframes) · 点云 0"
         lastFrameTransform = nil
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kf-" + UUID().uuidString)
@@ -398,7 +405,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     }
 
     private func captureKeyframeIfMoved(into folder: URL) {
-        guard currentKeyframes.count < maxKeyframes,
+        guard !storageFull, currentKeyframes.count < maxKeyframes,
               let frame = session.arSession.currentFrame,
               case .normal = frame.camera.trackingState else { return }
         let t = frame.camera.transform
@@ -410,25 +417,44 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             let z1 = SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
             let cosAngle = max(-1, min(1, simd_dot(z0, z1)))
             let rotated = acos(cosAngle)
-            if moved < 0.14 && rotated < 0.20 { return }
+            if moved < (highQuality ? 0.06 : 0.14) && rotated < (highQuality ? 0.10 : 0.20) { return }
         }
         let buffer = frame.capturedImage
         let ciImage = CIImage(cvPixelBuffer: buffer)
         let origW = ciImage.extent.width
         let origH = ciImage.extent.height
         let maxSide = max(origW, origH)
-        let scale = maxSide > 1440 ? (1440.0 / maxSide) : 1.0
+        let scale = !highQuality && maxSide > 1440 ? (1440.0 / maxSide) : 1.0
         let scaled = scale < 1.0 ? ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ciImage
         guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return }
 
         // 运动模糊过滤：前 5 帧跳过阈值避免冷启动误拒；其余明显模糊帧直接丢弃
         let sharpness = estimateSharpness(cgImage)
-        if currentKeyframes.count >= 5 && sharpness < 18.0 { return }
+        if highQuality {
+            let median = recentSharpness.isEmpty ? 0 : recentSharpness.sorted()[recentSharpness.count / 2]
+            recentSharpness.append(sharpness)
+            if recentSharpness.count > 15 { recentSharpness.removeFirst() }
+            if sharpness < max(18, min(80, median * 0.25)) {
+                captureStats = "请减速或对准有纹理的边缘 · 已收录 " + String(currentKeyframes.count)
+                return
+            }
+        } else if currentKeyframes.count >= 5 && sharpness < 18.0 { return }
 
-        guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.85) else { return }
+        guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: highQuality ? 0.95 : 0.85) else { return }
+        // Reserve room for the point cloud, JSON and ZIP directory.
+        guard capturedBytes + jpeg.count <= 1000 * 1024 * 1024 else {
+            storageFull = true
+            captureStats = "实景包已达容量上限，可结束本间扫描"
+            return
+        }
         let outURL = folder.appendingPathComponent(String(format: "frame_%04d.jpg", currentKeyframes.count))
-        guard (try? jpeg.write(to: outURL, options: .atomic)) != nil else { return }
+        guard (try? jpeg.write(to: outURL, options: .atomic)) != nil else {
+            storageFull = true
+            captureStats = "无法保存新照片，请检查可用空间"
+            return
+        }
 
+        capturedBytes += jpeg.count
         let s = Double(scale)
         samplePoints(from: frame, rgbImage: cgImage, scale: s)
 
@@ -652,14 +678,15 @@ private struct RoomScanner: View {
                     if scan.interrupted {
                         Text("连续定位已结束。可导出已确认房间，或取消后重新扫描。").font(.footnote)
                     } else if scan.phase == .ready {
-                        Text("保持相机朝前，缓慢走到相邻房间后再开扫。")
+                        Toggle("高清实景（原尺寸，最多 600 张）", isOn: $scan.highQuality)
+                        if !scan.records.isEmpty { Text("保持相机朝前，缓慢走到相邻房间后再开扫。") }
                     }
                     if !scan.records.isEmpty {
                         Text(scan.records.map(\.name).joined(separator: " · ")).lineLimit(2).font(.subheadline)
                     }
                     HStack {
                         if !scan.interrupted {
-                            Button(scan.phase == .failed ? "重扫本间" : "扫描下一间", action: scan.start)
+                            Button(scan.phase == .failed ? "重扫本间" : (scan.records.isEmpty ? "开始扫描" : "扫描下一间"), action: scan.start)
                         }
                         if !scan.records.isEmpty {
                             Button("完成 \(scan.records.count) 间") {
@@ -683,7 +710,6 @@ private struct RoomScanner: View {
         }
         .onAppear {
             cancellation.action = scan.close
-            scan.start()
         }
         .onChange(of: scene) { _, value in
             if value == .background { scan.interrupt("进入后台，当前扫描已中断。") }

@@ -75,6 +75,7 @@ struct Service {
         struct Media: Decodable { var id: String }
         var req = request("media", query: [URLQueryItem(name: "ext", value: ext)])
         req.httpMethod = "POST"
+        if ext == "zip" { req.timeoutInterval = 600 }
         let media: Media = try await decoded(session.upload(for: req, fromFile: file))
         return media.id
     }
@@ -248,6 +249,8 @@ final class Household: ObservableObject {
             }
             if let zipURL = baked.framesArchiveURL {
                 room.frames = try await save(zipURL, "zip")
+            } else if !keyframes.isEmpty {
+                throw CocoaError(.fileWriteUnknown)
             }
             rooms.append(room)
         }

@@ -2,7 +2,7 @@
 
 Watches an iRoom NAS/Mac server for rooms that have a `frames.zip` capture
 package but no trained `room.splat` yet, trains them using `brush_app` on
-Metal GPU, converts the output `.ply` to a compact `.splat` (32 B/splat),
+Metal GPU, converts the output `.ply` to an IRGS file (32 or 128 B/splat),
 uploads it to `/api/media?ext=splat`, and attaches it via `POST /api/splat`.
 
 Examples:
@@ -16,7 +16,9 @@ Examples:
 """
 
 import argparse
+from contextlib import nullcontext
 import json
+import shutil
 import subprocess
 import tempfile
 import time
@@ -46,7 +48,8 @@ class Client:
     def download(self, media_id: str, dest: Path):
         req = urllib.request.Request(f"{self.base}/media/{media_id}", headers=self._headers())
         with urllib.request.urlopen(req, timeout=180) as r:
-            dest.write_bytes(r.read())
+            with dest.open("wb") as stream:
+                shutil.copyfileobj(r, stream)
 
     def upload(self, path: Path, ext: str) -> str:
         data = path.read_bytes()
@@ -71,11 +74,18 @@ class Client:
             return json.loads(r.read().decode("utf-8"))
 
 
-def train_and_attach(client: Client, brush: Path, room: dict, steps: int, max_splats: int):
+def train_and_attach(client: Client, brush: Path, room: dict, steps: int, max_splats: int, refine_poses=False, format_mode="irgs", keep_runs=None):
     room_id = room["id"]
     frames_id = room["frames"]
     print(f"[worker] Training room '{room['name']}' ({room_id}) from frames={frames_id}...")
-    with tempfile.TemporaryDirectory(prefix="iroom-splat-") as tmp_str:
+    if keep_runs:
+        keep_runs.mkdir(parents=True, exist_ok=True)
+        run = nullcontext(tempfile.mkdtemp(prefix="iroom-splat-", dir=keep_runs))
+    else:
+        run = tempfile.TemporaryDirectory(prefix="iroom-splat-")
+    with run as tmp_str:
+        if keep_runs:
+            print(f"[worker] Saving capture, dataset and Brush exports in {tmp_str}")
         tmp = Path(tmp_str)
         zip_path = tmp / "capture.zip"
         dataset_dir = tmp / "dataset"
@@ -83,6 +93,11 @@ def train_and_attach(client: Client, brush: Path, room: dict, steps: int, max_sp
         out_dir.mkdir(parents=True, exist_ok=True)
         client.download(frames_id, zip_path)
         convert_zip(zip_path, dataset_dir)
+        if refine_poses:
+            from .refine import refine
+            refined = tmp / "refined"
+            refine(dataset_dir, refined)
+            dataset_dir = refined
         cmd = [
             str(brush),
             str(dataset_dir),
@@ -99,14 +114,16 @@ def train_and_attach(client: Client, brush: Path, room: dict, steps: int, max_sp
             if not candidates:
                 raise RuntimeError("Brush did not export any .ply file")
             ply_path = candidates[-1]
-        upload_ply_and_attach(client, room_id, ply_path, max_splats)
+        upload_ply_and_attach(client, room_id, ply_path, max_splats, format_mode)
 
 
-def upload_ply_and_attach(client: Client, room_id: str, ply_path: Path, max_splats: int):
+def upload_ply_and_attach(client: Client, room_id: str, ply_path: Path, max_splats: int, format_mode="irgs"):
     with tempfile.TemporaryDirectory(prefix="iroom-splat-pack-") as tmp_str:
         splat_path = Path(tmp_str) / "room.splat"
-        src_n, out_n = convert_ply_to_splat(ply_path, splat_path, max_splats=max_splats)
+        src_n, out_n = convert_ply_to_splat(ply_path, splat_path, max_splats=max_splats, format_mode=format_mode)
         print(f"[worker] Packed {src_n} -> {out_n} splats ({splat_path.stat().st_size / 1e6:.1f} MB)")
+        if splat_path.stat().st_size > 256 * 1024**2:
+            raise ValueError("Model exceeds 256 MiB. Set --max-splats or use --format irgs")
         splat_id = client.upload(splat_path, "splat")
         st = client.state()
         client.attach_splat(room_id, splat_id, st["revision"])
@@ -119,13 +136,28 @@ def main():
     parser.add_argument("--code", required=True, help="Pair code")
     parser.add_argument("--brush", type=Path, default=None, help="Path to brush_app binary")
     parser.add_argument("--steps", type=int, default=30000)
-    parser.add_argument("--max-splats", type=int, default=650000)
+    parser.add_argument("--max-splats", type=int, default=0)
+    parser.add_argument("--keep-runs", type=Path, help="Retain private captures, datasets and PLY files here")
+    parser.add_argument("--refine-poses", action="store_true")
+    parser.add_argument("--format", choices=["irgs", "irgs2"], default="irgs")
     parser.add_argument("--poll", type=int, default=10, help="Seconds between polls (0 = run once)")
-    parser.add_argument("--upload-ply", type=Path, default=None)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--upload-ply", type=Path)
+    actions.add_argument("--download-frames", type=Path, help="Save the original ZIP without changing the room")
     parser.add_argument("--room-id", default=None)
     args = parser.parse_args()
 
     client = Client(args.url, args.code)
+    if args.download_frames:
+        if not args.room_id:
+            parser.error("--download-frames requires --room-id")
+        room = next((r for r in client.state()["rooms"] if r["id"] == args.room_id), None)
+        if not room or not room.get("frames"):
+            parser.error("Room or capture package not found")
+        if args.download_frames.exists():
+            parser.error("Choose a new destination for the ZIP")
+        client.download(room["frames"], args.download_frames)
+        return
     if args.upload_ply:
         if not args.room_id:
             st = client.state()
@@ -133,7 +165,7 @@ def main():
                 raise SystemExit("No rooms found on server")
             args.room_id = st["rooms"][-1]["id"]
             print(f"[worker] Using latest room: {st['rooms'][-1]['name']} ({args.room_id})")
-        upload_ply_and_attach(client, args.room_id, args.upload_ply.expanduser().resolve(), args.max_splats)
+        upload_ply_and_attach(client, args.room_id, args.upload_ply.expanduser().resolve(), args.max_splats, args.format)
         return
 
     if not args.brush or not args.brush.is_file():
@@ -142,10 +174,15 @@ def main():
     while True:
         st = client.state()
         pending = [r for r in st.get("rooms", []) if r.get("frames") and not r.get("splat")]
+        if args.room_id:
+            pending = [room for room in pending if room["id"] == args.room_id]
         for room in pending:
             try:
-                train_and_attach(client, args.brush.expanduser().resolve(), room, args.steps, args.max_splats)
+                train_and_attach(client, args.brush.expanduser().resolve(), room, args.steps, args.max_splats,
+                                 args.refine_poses, args.format, args.keep_runs)
             except Exception as exc:
+                if args.poll <= 0:
+                    raise
                 print(f"[worker] Error training {room['id']}: {exc}")
         if args.poll <= 0:
             break

@@ -286,6 +286,11 @@ class EnhanceTest(unittest.TestCase):
         code, _ = self._req("POST", "media?ext=splat", b"short", raw=True)
         self.assertEqual(code, 400)
 
+        header = struct.pack("<4sII20x", b"IRGS", 2, 1)
+        for size, expected in [(32, 400), (128, 200)]:
+            code, _ = self._req("POST", "media?ext=splat", header + bytes(size), raw=True)
+            self.assertEqual(code, expected)
+
         # Upload a valid 2-splat file (64 bytes)
         splat_bytes = b"\x00" * 64
         code, splat_res = self._req("POST", "media?ext=splat", splat_bytes, raw=True)

@@ -9,12 +9,13 @@ private struct SplatUniforms {
     var viewport: SIMD2<Float>
     var focalX: Float
     var focalY: Float
-    var isIRGS: Int32
+    var formatVersion: Int32
 }
 
 /// 零依赖原生 Metal 3D Gaussian Splatting 渲染视图。
 /// 同时支持：
-/// - 高精度 `IRGS` v1（32B 头 + 32B/splat：`float32 pos + half3 scale + half alpha + half4 rot + uchar4 rgb`，1:1 对齐 Brush 精度）
+/// - 高精度 `IRGS` v1（32B 头 + 32B/splat：`float32 pos + half3 scale + half alpha + half4 rot + uchar4 rgb`）
+/// - IRGS v2（128B/splat，附加 16 组半精度 RGB 球谐系数）
 /// - 兼容旧版 antimatter15 `.splat`（32B/splat）
 struct SplatViewport: UIViewRepresentable {
     let rooms: [Room]
@@ -40,7 +41,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
     private var visibleCounts: [Int] = [0, 0]
     private var activeOrderIdx = 0
     private var splatCount = 0
-    private var isIRGS: Int32 = 0
+    private var formatVersion: Int32 = 0
     private var positions: [SIMD3<Float>] = []
     private var sortDepths: [Float] = []
     private var sortCounts: [Int] = []
@@ -67,7 +68,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
 
         mtkView.device = device
         // 2x 缩放显著降低片元填充开销，在 6.9" OLED 上清晰且流畅。
-        mtkView.contentScaleFactor = min(2.0, UIScreen.main.scale)
+        mtkView.contentScaleFactor = UIScreen.main.scale
         // 与 Brush / 3DGS 训练一致：在 sRGB 空间直接预乘混合，避免 pow(2.2) 导致的色彩和透明度偏移。
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.clearColor = MTLClearColor(red: 0.08, green: 0.09, blue: 0.10, alpha: 1.0)
@@ -130,7 +131,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             float2 viewport;
             float focalX;
             float focalY;
-            int isIRGS;
+            int formatVersion;
         };
 
         struct SplatOut {
@@ -138,6 +139,33 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             float4 color;
             float2 local;
         };
+
+        float3 evaluateSH(const device half* sh, float3 dir) {
+            float x = dir.x, y = dir.y, z = dir.z;
+            float xx = x*x, yy = y*y, zz = z*z;
+            float b[16];
+            b[0] = 0.2820947918;
+            b[1] = -0.4886025119*y;
+            b[2] = 0.4886025119*z;
+            b[3] = -0.4886025119*x;
+            b[4] = 1.0925484306*x*y;
+            b[5] = -1.0925484306*y*z;
+            b[6] = 0.3153915653*(2.0*zz-xx-yy);
+            b[7] = -1.0925484306*x*z;
+            b[8] = 0.5462742153*(xx-yy);
+            b[9] = -0.5900435899*y*(3.0*xx-yy);
+            b[10] = 2.8906114426*x*y*z;
+            b[11] = -0.4570457995*y*(4.0*zz-xx-yy);
+            b[12] = 0.3731763326*z*(2.0*zz-3.0*xx-3.0*yy);
+            b[13] = -0.4570457995*x*(4.0*zz-xx-yy);
+            b[14] = 1.4453057213*z*(xx-yy);
+            b[15] = -0.5900435899*x*(xx-3.0*yy);
+            float3 rgb = float3(0.5);
+            for (int i = 0; i < 16; ++i) {
+                rgb += b[i] * float3(sh[3*i], sh[3*i+1], sh[3*i+2]);
+            }
+            return max(rgb, float3(0.0));
+        }
 
         constant float2 kQuad[4] = {
             float2(-1.0, -1.0),
@@ -165,8 +193,9 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             float3 sc;
             float4 q;
             float4 col;
-            if (u.isIRGS != 0) {
-                const device IRGSSplat* s = (const device IRGSSplat*)(rawBuf + uint64_t(idx) * 32ull);
+            if (u.formatVersion != 0) {
+                const device uchar* record = rawBuf + uint64_t(idx) * (u.formatVersion == 2 ? 128ull : 32ull);
+                const device IRGSSplat* s = (const device IRGSSplat*)record;
                 pos = float3(s->pos);
                 sc = float3(float(s->sx), float(s->sy), float(s->sz));
                 q = float4(float(s->rw), float(s->rx), float(s->ry), float(s->rz));
@@ -178,7 +207,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
                 q = (float4(s->rot) - 128.0) / 128.0;
                 col = float4(s->color) / 255.0;
             }
-            if (col.a < 0.005) return out;
+            if (col.a < 1.0 / 255.0) return out;
 
             float4 camPos4 = u.view * float4(pos, 1.0);
             float3 camPos = camPos4.xyz;
@@ -205,6 +234,10 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             float tx = clamp(camPos.x / tz, -limX, limX) * tz;
             float ty = clamp(camPos.y / tz, -limY, limY) * tz;
             float3x3 W = float3x3(u.view[0].xyz, u.view[1].xyz, u.view[2].xyz);
+            if (u.formatVersion == 2) {
+                const device half* sh = (const device half*)(rawBuf + uint64_t(idx) * 128ull + 32ull);
+                col.rgb = evaluateSH(sh, normalize(transpose(W) * camPos));
+            }
             float3 j0 = float3(u.focalX / tz, 0.0, -u.focalX * tx / (tz * tz));
             float3 j1 = float3(0.0, u.focalY / tz, -u.focalY * ty / (tz * tz));
             float3 t0 = transpose(W) * j0;
@@ -286,12 +319,22 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             let isHeaderIRGS = data.prefix(4) == irgsMagic && data.count >= 64
             let headerSize = isHeaderIRGS ? 32 : 0
             let payloadLen = data.count - headerSize
-            let count = payloadLen / 32
+            let version = isHeaderIRGS ? Int32(data[4]) : 0
+            let stride = version == 2 ? 128 : 32
+            let count = payloadLen / stride
+            if isHeaderIRGS {
+                let header = data.withUnsafeBytes { raw in
+                    (raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self),
+                     raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self))
+                }
+                guard [1, 2].contains(version), header.0 == UInt32(version),
+                      header.1 == UInt32(count), count > 0, payloadLen % stride == 0 else { return }
+            }
             var pts: [SIMD3<Float>] = []
             pts.reserveCapacity(count)
             data.withUnsafeBytes { raw in
                 for i in 0..<count {
-                    let off = headerSize + i * 32
+                    let off = headerSize + i * stride
                     let x = raw.loadUnaligned(fromByteOffset: off, as: Float.self)
                     let y = raw.loadUnaligned(fromByteOffset: off + 4, as: Float.self)
                     let z = raw.loadUnaligned(fromByteOffset: off + 8, as: Float.self)
@@ -313,7 +356,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             }
             DispatchQueue.main.async {
                 guard let self, self.loadedURL == url else { return }
-                self.isIRGS = isHeaderIRGS ? 1 : 0
+                self.formatVersion = version
                 self.positions = pts
                 self.sortDepths = [Float](repeating: 0, count: count)
                 self.sortCounts = [Int](repeating: 0, count: self.sortBuckets)
@@ -492,7 +535,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             viewport: SIMD2(vw, vh),
             focalX: proj.columns.0.x * vw * 0.5,
             focalY: proj.columns.1.y * vh * 0.5,
-            isIRGS: isIRGS
+            formatVersion: formatVersion
         )
         let drawCount = min(splatCount, visibleCounts[activeOrderIdx])
         if drawCount > 0 {

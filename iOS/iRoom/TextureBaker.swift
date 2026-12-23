@@ -25,14 +25,29 @@ enum ZipArchive {
         return crc ^ 0xFFFF_FFFF
     }
 
-    static func write(entries: [(name: String, data: Data)], to destination: URL) throws {
+    static func write(entries: [(name: String, data: Data)], photos: [(name: String, file: URL)], to destination: URL) throws {
+        let temp = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try Data().write(to: temp)
+        let stream = try FileHandle(forWritingTo: temp)
+        defer { try? stream.close() }
+        let count = entries.count + photos.count
+        var offset: UInt32 = 0
         var out = Data()
         var central = Data()
-        for entry in entries {
+        for i in 0..<count {
+            let entry: (name: String, data: Data)
+            if i < entries.count {
+                entry = entries[i]
+            } else {
+                let photo = photos[i - entries.count]
+                entry = (photo.name, try Data(contentsOf: photo.file))
+            }
+            out.removeAll(keepingCapacity: true)
             let nameData = Data(entry.name.utf8)
             let crc = crc32(entry.data)
             let size = UInt32(entry.data.count)
-            let localOffset = UInt32(out.count)
+            let localOffset = offset
 
             // Local file header
             appendU32(&out, 0x0403_4B50)
@@ -47,7 +62,9 @@ enum ZipArchive {
             appendU16(&out, UInt16(nameData.count))
             appendU16(&out, 0)
             out.append(nameData)
-            out.append(entry.data)
+            try stream.write(contentsOf: out)
+            try stream.write(contentsOf: entry.data)
+            offset += UInt32(out.count) + size
 
             // Central directory header
             appendU32(&central, 0x0201_4B50)
@@ -70,7 +87,8 @@ enum ZipArchive {
             central.append(nameData)
         }
 
-        let centralOffset = UInt32(out.count)
+        out.removeAll(keepingCapacity: true)
+        let centralOffset = offset
         let centralSize = UInt32(central.count)
         out.append(central)
 
@@ -78,13 +96,19 @@ enum ZipArchive {
         appendU32(&out, 0x0605_4B50)
         appendU16(&out, 0)
         appendU16(&out, 0)
-        appendU16(&out, UInt16(entries.count))
-        appendU16(&out, UInt16(entries.count))
+        appendU16(&out, UInt16(count))
+        appendU16(&out, UInt16(count))
         appendU32(&out, centralSize)
         appendU32(&out, centralOffset)
         appendU16(&out, 0)
 
-        try out.write(to: destination, options: .atomic)
+        try stream.write(contentsOf: out)
+        try stream.close()
+        if FileManager.default.fileExists(atPath: destination.path) {
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temp)
+        } else {
+            try FileManager.default.moveItem(at: temp, to: destination)
+        }
     }
 
     private static func appendU16(_ data: inout Data, _ v: UInt16) {
@@ -261,12 +285,12 @@ enum TextureBaker {
             // 7. 打包标准 Brush / Nerfstudio 3DGS 数据包 frames.zip：
             //    transforms.json + points3d.ply + images/frame_XXXX.jpg + 兼容 frames.json
             var entries: [(name: String, data: Data)] = []
+            var photos: [(name: String, file: URL)] = []
             var nsFrames: [[String: Any]] = []
             var legacyRows: [[String: Any]] = []
             for cam in cams {
-                guard let jpg = try? Data(contentsOf: cam.record.file) else { continue }
                 let relPath = String(format: "images/frame_%04d.jpg", cam.index)
-                entries.append((name: relPath, data: jpg))
+                photos.append((name: relPath, file: cam.record.file))
                 let m = cam.record.pose
                 let rowMajor: [[Double]] = [
                     [m[0], m[4], m[8], m[12]],
@@ -292,7 +316,7 @@ enum TextureBaker {
                     "height": cam.record.height
                 ])
             }
-            if !entries.isEmpty, let first = cams.first {
+            if !photos.isEmpty, let first = cams.first {
                 if !initPoints.isEmpty {
                     entries.insert((name: "points3d.ply", data: plyData), at: 0)
                 }
@@ -317,7 +341,7 @@ enum TextureBaker {
                     entries.insert((name: "frames.json", data: mData), at: 0)
                 }
                 let zipURL = folder.appendingPathComponent("frames.zip")
-                if (try? ZipArchive.write(entries: entries, to: zipURL)) != nil {
+                if (try? ZipArchive.write(entries: entries, photos: photos, to: zipURL)) != nil {
                     result.framesArchiveURL = zipURL
                 }
             }

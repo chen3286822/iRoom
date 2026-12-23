@@ -13,6 +13,37 @@ uniform mat4 uView;
 uniform mat4 uProj;
 uniform vec2 uViewport;
 uniform vec2 uFocal;
+uniform highp sampler2D uSH;
+uniform bool uHasSH;
+
+vec3 evaluateSH(int idx, vec3 dir) {
+  float x = dir.x, y = dir.y, z = dir.z;
+  float xx = x*x, yy = y*y, zz = z*z;
+  float b[16];
+  b[0] = 0.2820947918;
+  b[1] = -0.4886025119*y;
+  b[2] = 0.4886025119*z;
+  b[3] = -0.4886025119*x;
+  b[4] = 1.0925484306*x*y;
+  b[5] = -1.0925484306*y*z;
+  b[6] = 0.3153915653*(2.0*zz-xx-yy);
+  b[7] = -1.0925484306*x*z;
+  b[8] = 0.5462742153*(xx-yy);
+  b[9] = -0.5900435899*y*(3.0*xx-yy);
+  b[10] = 2.8906114426*x*y*z;
+  b[11] = -0.4570457995*y*(4.0*zz-xx-yy);
+  b[12] = 0.3731763326*z*(2.0*zz-3.0*xx-3.0*yy);
+  b[13] = -0.4570457995*x*(4.0*zz-xx-yy);
+  b[14] = 1.4453057213*z*(xx-yy);
+  b[15] = -0.5900435899*x*(xx-3.0*yy);
+  vec3 rgb = vec3(0.5);
+  int width = textureSize(uSH, 0).x;
+  for (int i = 0; i < 16; ++i) {
+    int p = 16*idx + i;
+    rgb += b[i] * texelFetch(uSH, ivec2(p % width, p / width), 0).rgb;
+  }
+  return max(rgb, vec3(0.0));
+}
 
 out vec4 vColor;
 out vec2 vLocal;
@@ -73,6 +104,7 @@ void main() {
   vec2 ndc = clip.xy / clip.w + offsetPx * vec2(2.0 / uViewport.x, 2.0 / uViewport.y);
   gl_Position = vec4(ndc, clip.z / clip.w, 1.0);
   vColor = aColor;
+  if (uHasSH) vColor.rgb = evaluateSH(int(aColor.r), normalize(transpose(W) * c));
   vLocal = aQuad * 2.6;
 }
 `;
@@ -187,6 +219,9 @@ export function createSplatRenderer(canvas, mediaLoader) {
   const uViewport = gl.getUniformLocation(prog, "uViewport");
   const uFocal = gl.getUniformLocation(prog, "uFocal");
 
+  const shTexture = gl.createTexture();
+  const uHasSH = gl.getUniformLocation(prog, "uHasSH");
+  let hasSH = false;
   let activeId = null;
   let count = 0;
   let rawFloats = null;
@@ -206,13 +241,24 @@ export function createSplatRenderer(canvas, mediaLoader) {
     const magic = new Uint8Array(buf, 0, 4);
     const isIRGS = buf.byteLength >= 64 && magic[0] === 73 && magic[1] === 82 && magic[2] === 71 && magic[3] === 83;
     const header = isIRGS ? 32 : 0;
-    count = (buf.byteLength - header) / 32;
+    const dv = new DataView(buf);
+    const version = isIRGS ? dv.getUint32(4, true) : 0;
+    hasSH = version === 2;
+    const stride = hasSH ? 128 : 32;
+    const n = (buf.byteLength - header) / stride;
+    if (isIRGS && (![1, 2].includes(version) || dv.getUint32(8, true) !== n)) return;
+    const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const width = hasSH ? Math.min(limit, 8192, 16*n) : 1;
+    const height = hasSH ? Math.ceil(n*16 / width) : 1;
+    if (height > limit) return;
+    const sh = new Uint16Array(width * height * 3);
+    const half = new Uint16Array(buf);
+    count = n;
     rawFloats = new Float32Array(count * 14);
     sortedFloats = new Float32Array(count * 14);
     positions = new Float32Array(count * 3);
-    const dv = new DataView(buf);
     for (let i = 0; i < count; i++) {
-      const off = header + i * 32;
+      const off = header + i * stride;
       const dst = i * 14;
       const x = dv.getFloat32(off, true);
       const y = dv.getFloat32(off + 4, true);
@@ -227,7 +273,9 @@ export function createSplatRenderer(canvas, mediaLoader) {
         rawFloats[dst + 3] = F16_LUT[dv.getUint16(off + 12, true)];
         rawFloats[dst + 4] = F16_LUT[dv.getUint16(off + 14, true)];
         rawFloats[dst + 5] = F16_LUT[dv.getUint16(off + 16, true)];
-        rawFloats[dst + 6] = dv.getUint8(off + 28) / 255;
+        // SH data stays on the GPU. Sort the original index in the unused red slot.
+        if (hasSH) sh.set(half.subarray(off/2 + 16, off/2 + 64), i*48);
+        rawFloats[dst + 6] = hasSH ? i : dv.getUint8(off + 28) / 255;
         rawFloats[dst + 7] = dv.getUint8(off + 29) / 255;
         rawFloats[dst + 8] = dv.getUint8(off + 30) / 255;
         rawFloats[dst + 9] = F16_LUT[dv.getUint16(off + 18, true)];
@@ -251,6 +299,12 @@ export function createSplatRenderer(canvas, mediaLoader) {
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
     gl.bufferData(gl.ARRAY_BUFFER, rawFloats, gl.DYNAMIC_DRAW);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, shTexture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB16F, width, height, 0, gl.RGB, gl.HALF_FLOAT, sh);
     lastSort = null;
   }
 
@@ -290,7 +344,7 @@ export function createSplatRenderer(canvas, mediaLoader) {
   return {
     render(id, w, h, ratio, walk) {
       if (activeId !== id) ensureLoaded(id);
-      const scale = Math.min(ratio, 1.5, 1920 / Math.max(w, h));
+      const scale = Math.min(ratio, 2, 2880 / Math.max(w, h));
       const pw = Math.round(w * scale), ph = Math.round(h * scale);
       if (canvas.width !== pw || canvas.height !== ph) {
         canvas.width = pw;
@@ -310,6 +364,9 @@ export function createSplatRenderer(canvas, mediaLoader) {
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.disable(gl.DEPTH_TEST);
       gl.useProgram(prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, shTexture);
+      gl.uniform1i(uHasSH, hasSH ? 1 : 0);
       gl.uniformMatrix4fv(uView, false, view);
       gl.uniformMatrix4fv(uProj, false, proj);
       gl.uniform2f(uViewport, pw, ph);
@@ -320,6 +377,7 @@ export function createSplatRenderer(canvas, mediaLoader) {
       return true;
     },
     dispose() {
+      gl.deleteTexture(shTexture);
       gl.deleteBuffer(quadBuf);
       gl.deleteBuffer(instBuf);
       gl.deleteVertexArray(vao);
