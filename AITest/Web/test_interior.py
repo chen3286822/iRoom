@@ -12,6 +12,23 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class Interior(unittest.TestCase):
+    def test_room_photos_and_details(self):
+        for room in example_state()["rooms"]:
+            key = room["id"]
+            with self.subTest(room=key):
+                photo = (ROOT / "web" / (key[2:].lower()+"-cycles.jpg")).read_bytes()
+                self.assertEqual(photo[:2], b"\xff\xd8")
+                self.assertEqual(photo[-2:], b"\xff\xd9")
+                data = (ROOT / "web" / (key+"Details.glb")).read_bytes()
+                magic, version, size, length, kind = struct.unpack_from("<4sIII4s", data)
+                self.assertEqual((magic, version, size, kind), (b"glTF", 2, len(data), b"JSON"))
+                doc = json.loads(data[20:20+length])
+                self.assertTrue(doc["meshes"][0]["primitives"])
+                if key == "exLiving" or key.endswith("Bed"):
+                    self.assertIn("Curtain", {m["name"] for m in doc["materials"]})
+                if key.endswith("Bath"):
+                    self.assertIn("Silver", {m["name"] for m in doc["materials"]})
+
     def test_asset_pairs(self):
         assets = {f["sampleAsset"] for room in example_state()["rooms"] for f in room["furniture"]}
         assets.update(item["asset"] for room in example_state()["rooms"] for item in room.get("sampleDecor", []))

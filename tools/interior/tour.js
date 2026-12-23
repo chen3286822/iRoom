@@ -17,6 +17,9 @@ async function startTour() {
   }, current => {
     if (!current) return;
     label.textContent = current.name;
+    const photo = document.querySelector("#photo");
+    photo.href = "/" + current.id.slice(2).toLowerCase() + "-cycles.jpg";
+    photo.textContent = current.name + " · Cycles 效果图";
     for (const [room, button] of buttons) button.setAttribute("aria-pressed", String(current === room));
   }, {
     force,

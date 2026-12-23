@@ -748,6 +748,7 @@ function makeScene(canvas, select, onWalkState, previewRenderer = null, fetchMed
   const ctx = canvas.getContext("2d");
   let glWalk, loadingWalk = false;
   let splatWalk = null, splatCanvas = null, loadingSplat = false;
+  const relitRooms = new Set();
   function ensureSplatWalk() {
     if (splatWalk || loadingSplat || !fetchMedia || typeof WebGL2RenderingContext === "undefined") return;
     loadingSplat = true;
@@ -1017,7 +1018,8 @@ function makeScene(canvas, select, onWalkState, previewRenderer = null, fetchMed
     const currentRoom = locateWalkRoom();
     loadWalk();
     let renderedGL = false;
-    const activeSplat = currentRoom?.splat && fetchMedia ? currentRoom.splat : null;
+    const activeSplat = currentRoom?.splat && fetchMedia && !relitRooms.has(currentRoom.id)
+      ? currentRoom.splat : null;
     if (activeSplat) {
       ensureSplatWalk();
       if (splatWalk && splatCanvas) {
@@ -1795,8 +1797,15 @@ function makeScene(canvas, select, onWalkState, previewRenderer = null, fetchMed
       return walk.collide;
     },
     isCollisionEnabled: () => walk.collide,
+    isMeshLightingEnabled: id => relitRooms.has(id),
+    toggleMeshLighting(id) {
+      if (relitRooms.has(id)) relitRooms.delete(id);
+      else relitRooms.add(id);
+      schedule();
+    },
     getWalkRoom: locateWalkRoom,
     clear() {
+      relitRooms.clear();
       if (glWalk) {
         glWalk.show(false);
         glWalk.invalidate();

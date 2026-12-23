@@ -469,6 +469,15 @@
         updateStageFoot();
       }, "walk-pill")),
       collideBtn);
+    if (current?.splat && current.polygon?.length >= 3 &&
+        current.surfaces?.some(s => s.kind === "wall") && typeof WebGL2RenderingContext !== "undefined") {
+      const light = toggle("网格光影", scene.isMeshLightingEnabled(current.id), () => {
+        scene.toggleMeshLighting(current.id);
+        renderWalkHud();
+      }, "walk-pill");
+      light.title = "开启后用重建墙体和家具计算光影，关闭后查看 3DGS 扫描原景";
+      bar.append(light);
+    }
     hud.replaceChildren(pad, bar);
   }
   function updateStageFoot() {

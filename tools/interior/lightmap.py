@@ -2,6 +2,7 @@
 Run from the repository root with python -m tools.interior.lightmap.
 """
 from pathlib import Path
+import sys
 import numpy as np
 import trimesh
 from embreex.rtcore_scene import EmbreeScene
@@ -111,7 +112,8 @@ def bake(room):
 
     light = soften(direct, .85) + soften(bounced, 2.4)
     atlas = np.vstack([np.hstack(light[:3]),np.hstack(light[3:])])
-    Image.fromarray(np.uint8(np.clip(atlas/8,0,1)*255)).save(WEB / (room["id"]+"Light.png"))
+    if "--web-fallback" in sys.argv:
+        Image.fromarray(np.uint8(np.clip(atlas/8,0,1)*255)).save(WEB / (room["id"]+"Light.png"))
     # Floor-only overlay for RealityKit. Alpha represents the occluded fraction.
     # The plane uses its own UVs so the wood and stone textures still repeat.
     floor = light[0].mean(2)

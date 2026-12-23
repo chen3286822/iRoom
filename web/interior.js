@@ -1,5 +1,7 @@
 // WebGL 2 walkthrough. The overlay retains navigation, picking and the minimap.
 import * as T from "./three.js";
+import {createWindowLighting} from "./daylight.js";
+import {IndirectPass} from "./indirect.js";
 
 export function createInterior(overlay, redraw, mediaLoader = null) {
   const canvas = document.createElement("canvas");
@@ -14,7 +16,7 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     ? "CPU 软件渲染"
     : device.replace(/^ANGLE\s*\([^,]+,\s*/, "").split(/\s+\(0x| Direct3D|, | vs_/)[0];
   renderer.toneMapping = T.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.16;
+  renderer.toneMappingExposure = 1.08;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = T.PCFSoftShadowMap;
   renderer.shadowMap.autoUpdate = false;
@@ -40,26 +42,33 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     composer.setPixelRatio(1);
     composer.addPass(new T.RenderPass(scene, camera));
     const ao = new T.GTAOPass(scene, camera);
-    ao.updateGtaoMaterial({radius:.52, thickness:.22, samples:12, scale:1.5});
+    ao.updateGtaoMaterial({radius:.27, thickness:.12, samples:32, scale:1.04});
+    ao.updatePdMaterial({radius:5, samples:32, rings:4, normalPhi:1.5, depthPhi:.15});
+    ao.blendIntensity = .76;
+    // Preserve roughness in the HDR alpha channel through AO multiplication.
+    ao.blendMaterial.fragmentShader = ao.blendMaterial.fragmentShader.replace("texel.a);", "1.0);");
     composer.addPass(ao);
+    composer.addPass(new IndirectPass(camera,ao));
     composer.addPass(new T.OutputPass());
     composer.addPass(new T.FXAAPass());
   }
-  const sun = new T.DirectionalLight(0xffebce, 2.45);
+  const sun = new T.DirectionalLight(0xffe6bd, 5.6);
   sun.castShadow = true;
-  sun.shadow.mapSize.setScalar(compact ? 1024 : 2048);
+  sun.shadow.mapSize.setScalar(compact ? 1024 : 4096);
   Object.assign(sun.shadow.camera, { left:-10, right:10, bottom:-10, top:10, near:.2, far:50 });
-  sun.shadow.normalBias = .012;
+  sun.shadow.normalBias = .006;
   sun.shadow.bias = -.00018;
   scene.add(sun, sun.target);
   new T.HDRLoader(manager).load("/daylight.hdr", hdr => {
     hdr.mapping = T.EquirectangularReflectionMapping;
     scene.background = scene.environment = hdr;
     scene.backgroundBlurriness = .025;
-    scene.backgroundIntensity = 2.3;
+    scene.backgroundIntensity = 6.5;
     scene.environmentIntensity = litRoom?.group === "exampleHome" ? .23 : .32;
   });
 
+  const daylight = createWindowLighting(!!composer && !/SwiftShader|llvmpipe|WARP/i.test(device));
+  let probesDirty = true;
   const library = createMaterialLibrary(null);
   const materials = new Map();
   const loader = new T.TextureLoader(manager);
@@ -78,13 +87,15 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
       color: new T.Color(...(tint || info.tint || [1,1,1])),
       metalness: info.metal, roughness: info.rough
     });
+    mat.name = name;
     const surface = { woodFloor:"oakFloor", tile:"stoneFloor", plaster:"plasterWall" }[name];
     if (surface) {
       mat.map = texture(surface + "_diff", true);
       mat.normalMap = texture(surface + "_nor_gl");
-      mat.normalScale.setScalar(name === "plaster" ? .3 : .65);
+      mat.normalScale.setScalar(name === "plaster" ? .13 : .45);
       mat.roughnessMap = texture(surface + "_arm");
-      mat.roughness = 1;
+      mat.roughness = name === "plaster" ? 1 : .68;
+      if (name === "woodFloor") mat.color.multiply(new T.Color(.76,.84,.92));
       if (name === "plaster") mat.color.setScalar(1.53);
     } else {
       mat.map = new T.CanvasTexture(info.tex);
@@ -105,6 +116,7 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
         mat.depthWrite = false;
       }
     }
+    if (name === "plaster" || name === "ceiling") mat.shadowSide = T.DoubleSide;
     materials.set(key, mat);
     return mat;
   }
@@ -129,7 +141,8 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     if (!materials.has(key)) {
       const mat = object.material.clone();
       mat.lightMap = atlas;
-      mat.lightMapIntensity = 8;
+      // Leave headroom for the live sky and ceiling lights.
+      mat.lightMapIntensity = 4.0;
       materials.set(key, mat);
     }
     object.material = materials.get(key);
@@ -198,7 +211,7 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     geo.setAttribute("uv", new T.Float32BufferAttribute([u0, vTop, u1, vTop, u1, vBot, u0, vBot], 2));
     geo.setIndex([0, 1, 2, 0, 2, 3]);
     geometry.push(geo);
-    const mat = new T.MeshStandardMaterial({ map: tex, roughness: 0.78, metalness: 0.0 });
+    const mat = new T.MeshStandardMaterial({ name:"photoPanel", map: tex, roughness: 0.78, metalness: 0.0 });
     return new T.Mesh(geo, mat);
   }
   const photoTexCache = new Map();
@@ -228,7 +241,9 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
       floorMesh.geometry.setAttribute("uv", new T.Float32BufferAttribute(
         points.flatMap(p => [(p.x - minX) / spanX, (p.z - minZ) / spanZ]), 2
       ));
-      floorMesh.material = new T.MeshStandardMaterial({ map: tex, roughness: 0.65, metalness: 0.0 });
+      floorMesh.material = new T.MeshStandardMaterial({ name:"photoFloor", map: tex, roughness: 0.65, metalness: 0.0 });
+      daylight.apply(room, floorMesh);
+      probesDirty = true;
       if (!loading) redraw();
     });
   }
@@ -246,6 +261,8 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
         quad.receiveShadow = true;
         holder.add(quad);
       }
+      daylight.apply(room, holder);
+      probesDirty = true;
       parent.add(holder);
       if (!loading) redraw();
     });
@@ -261,6 +278,8 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
       holder.rotation.y = pose.yaw;
       const quad = createTexturedQuad(f.size.width, f.size.height, Math.max(0.01, f.size.width), Math.max(0.01, f.size.height), 0, 0, z, sign, tex);
       holder.add(quad);
+      daylight.apply(room, holder);
+      probesDirty = true;
       parent.add(holder);
       if (!loading) redraw();
     });
@@ -345,8 +364,49 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     }
     return mediaAssets.get(mediaId);
   }
-  function placeDecor(parent, item) {
-    if (!["vase", "planter"].includes(item.asset)) return;
+  // Both bathroom mirrors are parallel to the XY plane. One off-axis
+  // camera covers both discs in the master bath, without a second full view.
+  const mirrors = new Map();
+  const reflected = new T.PerspectiveCamera();
+  reflected.rotation.y = Math.PI;
+  function registerMirror(id, node) {
+    const geo = node.geometry;
+    geo.computeBoundingBox();
+    const {min,max} = geo.boundingBox;
+    const width = max.x-min.x, height = max.y-min.y;
+    const target = composer.renderTarget1.clone();
+    target.setSize(Math.round(384*width/height),384);
+    const pos = geo.attributes.position;
+    const uv = [];
+    for (let i=0; i<pos.count; i++) {
+      uv.push((max.x-pos.getX(i))/width,(pos.getY(i)-min.y)/height);
+    }
+    geo.setAttribute("uv",new T.Float32BufferAttribute(uv,2));
+    node.material = new T.MeshStandardMaterial({
+      color:0,roughness:1,emissive:0xececea,emissiveMap:target.texture
+    });
+    mirrors.set(id,{node,target,min,max});
+  }
+  function drawMirror(current) {
+    const mirror = mirrors.get(current?.id);
+    if (!mirror) return;
+    const {node,target,min,max} = mirror;
+    const {x,y,z} = camera.position;
+    const distance = z-max.z;
+    if (distance < .025) return;
+    reflected.position.set(x,y,2*max.z-z);
+    reflected.projectionMatrix.makePerspective(x-max.x,x-min.x,max.y-y,min.y-y,distance,40);
+    reflected.projectionMatrixInverse.copy(reflected.projectionMatrix).invert();
+    node.visible = false;
+    try {
+      renderer.setRenderTarget(target);
+      renderer.render(scene,reflected);
+    } finally {
+      renderer.setRenderTarget(null);
+      node.visible = true;
+    }
+  }
+  function placeDecor(room, parent, item, roomId) {
     loadAsset(item.asset).then(asset => {
       if (parent !== root || !asset) return;
       const obj = asset.clone();
@@ -354,8 +414,13 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
       obj.position.set(item.x, item.y, item.z);
       obj.traverse(node => {
         if (node.isMesh) node.castShadow = node.receiveShadow = true;
+        if (composer && roomId && node.isMesh && node.material.name==="Silver") {
+          registerMirror(roomId,node);
+        }
       });
+      daylight.apply(room, obj);
       parent.add(obj);
+      probesDirty = true;
       renderer.shadowMap.needsUpdate = true;
       if (!loading) redraw();
     });
@@ -363,7 +428,9 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
   function furnish(room, f, pose, floor) {
     const rc = roomCenter(room.polygon);
     const fallback = () => {
+      const firstPart = root.children.length;
       buildFurnitureModel(room, f, pose, floor, false, part, contact);
+      for (let i=firstPart; i<root.children.length; i++) daylight.apply(room,root.children[i]);
       applyFrontTexture(room, f, pose, root, rc);
     };
     const hasGenerated = !!f.generatedModel && !!mediaLoader;
@@ -398,12 +465,14 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
           fit.scale.set(w,h,d).divide(fitSize);
           fit.rotation.y = pose.yaw;
           fit.position.set(pose.x,pose.y,pose.z);
+          daylight.apply(room, fit);
           parent.add(fit);
           if (pose.y-h/2 < floor+.08) contact(pose.x, floor+.003, pose.z, w*1.36,d*1.36,pose.yaw);
         } else {
           fallback();
         }
       }
+      probesDirty = true;
       renderer.shadowMap.needsUpdate = true;
       if (!loading) redraw();
     });
@@ -432,21 +501,12 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     return mesh(root,geo,mat,origin,0,cast);
   }
 
-  function livingDetails(floor, ceiling, poses) {
+  function livingDetails(room, floor, ceiling, poses) {
     const tau = Math.PI*2;
     const linen = material("fabricCream",[.74,.68,.59]);
-    for (const side of [-1,1]) {
-      surface(112,28,(u,v) => {
-        const phase = tau*(6*u+.085*Math.sin(v*4+u*7));
-        const x = (u-.5)*(.89-.18*v)+side*(1.63+.05*v);
-        const hem = .025+.012*Math.cos(phase);
-        const z = .245+(.068+.018*(1-v))*Math.sin(phase)+.014*Math.sin(2*phase);
-        return [x,hem+v*(ceiling-floor-.047-hem),z];
-      },linen,[6.7,floor,0]);
-    }
-    part([6.7,ceiling-.038,.205],[4.36,.076,.37],0,"cabinetWhite");
+    placeDecor(room,root,{asset:"exLivingDetails",x:0,y:0,z:0,scale:1});
     if (poses) return;
-    placeDecor(root,{asset:"planter",x:4.47,y:floor,z:.67,scale:4.3});
+    placeDecor(room,root,{asset:"planter",x:4.47,y:floor,z:.67,scale:4.3});
 
     const brass = material("brass"), bronze = material("metalDark");
     const glow = material("lampGlow");
@@ -468,11 +528,40 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     turn(6.3,1.8,[[.001,1.59],[.39,1.59]],glow);
     turn(6.3,1.8,[[.403,1.565],[.403,1.58]],brass);
 
-    // Two clothbound volumes on the example coffee table.
-    for (const [y,yaw,cover] of [[.469,.07,"metalDark"],[.508,.20,"woodDark"]]) {
+    // Clothbound volumes with a printed jacket on the upper board.
+    for (const [y,yaw,cover] of [[.469,.07,"metalDark"],[.508,.20,"fabricTeal"]]) {
       part([7.43,y,6.91],[.258,.03,.305],yaw,"cabinetWhite");
       for (const side of [-1,1]) {
-        part([7.43,y+side*.017,6.91],[.266,.004,.312],yaw,cover);
+        const board = part([7.43,y+side*.017,6.91],[.266,.004,.312],yaw,cover);
+        if (side===1 && cover==="fabricTeal") {
+          if (!materials.has("bookJacket")) {
+            const jacket = document.createElement("canvas");
+            jacket.width = 512;
+            jacket.height = 600;
+            const g = jacket.getContext("2d");
+            g.fillStyle = "#294340";
+            g.fillRect(0,0,512,600);
+            g.fillStyle = "#e4d5af";
+            g.font = "76px Georgia, serif";
+            g.fillText("Forma",50,110);
+            g.font = "15px Georgia, serif";
+            g.fillText("S P A C E    /    V O L .   0 1",54,150);
+            g.strokeStyle = "#c9ac78";
+            g.lineWidth = 3;
+            for (let i=0; i<17; i++) {
+              g.beginPath();
+              g.arc(256,407,188-i*8,Math.PI,2*Math.PI);
+              g.lineTo(444-i*8,554);
+              g.stroke();
+            }
+            const map = new T.CanvasTexture(jacket);
+            map.colorSpace = T.SRGBColorSpace;
+            map.anisotropy = 8;
+            materials.set("bookJacket",new T.MeshStandardMaterial({map,roughness:.72}));
+          }
+          const edge = board.material;
+          board.material = [edge,edge,materials.get("bookJacket"),edge,edge,edge];
+        }
       }
       part([7.43+.13*Math.cos(yaw),y,6.91-.13*Math.sin(yaw)],[.006,.035,.31],yaw,cover);
     }
@@ -486,7 +575,8 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     turn(x,z,[[.18,1.61],[.18,1.622]],brass);
   }
 
-  function buildRoom(room, poses) {
+  function buildRoom(room, poses, frames) {
+    const start = root.children.length;
     const floor = roomFloor(room);
     const wall = room.surfaces.find(s => s.kind === "wall");
     const ceiling = wall ? wall.pose.y + wall.size.height/2 : floor+2.8;
@@ -502,6 +592,15 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
       const slot = top ? "ceiling" : "floor";
       const name = top ? "ceiling" : /厨|卫|厕|浴/.test(room.name) ? "tile" : "woodFloor";
       const surface = mesh(root, geo, roomSurfaceMat(room, slot, name), [0,0,0], 0);
+      if (top) {
+        // Give the sun a second, offset occluder. With just the lower face,
+        // PCF taps can see past the ceiling where it touches a vertical wall.
+        const cap = geo.clone();
+        cap.setIndex(tris);
+        cap.computeVertexNormals();
+        geometry.push(cap);
+        mesh(root,cap,surface.material,[0,.06,0],0);
+      }
       if (!top && room.floorTexture && !poses) applyFloorTexture(room, root, surface, points);
       lightSurface(room, surface, top ? 1 : 0, poses);
     }
@@ -521,13 +620,14 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
           const width = p.x1-p.x0, height = p.y1-p.y0, x = (p.x0+p.x1)/2;
           const y = (p.y0+p.y1)/2;
           panelInfos.push({width, height, x, y});
-          const panel = local(x, y, [width,height,Math.max(.08,d)], "plaster");
+          const half = Math.max(.08,d)/2;
+          const panel = local(x, y, [width,height,half*2], "plaster");
           panel.material = wallMat;
+          const test = surfaceToWorld(s,x,y,half+.02);
+          const inward = pointInPoly(points,test.x,test.z) ? 1 : -1;
           // Adjacent rooms share a wall plane but have different light maps.
           // Each room owns only its inward half of the wall thickness.
           if (room.group === "exampleHome") {
-            const inward = pointInPoly(points, panel.position.x+.1*Math.sin(s.pose.yaw),
-              panel.position.z+.1*Math.cos(s.pose.yaw)) ? 1 : -1;
             panel.scale.z *= .5;
             panel.translateZ(inward*panel.scale.z/2);
           }
@@ -535,20 +635,53 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
           geometry.push(geo);
           const wallIndex = "NSWE".indexOf(s.id.slice(-1));
           if (wallIndex >= 0) lightSurface(room, panel, 2+wallIndex, poses);
+          // Carry the wall into the ceiling slab so grazing sun cannot leak
+          // through the shadow bias at a zero-thickness junction.
+          if (Math.abs(s.pose.y+p.y1-ceiling)<.005) {
+            const pos = geo.attributes.position;
+            for (let i=0; i<pos.count; i++) {
+              if (pos.getY(i)>0) pos.setY(i,.5+.06/height);
+            }
+          }
           const uv = geo.attributes.uv;
           for (let i=0; i<uv.count; i++) {
             uv.setXY(i,(p.x0+uv.getX(i)*width)/2,(p.y0+uv.getY(i)*height)/2);
           }
-          if (p.y0 < -h/2+.02) local(x,p.y0+.045,[width,.09,Math.max(.08,d)+.02],"cabinetWhite");
+          if (p.y0 < -h/2+.02) {
+            // A trim board belongs to one face only. A full-depth box here
+            // would collide with the adjoining room's board at every shared wall.
+            // Butt the north/south runs against the returns so the narrow
+            // horizontal faces don't overlap in the corners either.
+            const inset = room.group === "exampleHome" && (wallIndex===0 || wallIndex===1)
+              ? half+.012 : 0;
+            const left = Math.max(p.x0,-w/2+inset), right = Math.min(p.x1,w/2-inset);
+            if (right>left) {
+              const trim = local((left+right)/2,p.y0+.045,[right-left,.09,.013],"cabinetWhite");
+              trim.translateZ(inward*(half+.0055));
+            }
+          }
         }
         if (!poses && s.texture) applyWallTexture(room, s, panelInfos, root, rc);
       } else {
         const window = s.kind === "window";
+        // Both sides of a shared doorway describe the same physical casing.
+        const key = [s.pose.x,s.pose.y,s.pose.z,w,h,Math.cos(2*s.pose.yaw),Math.sin(2*s.pose.yaw)]
+          .map(v=>Math.round(v*1000)).join("/");
+        if (!window && frames.has(key)) continue;
+        if (!window) frames.add(key);
         const frame = window ? "metalDark" : "woodLight";
         for (const x of [-w/2,w/2]) local(x,-.014,[.055,h-.028,.15],frame);
         local(0,h/2,[w+.055,.055,.15],frame);
         if (room.group === "exampleHome" && s.id === "exLivEntry") {
           local(0,0,[w,h,.075],"woodDark");
+          // Recessed walnut panels with a thin reveal around the stiles.
+          for (const x of [-1,1]) local(x*(w/2-.062),0,[.115,h,.094],"woodDark");
+          for (const y of [-h/2+.07,-.28,h/2-.07]) {
+            local(0,y,[w-.24,.126,.094],"woodDark");
+          }
+          for (const [y,height] of [[-.65,.47],[.37,1.10]]) {
+            local(0,y,[w-.272,height,.084],"woodDark");
+          }
           local(-w*.36,-.07,[.05,.25,.11],"metalDark");
           local(-w*.30,-.08,[.16,.028,.16],"brass");
         }
@@ -560,15 +693,23 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     }
     const living = room.group === "exampleHome" && room.id === "exLiving";
     const lights = buildRoomDecor(room, floor, ceiling, part, contact, () => {}, living);
-    if (living) livingDetails(floor,ceiling,poses);
+    if (living) livingDetails(room,floor,ceiling,poses);
     for (const pos of lights) lamps.push({room, pos});
-    if (!poses) for (const item of room.sampleDecor || []) placeDecor(root, item);
+    if (!poses) {
+      for (const item of room.sampleDecor || []) {
+        if (["vase","planter"].includes(item.asset)) placeDecor(room,root,item);
+      }
+      if (room.group === "exampleHome" && /^ex(Kitchen|Study|(Guest|Master)(Bed|Bath))$/.test(room.id)) {
+        placeDecor(room,root,{asset:room.id+"Details",x:0,y:0,z:0,scale:1},room.id);
+      }
+    }
+    for (let i=start; i<root.children.length; i++) daylight.apply(room,root.children[i]);
     for (const f of room.furniture) furnish(room, f, poses?.[f.id] || f.pose, floor);
   }
 
   const reading = new T.SpotLight(0xffc485,0,2.5,1.22,.9);
   reading.position.set(6.17,1.44,8.81);
-  reading.target.position.set(6.02,1.23,9.58);
+  reading.target.position.set(6.12,.4,9.25);
   scene.add(reading,reading.target);
   const bulbs = Array.from({length:2}, () => {
     const bulb = new T.SpotLight(0xffe6c7, 0, 7, 1.27, .68);
@@ -580,27 +721,36 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     scene.add(bulb, bulb.target);
     return bulb;
   });
-  // Use a stable drawing buffer while navigating. On slower devices skip
-  // the AO passes during input, but never stretch a tiny navigation frame.
-  const fullPost = composer && /GeForce RTX|Radeon RX/.test(device);
-  let litRoom, lastPose, settleTimer;
-  // Avoid full-resolution post-processing during navigation. A final idle
-  // redraw restores the full-quality frame even after the input loop stops.
-  function moving(walk) {
-    const pose = [walk.x, walk.y, walk.z, walk.yaw, walk.pitch];
-    if (lastPose && pose.some((value,i) => value !== lastPose[i])) {
-      clearTimeout(settleTimer);
-      settleTimer = setTimeout(() => {
-        settleTimer = null;
-        redraw();
-      }, 220);
+  let litRoom;
+  // Load off-camera textures and shader variants before the first turn.
+  // Use the same target format as RenderPass, without touching the canvas.
+  function warmRoom() {
+    const target = composer.renderTarget1.clone();
+    target.setSize(32,32);
+    const culled = [];
+    root.traverse(node => {
+      if (node.isMesh && node.frustumCulled) {
+        culled.push(node);
+        node.frustumCulled = false;
+      }
+    });
+    try {
+      renderer.setRenderTarget(target);
+      renderer.render(scene,camera);
+    } finally {
+      renderer.setRenderTarget(null);
+      target.dispose();
+      for (const node of culled) node.frustumCulled = true;
     }
-    lastPose = pose;
-    return !!settleTimer;
   }
   function invalidate() {
-    clearTimeout(settleTimer);
-    lastPose = settleTimer = null;
+    for (const {target,node} of mirrors.values()) {
+      target.dispose();
+      node.material.dispose();
+    }
+    mirrors.clear();
+    daylight.dispose();
+    probesDirty = true;
     if (root) scene.remove(root);
     for (const geo of geometry) geo.dispose();
     geometry = [];
@@ -617,21 +767,19 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
     deviceName,
     invalidate,
     show(on) { canvas.hidden = !on; },
-    render(w,h,ratio,rooms,active,selected,poses,current,walk,fast) {
+    render(w,h,ratio,rooms,active,selected,poses,current,walk,exactSize = false) {
 
-      const interactive = fast ?? (!fullPost && composer && moving(walk));
+      // Keep the same post stack at every camera pose.
       // The frame server supplies an exact pixel size; browser targets use
       // device pixels with limits on both dimensions and total allocation.
-      const scale = fast !== undefined ? 1 : Math.min(ratio, compact ? 1.35 : 2,
+      const scale = exactSize ? 1 : Math.min(ratio, compact ? 1.35 : 2,
         2880/Math.max(w,h), Math.sqrt((compact ? 1600000 : 4100000)/(w*h)));
-      const post = composer && !interactive;
+
       const width = Math.round(w*scale), height = Math.round(h*scale);
       if (canvas.width !== width || canvas.height !== height) {
         renderer.setSize(width,height,false);
       }
-      // Navigation bypasses post-processing. Keep its full-size GPU buffers
-      // alive across drag/idle transitions instead of reallocating twice.
-      if (post && (postWidth !== width || postHeight !== height)) {
+      if (composer && (postWidth !== width || postHeight !== height)) {
         composer.setSize(width,height);
         postWidth = width;
         postHeight = height;
@@ -641,7 +789,8 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
         invalidate();
         root = new T.Group();
         scene.add(root);
-        for (const room of rooms) buildRoom(room,room === active ? poses : null);
+        const frames = new Set();
+        for (const room of rooms) buildRoom(room,room === active ? poses : null,frames);
         previous = rooms.slice();
         previousActive = active;
         previousPoses = poses;
@@ -649,7 +798,7 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
         sun.target.position.copy(center);
         const isExample = rooms.some(r => r.group === "exampleHome");
         if (isExample) {
-          sun.position.copy(center).add(new T.Vector3(1.95,3.8,-18));
+          sun.position.copy(center).add(new T.Vector3(1.45,3.9,-18));
         } else {
           const windows = rooms.flatMap(r => (r.surfaces || []).filter(s => s.kind === "window").map(s => ({ s, r })));
           if (windows.length) {
@@ -669,7 +818,6 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
         canvas.hidden = true;
         return false;
       }
-      presented = true;
       canvas.hidden = false;
       overlay.dataset.renderer = "webgl-pbr";
       overlay.dataset.pipeline = composer ? "three-gtao" : "three";
@@ -677,12 +825,12 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
         litRoom = current;
         const baked = current?.group === "exampleHome" && !poses;
         const hasAO = !!current?.floorAO && !poses;
-        reading.intensity = baked && current.id === "exLiving" ? 2.7 : 0;
-        fill.intensity = baked ? .46 : (hasAO ? .62 : .72);
-        scene.environmentIntensity = baked ? .31 : (hasAO ? .38 : .36);
+        reading.intensity = baked && current.id === "exLiving" ? 1.45 : 0;
+        fill.intensity = (baked ? .32 : (hasAO ? .49 : .57)) * (composer ? .68 : 1);
+        scene.environmentIntensity = baked ? .15 : (hasAO ? .26 : .25);
         const nearby = lamps.filter(l => l.room === current);
         bulbs.forEach((bulb,i) => {
-          bulb.intensity = nearby[i] ? (baked ? 9 : 11) : 0;
+          bulb.intensity = nearby[i] ? (baked ? 5 : 8) : 0;
           if (!nearby[i]) return;
           const [x,y,z] = nearby[i].pos;
           bulb.position.set(x,y,z);
@@ -701,7 +849,25 @@ export function createInterior(overlay, redraw, mediaLoader = null) {
       camera.updateProjectionMatrix();
       camera.position.set(walk.x,walk.y,walk.z);
       camera.rotation.set(walk.pitch,walk.yaw,0,"YXZ");
-      if (post) composer.render();
+      if (composer && !poses && !loading && probesDirty) {
+        const showOutline = outline.visible;
+        outline.visible = false;
+        // Avoid baking the camera room's temporary spotlights into all probes.
+        const lamps = [reading,...bulbs];
+        const power = lamps.map(light=>light.intensity);
+        try {
+          for (const light of lamps) light.intensity = 0;
+          daylight.capture(renderer,scene);
+          probesDirty = false;
+        } finally {
+          lamps.forEach((light,i)=>{ light.intensity = power[i]; });
+          outline.visible = showOutline;
+        }
+      }
+      if (!presented && composer && !poses) warmRoom();
+      presented = true;
+      drawMirror(current);
+      if (composer) composer.render();
       else renderer.render(scene,camera);
     }
   };

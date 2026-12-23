@@ -17,7 +17,8 @@ palette = {
     "brass": ("c19b63", .23, .84), "steel": ("bbbbba", .28, .83),
     "glass": ("171d24", .09, .4), "linen": ("e4dace", .93, 0),
     "sage": ("788881", .86, 0), "ink": ("232224", .63, 0),
-    "rust": ("ad6245", .8, 0), "sand": ("c7ab86", .78, 0)
+    "rust": ("ad6245", .8, 0), "sand": ("c7ab86", .78, 0),
+    "twill": ("867264", .94, 0)
 }
 
 
@@ -42,7 +43,7 @@ def material(name):
         tex = tree.nodes.new("ShaderNodeTexImage")
         tex.image = bpy.data.images.load(texture_path("oak.jpg"))
         tree.links.new(tex.outputs[0], bs.inputs["Base Color"])
-    if name in ("linen", "sage", "sand", "rust"):
+    if name in ("linen", "sage", "sand", "rust", "twill"):
         tex = tree.nodes.new("ShaderNodeTexImage")
         tex.image = bpy.data.images.load(texture_path("weave.jpg"), check_existing=True)
         tex.image.colorspace_settings.name = "Non-Color"
@@ -98,9 +99,24 @@ def cabinet(w, d, h, cols, rows, finish="white"):
                 for side in (-1,1):
                     part("oak",(x+side*(dx/2-.019),-d/2-.019,z),(.026,.013,dz-.015),.003)
                     part("oak",(x,-d/2-.019,z+side*(dz/2-.019)),(dx-.064,.013,.026),.003)
+                # Reeded lower panels, with a smooth radius at each valley.
+                if finish == "white":
+                    width = dx-.064
+                    count = round(width/.021)
+                    def reed(u,v):
+                        return (width*(u-.5),.0028*cos(2*pi*count*u), (dz-.064)*v)
+                    grid(finish,count*10,2,reed,(x,-d/2-.018,z-(dz-.064)/2),
+                         (0,0,0),(1,1))
             vertical = dz > 1
-            part("brass", (x, -d/2-.027, z if vertical else z+dz*.27),
-                 (.015, .032, .26) if vertical else (.132, .032, .014))
+            handle_z = z if vertical else z+dz*.27
+            span = .286 if vertical else .142
+            part("brass", (x,-d/2-.049,handle_z),(.014,.014,span),.002,
+                 "disc",(0,0 if vertical else pi/2,0))
+            for end in (-1,1):
+                t = end*(span/2-.019)
+                xm,zm = (x,handle_z+t) if vertical else (x+t,handle_z)
+                part("brass",(xm,-d/2-.031,zm),(.012,.012,.035),.001,"disc",(pi/2,0,0))
+                part("brass",(xm,-d/2-.019,zm),(.024,.024,.008),.001,"disc",(pi/2,0,0))
 
 
 def grid(name, cols, rows, point, center, tilt, uv_scale, wrap=False):
@@ -150,9 +166,15 @@ def pad(name, center, size, tilt=(0,0,0), softness=.39, piping=True):
         h,r = h/dist,r/dist
         gather = sin(31*x+15*y+phase+4*h)*cos(9*y-7*x+phase)
         pinch = .008*exp(-h*h*120)
-        offset = .004*gather*r-pinch
-        return ((a+offset)*x*r,(b+offset)*y*r,c*h+.003*gather*r**6)
-    obj = grid(name,96,32,panel,center,tilt,((a+b)*4,c*4),True)
+        offset = .0025*gather*r-pinch
+        # Short creases fan out from the pressure points at the corners.
+        fold = 0
+        for sx,sy in ((1,1),(-1,1),(1,-1),(-1,-1)):
+            dx,dy = 1-sx*x*r,1-sy*y*r
+            t = (dx-.54*dy-.07*sin(6*dy+phase))/.059
+            fold += (1-1.8*t*t)*exp(-t*t-3*dy)
+        return ((a+offset)*x*r,(b+offset)*y*r,c*h+.003*gather*r**6-.021*h*fold)
+    obj = grid(name,144,48,panel,center,tilt,((a+b)*4,c*4),True)
     # Planar fabric grain across the seat, including the centre of each cap.
     mesh = obj.data
     bm = bmesh.new()
@@ -169,10 +191,39 @@ def pad(name, center, size, tilt=(0,0,0), softness=.39, piping=True):
             t = 2*pi*v
             k = .009+.0045*cos(t)
             return (x*(1+k/a),y*(1+k/b),z+.0035*sin(t))
-        grid(name,96,6,cord,center,tilt,((a+b)*4,.03),True)
+        grid(name,144,8,cord,center,tilt,((a+b)*4,.03),True)
+
+
+def woven_throw():
+    # Roll around the front of the seat, then hang in loose flutes.
+    def fabric(u,v):
+        x = -.515+.472*u+.065*v+.012*sin(6*v+3*u)
+        drop = .34+.039*sin(5*u)+.012*cos(12*u)
+        s = v*(.36+drop)
+        ripple = .013*sin(29*u+3*v)+.007*sin(51*u-4*v)+.004*cos(73*u)
+        a = min(pi/2,max(0,(s-drop)/.085))
+        y = -.513+.085*(1-cos(a))+max(0,s-drop-.085*pi/2)
+        z = .407+.085*sin(a)-max(0,drop-s)
+        return (x,y-ripple*cos(a),z+ripple*sin(a))
+    origin = (0,0,0)
+    throw = grid("twill",96,80,fabric,origin,origin,(1.2,2))
+    throw.data.materials.append(material("sand"))
+    for poly in throw.data.polygons:
+        if poly.index//96 in (4,6,7,8,11,13):
+            poly.material_index = 1
+    throw.modifiers.new("Selvedge","SOLIDIFY").thickness = .007
+    for i in range(72):
+        x,y,z = fabric((i+.5)/72,0)
+        length = .035+.006*sin(i*4)
+        def tassel(u,v):
+            r = .002+.0006*v
+            return (x+r*cos(2*pi*u)+.005*v*sin(i),
+                    y-r*sin(2*pi*u)-.004*sin(v*4+i),z-v*length)
+        grid("sand",6,5,tassel,origin,origin,(.02,.1),True)
 
 
 def sofa():
+    woven_throw()
     for x in (-1.01,1.01):
         for y in (-.32,.32):
             part("brass",(x,y,.061),(.061,.061,.122),.005,"disc")
@@ -210,12 +261,16 @@ def bedding():
         z = .556+roll+folds + .038*exp(-((v-.94)*27)**2)
         return (x-copysign(dx-.087*math.tanh(dx/.087),x),
                 y+dy-.097*math.tanh(dy/.097),z-math.hypot(dx,dy)**1.26)
-    duvet = grid("linen",86,62,cloth,(0,0,0),(0,0,0),(3,2))
+    duvet = grid("linen",144,96,cloth,(0,0,0),(0,0,0),(3,2))
     duvet.modifiers.new("Hem","SOLIDIFY").thickness = .033
     def runner(u,v):
         x,y,z = cloth(u,.079+.316*v+.015*sin(5*u))
         return x*1.016,y-.012,z+.031+.005*sin(42*u+4*v)
-    throw = grid("sage",80,26,runner,(0,0,0),(0,0,0),(3,.7))
+    throw = grid("sage",144,48,runner,(0,0,0),(0,0,0),(3,.7))
+    throw.data.materials.append(material("sand"))
+    for poly in throw.data.polygons:
+        if poly.index//144 in (3,5,6,41,42,44):
+            poly.material_index = 1
     throw.modifiers.new("Hem","SOLIDIFY").thickness = .012
 
 
@@ -314,8 +369,17 @@ def custom(name):
             finish = "steel" if name == "kitchen" else "porcelain"
             basin(finish, x, -.055, .821, .28, .205, .12)
             part("steel", (x, -.055, .844), (.068, .068, .008), shape="disc")
-            part("brass", (x, .22, .935), (.041, .041, .23), shape="disc")
-            part("brass", (x, .13, 1.04), (.04, .04, .22), shape="disc", tilt=front)
+            part("brass", (x,.22,.831), (.066,.066,.025),.003,"disc")
+            part("brass", (x,.22,.94), (.041,.041,.21),.003,"disc")
+            # Bent spout with a concentric aerator and a side lever.
+            def spout(u,v):
+                r = .105+.014*cos(2*pi*u)
+                return (-.014*sin(2*pi*u),r*cos(pi*v),r*sin(pi*v))
+            grid("brass",28,40,spout,(x,.115,1.043),(0,0,0),(.1,.36),True)
+            part("brass",(x,.01,1.03),(.034,.034,.031),.002,"disc")
+            part("steel",(x,.01,1.013),(.027,.027,.006),.001,"disc")
+            part("brass",(x+.026,.22,.885),(.031,.031,.032),.002,"disc",(0,pi/2,0))
+            part("brass",(x+.038,.209,.927),(.009,.009,.092),.002,"disc",(.24,0,0))
     elif name=="tub":
         basin("porcelain", 0, 0, 0, .825, .4, .58)
         part("steel", (.35, 0, .112), (.07,.07,.009), shape="disc")

@@ -10,3 +10,4 @@ DerivedData/
 *.sqlite3*
 *.usdz
 !iOS/iRoom/Interior/*.usdz
+/iRoom-Interiors.blend*

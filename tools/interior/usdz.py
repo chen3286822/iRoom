@@ -107,5 +107,7 @@ def convert(file, folder):
 
 if __name__ == "__main__":
     for file in Path("web").glob("*.glb"):
+        if file.name.endswith("Details.glb"):
+            continue  # World-space Web dressing, not a placeable furniture model.
         with TemporaryDirectory() as tmp:
             convert(file, Path(tmp))

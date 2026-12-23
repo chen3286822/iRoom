@@ -16,11 +16,11 @@ function draw() {
 }
 if (draw()) loaded();
 await ready;
-window.drawFrame = ([roomId, x, y, z, yaw, pitch, width, height, fast]) => {
+window.drawFrame = ([roomId, x, y, z, yaw, pitch, width, height]) => {
   camera = {x,y,z,yaw,pitch};
   const current = rooms.find(r => r.id === roomId);
-  renderer.render(width,height,1,rooms,current,null,null,current,camera,Boolean(fast));
+  renderer.render(width,height,1,rooms,current,null,null,current,camera,true);
   // Read the drawing buffer before returning to the event loop.
-  return output.toDataURL("image/jpeg", fast ? .75 : .94);
+  return output.toDataURL("image/jpeg", .94);
 };
 overlay.dataset.ready = "true";
