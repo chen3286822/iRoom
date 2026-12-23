@@ -1,4 +1,5 @@
 """Run from project root: python3 -m unittest AITest.Integration.test_workflow."""
+import hashlib
 import io
 import json
 import os
@@ -108,6 +109,27 @@ class Workflow(unittest.TestCase):
             raw = response.read()
             self.assertEqual(response.status, status, raw[:500])
             return raw if route.startswith("media/") else json.loads(raw)
+
+    def test_resume_verified_media(self):
+        data = b"abc12345" * 1024
+        key = self.call("media?ext=splat", data)["id"]
+        tag = hashlib.sha256(data).hexdigest()
+
+        def fetch(span, validator):
+            req = Request(self.url + "media/" + key, headers={
+                "Authorization": "Bearer testOnly", "Range": "bytes=" + span,
+                "If-Range": '"' + validator + '"'})
+            with urlopen(req, timeout=5) as response:
+                self.assertEqual(response.headers["X-Content-SHA256"], tag)
+                return response.status, response.headers.get("Content-Range"), response.read()
+
+        self.assertEqual(fetch("512-", tag), (206, "bytes 512-8191/8192", data[512:]))
+        self.assertEqual(fetch("2-5", tag), (206, "bytes 2-5/8192", data[2:6]))
+        self.assertEqual(fetch("-2", tag), (206, "bytes 8190-8191/8192", data[-2:]))
+        self.assertEqual(fetch("512-", "stale"), (200, None, data))
+        with self.assertRaises(HTTPError) as error:
+            fetch("8192-", tag)
+        self.assertEqual(error.exception.code, 416)
 
     def test_scan_media_labels_inventory_and_search(self):
         self.call("state", code="wrong", status=401)

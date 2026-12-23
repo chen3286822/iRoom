@@ -1,6 +1,9 @@
 """Start with python3 -m server from the project root."""
 import argparse
 import hmac
+import hashlib
+import re
+from functools import lru_cache
 import json
 import mimetypes
 import os
@@ -31,12 +34,22 @@ mimetypes.add_type("application/octet-stream", ".ply")
 mimetypes.add_type("application/octet-stream", ".splat")
 
 
+@lru_cache(maxsize=512)
+def media_digest(path, size, modified_ns, inode):
+    # IDs are immutable. Include file identity in case a backup was restored.
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         # 家庭查询可能包含私人物品名，不记录 URL。
         pass
 
-    def headers_for(self, status, kind, length):
+    def headers_for(self, status, kind, length, extra=None):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(length))
@@ -45,6 +58,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; "
                          "connect-src 'self' blob:; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         self.end_headers()
 
     def respond(self, result, code=200):
@@ -57,6 +72,41 @@ class Handler(BaseHTTPRequestHandler):
         with path.open("rb") as stream:
             self.headers_for(200, kind, path.stat().st_size)
             shutil.copyfileobj(stream, self.wfile)
+
+    def media_file(self, path):
+        stat = path.stat()
+        size = stat.st_size
+        digest = media_digest(path, size, stat.st_mtime_ns, stat.st_ino)
+        tag = f'"{digest}"'
+        headers = {"Accept-Ranges": "bytes", "ETag": tag, "X-Content-SHA256": digest}
+        start, end, status = 0, size - 1, 200
+        requested = self.headers.get("Range")
+        if requested and self.headers.get("If-Range", tag) == tag:
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", requested.strip())
+            if match and any(match.groups()):
+                left, right = match.groups()
+                if left:
+                    start = int(left)
+                    if right:
+                        end = min(end, int(right))
+                else:
+                    start = max(0, size - int(right))
+                if start > end:
+                    headers["Content-Range"] = f"bytes */{size}"
+                    return self.headers_for(416, "application/octet-stream", 0, headers)
+                status = 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        length = end - start + 1
+        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        self.headers_for(status, kind, length, headers)
+        with path.open("rb") as stream:
+            stream.seek(start)
+            while length:
+                block = stream.read(min(length, 1024 * 1024))
+                if not block:
+                    break
+                self.wfile.write(block)
+                length -= len(block)
 
     def upload(self, ext, size):
         require(ext in LIMITS and 0 < size <= LIMITS[ext] * 1024**2, "文件类型或大小不符合要求")
@@ -139,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
                 target_state = example_state() if use_example else store.read()
                 return self.respond({"hits": search(target_state, params.get("q", [""])[0][:160])})
             if action.startswith("media/"):
-                return self.file(store.media(action[6:]))
+                return self.media_file(store.media(action[6:]))
             return self.respond({"error": "不存在"}, 404)
         size = int(self.headers.get("Content-Length", 0))
         if action == "media":

@@ -12,3 +12,7 @@ data/
 iOS/
 AITest/
 *.md
+
+backups/
+target/
+Studio/
