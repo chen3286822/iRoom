@@ -2,7 +2,7 @@ import CryptoKit
 import SwiftUI
 
 enum ScanExport {
-    // IRSCAN v1: 8-byte signature, little-endian length, SHA-256, NAS payload.
+    // IRSCAN v2: 8-byte signature, little-endian length, SHA-256, NAS payload.
     static func write(_ source: URL, name: String) throws -> URL {
         let fm = FileManager.default
         let docs = URL.documentsDirectory
@@ -20,7 +20,8 @@ enum ScanExport {
         var hash = SHA256()
         var size: UInt64 = 0
         while let data = try input.read(upToCount: 1024 * 1024), !data.isEmpty {
-            if size == 0 && !data.starts(with: [0x50, 0x4b, 3, 4]) {
+            if size == 0 && !(data.starts(with: [0x50, 0x4b, 3, 4]) &&
+                data.dropFirst(30).starts(with: "capture.json".utf8)) {
                 throw Notice("此房间没有支持导出的高清采集包")
             }
             size += UInt64(data.count)
@@ -29,7 +30,7 @@ enum ScanExport {
             try output.write(contentsOf: data)
         }
         guard size > 0 else { throw Notice("采集包为空") }
-        var header = Data("IRSCAN\u{1}\n".utf8)
+        var header = Data("IRSCAN\u{2}\n".utf8)
         var length = size.littleEndian
         withUnsafeBytes(of: &length) { header.append(contentsOf: $0) }
         header.append(contentsOf: hash.finalize())

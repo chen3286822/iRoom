@@ -13,7 +13,9 @@ Windows 采用原生 WPF 界面，Mac 仍使用 Tk 界面，两端共用 Python 
 
 ## 扫描文件
 
-.iroomscan v1 按顺序存储 8 字节标识 `IRSCAN\x01\n`、8 字节小端无符号载荷长度、32 字节 SHA-256 和原有 NAS 采集包（最大 1 GiB）。用于格式识别和完整性校验，不提供加密。旧版可用 `python -m tools.studio.scan frames.zip` 转换。NAS 接口保持兼容。
+仅接受 [RGB-D v2](../../docs/reconstruction/capture.md) 新采集。签名为 IRSCAN 版本 2。请同步更新 iPhone、Studio、服务端和随包示例，旧扫描包不提供转换。现有 Brush 仅作为研究基准，不使用深度监督。
+
+运行 `python -m tools.studio.check_capture 房间.iroomscan` 可离线核对 RGB-D、静态照片分辨率、IMU 对齐数量与断采。静态图和原始 IMU 保留在数据集中，供后续实验。
 
 Windows USB 使用 [iMobileDevice-net 1.3.17](https://www.nuget.org/packages/iMobileDevice-net/1.3.17) 的动态库，包括 [libimobiledevice](https://github.com/libimobiledevice/libimobiledevice)、[libusbmuxd](https://github.com/libimobiledevice/libusbmuxd)、[libplist](https://github.com/libimobiledevice/libplist) 和 [OpenSSL 1.1](https://github.com/openssl/openssl/tree/OpenSSL_1_1_1-stable)。该开发版待真机验证，正式发行前需复核依赖版本与再分发许可。
 

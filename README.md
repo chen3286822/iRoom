@@ -24,7 +24,7 @@ iOS 端用 RealityKit 加载随 App 分发的 USDZ，并在扫描房间包含 `r
 
 实拍房间支持 **RoomPlan 结构几何 + 3D Gaussian Splatting（3DGS）实景** 双模数字孪生：计算放在 iPhone 与 Mac，低算力 NAS 仅负责纯标准库存储与分发，无需安装 Pillow、PyTorch 等第三方依赖。
 
-1. **iPhone 采集与打包**：开扫前可选高清（默认，ARKit 原尺寸、JPEG 95%、最多 600 帧）或标准（最长边 1440px、JPEG 85%、最多 200 帧），按移动和清晰度筛选关键帧，结合 LiDAR 深度与特征点生成彩色 `points3d.ply`（最多 `60,000` 点）及 Nerfstudio `transforms.json`，统一打包为单个 `frames.zip` 上传。**不会向系统相册写入任何照片**，上传或关闭后自动清理临时缓存。
+1. **iPhone 采集与打包**。仅支持新扫的 [RGB-D v2](docs/reconstruction/capture.md)。扫描时红色提示补拍，橙色提示靠近稳住，黄色提示横移，绿色代表采集条件达标，灰色代表深度不可靠。Studio 导入后生成训练标定。请同步更新手机、Studio 和服务端。[技术方案、复现与验收](docs/reconstruction/README.md) 记录当前进度。
 2. **Mac Apple Silicon 训练与打包**：安装 [Brush](https://github.com/ArthurBrussee/brush)（如放在 `/Applications/Brush/brush_app`），在仓库根目录启动自动轮询 worker：
 
    ```sh
@@ -111,7 +111,7 @@ IROOM_HOST=0.0.0.0 IROOM_PORT=8765 IROOM_DATA=/path/to/data IROOM_PAIR_CODE=myRo
 
 ## 典型流程
 
-- **扫描**：逐间缓慢扫描墙根、转角、门窗、家具。界面显示已识别数量、低置信度和 RoomPlan 提示，不把识别数量当成完整覆盖率。命名后保存或保持跟踪继续下一间。连续扫描在手机用 StructureBuilder 合并并导出 USDZ，同时保留每间原始 JSON、USDZ 和打包后的单个 `frames.zip`（含 `transforms.json`、`points3d.ply` 与高清关键帧）。不需要的房间可在工具栏菜单「删除当前房间」或长按房间胶囊菜单中确认删除。上传失败时请保持 App 打开，恢复连接后刷新并重试。
+- **扫描**：逐间缓慢扫描墙根、转角、门窗、家具。界面显示已识别数量、低置信度和 RoomPlan 提示，不把识别数量当成完整覆盖率。命名后保存或保持跟踪继续下一间。连续扫描在手机用 StructureBuilder 合并并导出 USDZ，同时保留每间原始 JSON、USDZ 和打包后的单个 `frames.zip`（含 `capture.json`、初始点云和同帧 RGB-D）。不需要的房间可在工具栏菜单「删除当前房间」或长按房间胶囊菜单中确认删除。上传失败时请保持 App 打开，恢复连接后刷新并重试。
 - **实物**：家具「管理 → 绕拍并重建 USDZ」，按提示框选、绕拍、补不同高度视角，保持前台，完成后保存。设备还需支持 Object Capture 和摄影测量。原始绕拍照片在手机处理，仅重建模型同步到 Mac。反光、无纹理、靠墙或体积过大的家具可能无法完整重建；失败时需补拍，不使用款式库或贴图替代。App 的线框和 Web 的结构示意都不是实物模型，Web 可下载实拍 USDZ。
 - **录入**：可手改名称、属性、别名，添加抽屉和物品。AI 识别需要单独选择照片、授权、勾选候选并核对名称。App 返回家具页后还需点「保存」。Web 可编辑或移动物品、审核标签、管理房间。两端同时改动时，旧版本提交被拒绝，刷新后重做编辑。
 - **寻物**：输入「护照放在哪里」或使用本机中文语音。手机先获取最新数据，命中后点路径以高亮家具。查询使用名称、别名、常用同义表达、属性和近似字串，不将家庭索引发往外部模型；非通用向量问答。语音不可用时可打字。

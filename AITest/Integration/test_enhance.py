@@ -158,9 +158,6 @@ class EnhanceTest(unittest.TestCase):
                 img.putpixel((x, y), (186, 148, 108))
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=85)
-        _, photo_res = self._req("POST", "media?ext=jpg", buf.getvalue(), raw=True)
-        photo_id = photo_res["id"]
-
         # Identity rotation, translated to (2.5, 0.55, 5.2), looking straight down -Z.
         pose = [
             1, 0, 0, 0,
@@ -173,10 +170,14 @@ class EnhanceTest(unittest.TestCase):
             0, 500, 0,
             320, 240, 1,
         ]
-        manifest = json.dumps({"frames": [
-            {"photo": photo_id, "pose": pose, "intrinsics": intr, "width": 640, "height": 480}
-        ]}).encode()
-        _, frames_res = self._req("POST", "media?ext=json", manifest, raw=True)
+        import zipfile
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("capture.json", json.dumps({"version": 2, "frames": [
+                {"photo": "frame_0000", "pose": pose, "intrinsics": intr, "width": 640, "height": 480}
+            ]}))
+            z.writestr("images/frame_0000.jpg", buf.getvalue())
+        _, frames_res = self._req("POST", "media?ext=zip", archive.getvalue(), raw=True)
 
         room = _sample_l_room()
         room["frames"] = frames_res["id"]
@@ -250,9 +251,9 @@ class EnhanceTest(unittest.TestCase):
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-            zf.writestr("kf_000.jpg", jpg)
-            zf.writestr("frames.json", json.dumps({"frames": [{
-                "photo": "kf_000",
+            zf.writestr("images/frame_0000.jpg", jpg)
+            zf.writestr("capture.json", json.dumps({"version": 2, "frames": [{
+                "photo": "frame_0000",
                 "pose": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2.5, 0.55, 5.2, 1],
                 "intrinsics": [200, 0, 0, 0, 200, 0, 128, 96, 1],
                 "width": 256, "height": 192,

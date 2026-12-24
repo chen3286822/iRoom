@@ -55,6 +55,7 @@ def sample_zip(dest, room=False):
     import io
 
     frames = []
+    images = []
     rng = random.Random(42)
     points = [
         (
@@ -79,16 +80,18 @@ def sample_zip(dest, room=False):
                 draw.ellipse((u - radius, v - radius, u + radius, v + radius), fill=c)
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=98 if room else 75, subsampling=0 if room else 2)
-            name = f"images/frame_{i:04}.jpg"
-            z.writestr(name, buf.getvalue())
-            frames.append(
-                {
-                    "file_path": name,
-                    "transform_matrix": [[1, 0, 0, t], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
-                }
-            )
+            images.append(buf.getvalue())
+            frames.append(dict(photo=f"frame_{i:04}", timestamp=i/5, exposure=0.01, bias=0,
+                               imu={"gyro": [], "accel": []}, sharpness=60, width=320, height=240, depthWidth=32, depthHeight=24,
+                               depthSource="sceneDepth", intrinsics=[240, 0, 0, 0, 240, 0, 160, 120, 1],
+                               pose=[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, t, 0, 0, 1]))
         import struct
 
+        z.writestr("capture.json", json.dumps({"version": 2, "motion": {"gyro": 0, "accel": 0}, "frames": frames}))
+        for i, image in enumerate(images):
+            z.writestr(f"images/frame_{i:04}.jpg", image)
+            # Synthetic smoke test only. No measured depth for these rendered views.
+            z.writestr(f"depth/frame_{i:04}.bin", struct.pack("<f", 0) * 768 + bytes(768))
         header = (
             f"ply\nformat binary_little_endian 1.0\nelement vertex {len(points)}\n"
             "property float x\nproperty float y\nproperty float z\n"
@@ -97,22 +100,6 @@ def sample_zip(dest, room=False):
         z.writestr(
             "points3d.ply",
             header.encode() + b"".join(struct.pack("<fffBBB", x, y, d, *c) for x, y, d, c in points),
-        )
-        z.writestr(
-            "transforms.json",
-            json.dumps(
-                {
-                    "ply_file_path": "points3d.ply",
-                    "camera_model": "OPENCV",
-                    "w": 320,
-                    "h": 240,
-                    "fl_x": 240,
-                    "fl_y": 240,
-                    "cx": 160,
-                    "cy": 120,
-                    "frames": frames,
-                }
-            ),
         )
 
 

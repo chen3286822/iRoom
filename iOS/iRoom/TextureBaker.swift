@@ -232,7 +232,7 @@ enum TextureBaker {
         }
     }
 
-    static func bake(room: Room, keyframes: [KeyframeRecord], points: [CloudPoint] = [], into folder: URL) -> BakedRoomAssets {
+    static func bake(room: Room, motion: ScanMotion, keyframes: [KeyframeRecord], points: [CloudPoint] = [], into folder: URL) -> BakedRoomAssets {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let cams = keyframes.enumerated().map { CamFrame(index: $0.offset, record: $0.element) }
         let cache = FrameCache()
@@ -282,63 +282,44 @@ enum TextureBaker {
             }
             let plyData = encodeBinaryPLY(initPoints)
 
-            // 7. 打包标准 Brush / Nerfstudio 3DGS 数据包 frames.zip：
-            //    transforms.json + points3d.ply + images/frame_XXXX.jpg + 兼容 frames.json
+            // Stream RGB and depth files from disk. One manifest owns both planes.
             var entries: [(name: String, data: Data)] = []
             var photos: [(name: String, file: URL)] = []
-            var nsFrames: [[String: Any]] = []
-            var legacyRows: [[String: Any]] = []
+            var rows: [[String: Any]] = []
             for cam in cams {
-                let relPath = String(format: "images/frame_%04d.jpg", cam.index)
-                photos.append((name: relPath, file: cam.record.file))
-                let m = cam.record.pose
-                let rowMajor: [[Double]] = [
-                    [m[0], m[4], m[8], m[12]],
-                    [m[1], m[5], m[9], m[13]],
-                    [m[2], m[6], m[10], m[14]],
-                    [m[3], m[7], m[11], m[15]]
+                let id = String(format: "frame_%04d", cam.index)
+                let r = cam.record
+                photos.append((name: "images/\(id).jpg", file: r.file))
+                photos.append((name: "depth/\(id).bin", file: r.depthFile))
+                var row: [String: Any] = [
+                    "imu": motion.windows(r.timestamp, r.exposure),
+                    "photo": id, "timestamp": r.timestamp, "exposure": r.exposure,
+                    "bias": r.bias, "sharpness": r.sharpness,
+                    "pose": r.pose, "intrinsics": r.intrinsics,
+                    "width": Int(r.width), "height": Int(r.height),
+                    "depthWidth": r.depthWidth, "depthHeight": r.depthHeight,
+                    "depthSource": r.depthSource
                 ]
-                nsFrames.append([
-                    "file_path": relPath,
-                    "transform_matrix": rowMajor,
-                    "fl_x": cam.fx,
-                    "fl_y": cam.fy,
-                    "cx": cam.cx,
-                    "cy": cam.cy,
-                    "w": Int(cam.width.rounded()),
-                    "h": Int(cam.height.rounded())
-                ])
-                legacyRows.append([
-                    "photo": relPath,
-                    "pose": cam.record.pose,
-                    "intrinsics": cam.record.intrinsics,
-                    "width": cam.record.width,
-                    "height": cam.record.height
-                ])
+                if let still = r.still {
+                    photos.append((name: "stills/\(id).jpg", file: still.file))
+                    let metadata: [String: Any] = [
+                        "timestamp": still.timestamp, "exposure": still.exposure, "bias": still.bias,
+                        "sharpness": still.sharpness, "width": still.width, "height": still.height,
+                        "pose": still.pose, "intrinsics": still.intrinsics,
+                        "imu": motion.windows(still.timestamp, still.exposure)
+                    ]
+                    row["still"] = metadata
+                }
+                rows.append(row)
             }
-            if !photos.isEmpty, let first = cams.first {
+            let counts = ["gyro": motion.gyro.times.count, "accel": motion.accel.times.count]
+            let capture: [String: Any] = ["version": 2, "frames": rows, "motion": counts]
+            if !rows.isEmpty, let manifest = try? JSONSerialization.data(withJSONObject: capture) {
+                entries.append((name: "capture.json", data: manifest))
+                if !motion.gyro.bytes.isEmpty { entries.append((name: "imu/gyro.bin", data: motion.gyro.bytes)) }
+                if !motion.accel.bytes.isEmpty { entries.append((name: "imu/accel.bin", data: motion.accel.bytes)) }
                 if !initPoints.isEmpty {
-                    entries.insert((name: "points3d.ply", data: plyData), at: 0)
-                }
-                var transforms: [String: Any] = [
-                    "camera_model": "OPENCV",
-                    "fl_x": first.fx,
-                    "fl_y": first.fy,
-                    "cx": first.cx,
-                    "cy": first.cy,
-                    "w": Int(first.width.rounded()),
-                    "h": Int(first.height.rounded()),
-                    "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0,
-                    "frames": nsFrames
-                ]
-                if !initPoints.isEmpty {
-                    transforms["ply_file_path"] = "points3d.ply"
-                }
-                if let tData = try? JSONSerialization.data(withJSONObject: transforms, options: [.prettyPrinted]) {
-                    entries.insert((name: "transforms.json", data: tData), at: 0)
-                }
-                if let mData = try? JSONSerialization.data(withJSONObject: ["frames": legacyRows]) {
-                    entries.insert((name: "frames.json", data: mData), at: 0)
+                    entries.append((name: "points3d.ply", data: plyData))
                 }
                 let zipURL = folder.appendingPathComponent("frames.zip")
                 if (try? ZipArchive.write(entries: entries, photos: photos, to: zipURL)) != nil {

@@ -8,6 +8,7 @@
 - `GET /api/state` → State；`GET /api/example` → 内置 7 房间典型家庭只读示例 State（含 `isExample:true`，不写入数据库）；`GET /api/search?q=护照在哪`（可选 `&example=1` 搜索示例家庭）→ `{hits:[Hit]}`。
 - `POST /api/media?ext=usdz|json|jpg|png|glb` 原始文件 → `{id}`；`GET /api/media/{id}` → 原始文件。
 - `POST /api/rooms` `{revision,rooms:[Room]}` 只新增单次扫描（包括连续扫描）；`POST /api/room` `{revision,room:Room}` 更新单个房间的名字、外观材质、家具名字/别名/属性/可移动/照片/模型/模型库资产、容器与库存（整份提交，几何不可改）。新增或修改物品时服务器写入 confirmedAt。`POST /api/delete` `{revision,roomId}` 删除房间和相关布局。
+- 房间 frames 仅指向 [RGB-D v2 ZIP](docs/reconstruction/capture.md)。不接受独立 JSON 关键帧清单。
 - `POST /api/enhance` `{revision,roomId,consent:false}` 路线 A 照片级美化：自动为未建模家具匹配随包高清模型库（`asset`）、从上传的 ARKit 关键帧（`frames`）投影裁剪家具参考照（`photo`）、采样或（在 `consent:true` 且配置 AI 时）识别墙地 PBR 材质与色调（`appearance`），并为任意多边形房间烘焙地面接触阴影贴图（`floorAO` PNG）。
 - `POST /api/generate3d` `{revision,roomId,furnitureId,photo?,consent:true}` 将单张家具参考照发送给可选外部图生 3D 服务（`IROOM_3D_BASE`、`IROOM_3D_KEY`、`IROOM_3D_MODEL`，兼容 TRELLIS.2 / Hunyuan3D HTTP 接口），返回 GLB 写入 `furniture.generatedModel`。
 - `POST /api/recognize` `{photo,kind:"furniture"|"items",consent:true}` → `{candidates:[{name,aliases:[字符串],attributes:[字符串],confidence:0..1}]}`；仅明确授权单张照片时调用外部服务，用户勾选修改后才提交 `/api/room`。

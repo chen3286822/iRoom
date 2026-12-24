@@ -1,3 +1,5 @@
+> 扫描协议和重建方向已更新，参见 [RGB-D v2 方案](reconstruction/README.md)。旧格式及迁移建议已废止。
+
 # iRoom 开发交接 · iPhone 独立运行与 Mac Studio
 
 更新于 2026-12-23。第一阶段先解决 iPhone「刷新数据」下载大模型、无需服务器启动和离线补同步。第二阶段交付能直接打开的 Mac 客户端。继续支持现有 NAS Docker 和 Web，普通用户无需操作 Python、Brush 或 Docker。

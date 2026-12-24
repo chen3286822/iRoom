@@ -16,8 +16,29 @@ struct CloudPoint {
     var b: UInt8
 }
 
+struct StillRecord {
+    let file: URL
+    let timestamp: Double
+    let exposure: Double
+    let bias: Double
+    let sharpness: Double
+    let pose: [Double]
+    let intrinsics: [Double]
+    let width: Int
+    let height: Int
+}
+
 struct KeyframeRecord {
+    var still: StillRecord? = nil
     var file: URL
+    var depthFile: URL
+    var depthWidth: Int
+    var depthHeight: Int
+    var depthSource: String
+    var timestamp: Double
+    var exposure: Double
+    var bias: Double
+    var sharpness: Double
     var pose: [Double]
     var intrinsics: [Double]
     var width: Double
@@ -29,6 +50,7 @@ struct ScannedRoom {
     var usdz: URL
     var raw: URL
     var structure: URL?
+    var motion = ScanMotion()
     var keyframes: [KeyframeRecord] = []
     var points: [CloudPoint] = []
 }
@@ -188,6 +210,7 @@ private typealias SurfaceNode = Surface
 private struct RoomRecord {
     let capture: CapturedRoom
     let name: String
+    let motion: ScanMotion
     let keyframes: [KeyframeRecord]
     let points: [CloudPoint]
 
@@ -212,7 +235,7 @@ private struct RoomRecord {
             try JSONEncoder().encode(captured).write(to: raw, options: .atomic)
             try captured.export(to: usdz, exportOptions: .mesh)
             return ScannedRoom(room: room, usdz: usdz, raw: raw, structure: structureURL,
-                               keyframes: record.keyframes, points: record.points)
+                               motion: record.motion, keyframes: record.keyframes, points: record.points)
         }
     }
 }
@@ -238,8 +261,22 @@ private struct RoomCoverage {
 @MainActor @objc(IRoomScanCoordinator)
 private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDelegate, RoomCaptureViewDelegate {
     enum Phase: Equatable { case scanning, building, naming, ready, exporting, failed, exportFailed, closed }
-    // 交给 RoomPlan 配置 ARSession；整个连续扫描流程始终复用这一个视图和会话。
-    let view = RoomCaptureView(frame: .zero)
+    private let tracking = ARSession()
+    lazy var view = RoomCaptureView(frame: .zero, arSession: tracking)
+    private var surface = SurfaceCoverage()
+    @Published private(set) var mask: CoverageMask?
+    @Published private(set) var coverageHint = ""
+    private var lastAttempt = -Double.infinity
+    private var motionRecorder: MotionRecorder?
+    private var recordedMotion = ScanMotion()
+    private var stillTask: Task<Void, Never>?
+    private var scanID = UUID()
+    private var stableSince: (time: Double, pose: simd_float4x4)?
+    private var stillAttempt = -Double.infinity
+    private var stillBytes = 0
+    private var stillCount = 0
+    private var stillStatus = ""
+    @Published private(set) var sensorStats = ""
     @Published private(set) var phase = Phase.ready
     @Published private(set) var coverage = RoomCoverage()
     @Published private(set) var captureStats = ""
@@ -252,7 +289,6 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     private var samplerTask: Task<Void, Never>?
     private var currentKeyframes: [KeyframeRecord] = []
     private var currentPoints: [CloudPoint] = []
-    private var hasLiDARDepth = false
     private var lastFrameTransform: simd_float4x4?
     private let ciContext = CIContext(options: nil)
     @Published var highQuality = true
@@ -277,36 +313,51 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
 
     private func startKeyframeSampler() {
         samplerTask?.cancel()
-        let oldFolders = Set(currentKeyframes.map { $0.file.deletingLastPathComponent() })
-        for f in oldFolders { try? FileManager.default.removeItem(at: f) }
+        cancelSensors()
+        discardFiles(currentKeyframes)
+        recordedMotion = ScanMotion()
+        motionRecorder = MotionRecorder()
+        motionRecorder?.start()
+        stillBytes = 0
+        stillCount = 0
+        stillAttempt = -Double.infinity
+        stableSince = nil
+        stillStatus = highQuality ? "稳住自动拍照" : "标准模式"
+        sensorStats = ""
+        surface = SurfaceCoverage()
+        mask = nil
+        coverageHint = "正在等待深度…"
+        lastAttempt = -Double.infinity
         currentKeyframes = []
         currentPoints = []
-        hasLiDARDepth = false
         capturedBytes = 0
         storageFull = false
         recentSharpness.removeAll()
-        captureStats = "3DGS 采集 0/\(maxKeyframes) · 点云 0"
+        captureStats = "RGB-D 0/\(maxKeyframes) · 点云 0"
         lastFrameTransform = nil
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kf-" + UUID().uuidString)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         samplerTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 180_000_000)
+                do { try await Task.sleep(nanoseconds: 66_000_000) } catch { return }
                 guard let self, !Task.isCancelled, self.phase == .scanning else { break }
-                self.captureKeyframeIfMoved(into: folder)
+                self.updateCoverage(into: folder)
             }
         }
     }
 
-    private func estimateSharpness(_ cgImage: CGImage) -> Double {
+    nonisolated private static func estimateSharpness(_ cgImage: CGImage) -> Double {
         let w = 160, h = 120
         var gray = [UInt8](repeating: 0, count: w * h)
         let cs = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(data: &gray, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: cs, bitmapInfo: 0) else {
-            return 100
+        let drawn = gray.withUnsafeMutableBytes { pixels -> Bool in
+            guard let ctx = CGContext(data: pixels.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w, space: cs, bitmapInfo: 0) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
         }
-        ctx.interpolationQuality = .low
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard drawn else { return 0 }
         var sum = 0.0, sumSq = 0.0, count = 0.0
         for y in 1..<(h - 1) {
             let row = y * w
@@ -318,96 +369,174 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
                 count += 1
             }
         }
-        guard count > 0 else { return 100 }
+        guard count > 0 else { return 0 }
         let mean = sum / count
         return max(0, sumSq / count - mean * mean)
     }
 
-    private func samplePoints(from frame: ARFrame, rgbImage: CGImage, scale: Double) {
+    private func samplePoints(from frame: ARFrame, depthMap: DepthSample, rgbImage: CGImage) {
         guard currentPoints.count < maxCloudPoints else { return }
-        let imgW = rgbImage.width, imgH = rgbImage.height
-        var rgba = [UInt8](repeating: 0, count: imgW * imgH * 4)
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &rgba, width: imgW, height: imgH, bitsPerComponent: 8, bytesPerRow: imgW * 4,
-            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        ) else { return }
-        ctx.draw(rgbImage, in: CGRect(x: 0, y: 0, width: imgW, height: imgH))
-        let t = frame.camera.transform
-        let intr = frame.camera.intrinsics
-        let fx = Double(intr.columns.0.x) * scale
-        let fy = Double(intr.columns.1.y) * scale
-        let cx = Double(intr.columns.2.x) * scale
-        let cy = Double(intr.columns.2.y) * scale
-
-        @inline(__always)
-        func colorAt(u: Int, v: Int) -> (UInt8, UInt8, UInt8) {
-            let uu = max(0, min(imgW - 1, u))
-            let vv = max(0, min(imgH - 1, v))
-            let off = (vv * imgW + uu) * 4
-            return (rgba[off], rgba[off + 1], rgba[off + 2])
+        // Downsample once to the depth grid, avoiding a full-resolution RGBA allocation.
+        let dw = depthMap.width, dh = depthMap.height
+        var rgba = [UInt8](repeating: 0, count: dw * dh * 4)
+        let drawn = rgba.withUnsafeMutableBytes { data -> Bool in
+            guard let ctx = CGContext(data: data.baseAddress, width: dw, height: dh, bitsPerComponent: 8,
+                bytesPerRow: dw * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+            else { return false }
+            ctx.draw(rgbImage, in: CGRect(x: 0, y: 0, width: dw, height: dh))
+            return true
         }
-
-        if let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
-            hasLiDARDepth = true
-            let dBuf = depthData.depthMap
-            let cBuf = depthData.confidenceMap
-            CVPixelBufferLockBaseAddress(dBuf, .readOnly)
-            defer { CVPixelBufferUnlockBaseAddress(dBuf, .readOnly) }
-            if let cBuf { CVPixelBufferLockBaseAddress(cBuf, .readOnly) }
-            defer { if let cBuf { CVPixelBufferUnlockBaseAddress(cBuf, .readOnly) } }
-            guard let dBase = CVPixelBufferGetBaseAddress(dBuf) else { return }
-            let dw = CVPixelBufferGetWidth(dBuf), dh = CVPixelBufferGetHeight(dBuf)
-            let dStride = CVPixelBufferGetBytesPerRow(dBuf) / MemoryLayout<Float32>.stride
-            let dPtr = dBase.assumingMemoryBound(to: Float32.self)
-            let cBase = cBuf.flatMap { CVPixelBufferGetBaseAddress($0)?.assumingMemoryBound(to: UInt8.self) }
-            let cStride = cBuf.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
-            let step = 8
-            for dy in stride(from: 4, to: dh - 4, by: step) {
-                for dx in stride(from: 4, to: dw - 4, by: step) {
-                    if currentPoints.count >= maxCloudPoints { return }
-                    if let cBase, cBase[dy * cStride + dx] < 2 { continue }
-                    let depth = Double(dPtr[dy * dStride + dx])
-                    guard depth.isFinite, depth >= 0.25, depth <= 6.5 else { continue }
-                    let u = (Double(dx) + 0.5) / Double(dw) * Double(imgW)
-                    let v = (Double(dy) + 0.5) / Double(dh) * Double(imgH)
-                    // ARKit 相机坐标：+X 右、+Y 上、-Z 前
-                    let camX = (u - cx) / fx * depth
-                    let camY = -(v - cy) / fy * depth
-                    let camZ = -depth
-                    let wp = t * SIMD4<Float>(Float(camX), Float(camY), Float(camZ), 1)
-                    let rgb = colorAt(u: Int(u), v: Int(v))
-                    currentPoints.append(CloudPoint(x: wp.x, y: wp.y, z: wp.z, r: rgb.0, g: rgb.1, b: rgb.2))
-                }
-            }
-            return
-        }
-
-        // 若 RoomCaptureSession 未开放 sceneDepth，回退采集 ARKit 实时特征点并从当前画面上色
-        if let raw = frame.rawFeaturePoints {
-            let pts = raw.points
-            let inv = t.inverse
-            let limit = min(pts.count, 180)
-            let step = max(1, pts.count / max(1, limit))
-            for i in stride(from: 0, to: pts.count, by: step) {
+        guard drawn else { return }
+        let k = frame.camera.intrinsics
+        let size = frame.camera.imageResolution
+        let scaleX = Float(size.width) / Float(dw), scaleY = Float(size.height) / Float(dh)
+        for y in stride(from: 4, to: dh - 4, by: 8) {
+            for x in stride(from: 4, to: dw - 4, by: 8) {
                 if currentPoints.count >= maxCloudPoints { return }
-                let wp = pts[i]
-                let cp = inv * SIMD4<Float>(wp.x, wp.y, wp.z, 1)
-                if cp.z >= -0.25 { continue }
-                let d = Double(-cp.z)
-                let u = fx * (Double(cp.x) / d) + cx
-                let v = fy * (-Double(cp.y) / d) + cy
-                guard u >= 0, u < Double(imgW), v >= 0, v < Double(imgH) else { continue }
-                let rgb = colorAt(u: Int(u), v: Int(v))
-                currentPoints.append(CloudPoint(x: wp.x, y: wp.y, z: wp.z, r: rgb.0, g: rgb.1, b: rgb.2))
+                let i = y * dw + x
+                let z = depthMap.meters[i]
+                guard depthMap.confidence[i] == 2, z.isFinite, z >= 0.25, z <= 6.5 else { continue }
+                let u = (Float(x) + 0.5) * scaleX, v = (Float(y) + 0.5) * scaleY
+                let camX = (u - k.columns.2.x) * z / k.columns.0.x
+                let camY = (k.columns.2.y - v) * z / k.columns.1.y
+                let p = frame.camera.transform * SIMD4<Float>(camX, camY, -z, 1)
+                currentPoints.append(CloudPoint(x: p.x, y: p.y, z: p.z,
+                    r: rgba[4*i], g: rgba[4*i+1], b: rgba[4*i+2]))
             }
         }
     }
 
-    private func captureKeyframeIfMoved(into folder: URL) {
-        guard !storageFull, currentKeyframes.count < maxKeyframes,
-              let frame = session.arSession.currentFrame,
-              case .normal = frame.camera.trackingState else { return }
+    private func updateCoverage(into folder: URL) {
+        guard let frame = tracking.currentFrame, case .normal = frame.camera.trackingState,
+              let orientation = view.window?.windowScene?.interfaceOrientation,
+              orientation != .unknown, let depth = DepthSample(frame) else {
+            mask = nil
+            stableSince = nil
+            coverageHint = "等待定位和深度，请对准有纹理的表面"
+            return
+        }
+        guard frame.timestamp.isFinite, frame.camera.exposureDuration.isFinite,
+              frame.camera.exposureOffset.isFinite else {
+            mask = nil
+            coverageHint = "正在等待相机曝光稳定"
+            return
+        }
+        let count = currentKeyframes.count
+        if !storageFull, count < maxKeyframes, frame.timestamp - lastAttempt >= 0.18 {
+            lastAttempt = frame.timestamp
+            captureKeyframeIfMoved(frame, depth: depth, into: folder)
+        }
+        scheduleStill(frame, folder: folder)
+        let status = motionRecorder?.status(at: frame.timestamp) ?? "IMU 未开启"
+        let line = "静态 \(stillCount) · \(stillStatus) · \(status)"
+        if sensorStats != line { sensorStats = line }
+        let savedWidth = currentKeyframes.count > count ? currentKeyframes.last.map { Int($0.width) } : nil
+        mask = surface.render(frame: frame, depth: depth, savedWidth: savedWidth,
+                              orientation: orientation, viewport: view.bounds.size)
+        coverageHint = storageFull || currentKeyframes.count >= maxKeyframes
+            ? "已停止收录，请结束本间扫描" : (mask?.hint ?? "正在校准画面")
+    }
+
+    private func cancelSensors() {
+        scanID = UUID()
+        stillTask?.cancel()
+        stillTask = nil
+        motionRecorder?.stop()
+        motionRecorder = nil
+    }
+
+    private func scheduleStill(_ frame: ARFrame, folder: URL) {
+        guard highQuality, !storageFull, stillTask == nil, let index = currentKeyframes.indices.last,
+              currentKeyframes[index].still == nil else { return }
+        guard stillBytes < 400 * 1024 * 1024 else { stillStatus = "静态容量已满"; return }
+        guard let config = tracking.configuration as? ARWorldTrackingConfiguration,
+              config.videoFormat.isRecommendedForHighResolutionFrameCapturing else {
+            stillStatus = "当前格式仅支持 RGB-D"
+            return
+        }
+        let t = frame.timestamp, pose = frame.camera.transform
+        guard let anchor = stableSince, t > anchor.time, t - anchor.time < 0.6,
+              simd_distance(pose.columns.3, anchor.pose.columns.3) < 0.018,
+              simd_dot(pose.columns.2, anchor.pose.columns.2) > 0.9997,
+              simd_dot(pose.columns.0, anchor.pose.columns.0) > 0.9997 else {
+            stableSince = (t, pose)
+            return
+        }
+        guard t - anchor.time >= 0.18, t - stillAttempt >= 1.2 else { return }
+        stableSince = nil
+        stillAttempt = t
+        stillStatus = "拍照中"
+        let id = scanID
+        let session = tracking
+        let previewPixels = CVPixelBufferGetWidth(frame.capturedImage) * CVPixelBufferGetHeight(frame.capturedImage)
+        stillTask = Task { [weak self] in
+            defer { if self?.scanID == id { self?.stillTask = nil } }
+            do {
+                let photo = try await session.captureHighResolutionFrame()
+                guard let self, self.scanID == id, !Task.isCancelled else { return }
+                let camera = photo.camera
+                let width = CVPixelBufferGetWidth(photo.capturedImage)
+                let height = CVPixelBufferGetHeight(photo.capturedImage)
+                guard case .normal = camera.trackingState,
+                      photo.timestamp.isFinite, photo.timestamp >= t, photo.timestamp - t < 2,
+                      camera.exposureDuration.isFinite, camera.exposureDuration > 0,
+                      camera.exposureOffset.isFinite, width * height > previewPixels,
+                      width <= 8192, height <= 8192, width * height <= 32_000_000,
+                      Int(camera.imageResolution.width) == width, Int(camera.imageResolution.height) == height else {
+                    self.stillStatus = "静态帧无效，继续 RGB-D"
+                    return
+                }
+                let m = camera.transform, k = camera.intrinsics
+                let pose = [m.columns.0, m.columns.1, m.columns.2, m.columns.3].flatMap {
+                    [Double($0.x), Double($0.y), Double($0.z), Double($0.w)]
+                }
+                let intr = [k.columns.0, k.columns.1, k.columns.2].flatMap {
+                    [Double($0.x), Double($0.y), Double($0.z)]
+                }
+                guard pose.allSatisfy({ $0.isFinite }), intr.allSatisfy({ $0.isFinite }),
+                      intr[0] > 0, intr[4] > 0, intr[6] >= 0, intr[6] < Double(width),
+                      intr[7] >= 0, intr[7] < Double(height) else {
+                    self.stillStatus = "静态标定不可用"
+                    return
+                }
+                let image = CIImage(cvPixelBuffer: photo.capturedImage)
+                let context = self.ciContext
+                let encoded = await Task.detached(priority: .utility) { () -> (Data, Double)? in
+                    guard let cg = context.createCGImage(image, from: image.extent) else { return nil }
+                    let score = RoomScan.estimateSharpness(cg)
+                    guard score >= 18, let jpeg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.97)
+                    else { return nil }
+                    return (jpeg, score)
+                }.value
+                guard self.scanID == id, !Task.isCancelled else { return }
+                guard let (jpeg, score) = encoded else {
+                    self.stillStatus = "请稳住重拍"
+                    return
+                }
+                guard self.capturedBytes + jpeg.count <= 1000 * 1024 * 1024,
+                      self.stillBytes + jpeg.count <= 400 * 1024 * 1024 else {
+                    self.stillStatus = "静态容量已满"
+                    self.stillBytes = 400 * 1024 * 1024
+                    return
+                }
+                let path = folder.appendingPathComponent(String(format: "still_%04d.jpg", index))
+                try jpeg.write(to: path, options: .atomic)
+                self.currentKeyframes[index].still = StillRecord(
+                    file: path, timestamp: photo.timestamp, exposure: camera.exposureDuration,
+                    bias: Double(camera.exposureOffset), sharpness: score, pose: pose,
+                    intrinsics: intr, width: width, height: height)
+                self.capturedBytes += jpeg.count
+                self.stillBytes += jpeg.count
+                self.stillCount += 1
+                self.stillStatus = "\(width)×\(height)"
+            } catch {
+                if self?.scanID == id, !Task.isCancelled { self?.stillStatus = "拍照失败，稍后重试" }
+            }
+        }
+    }
+
+    private func captureKeyframeIfMoved(_ frame: ARFrame, depth: DepthSample, into folder: URL) {
         let t = frame.camera.transform
         if let last = lastFrameTransform {
             let p0 = SIMD3<Float>(last.columns.3.x, last.columns.3.y, last.columns.3.z)
@@ -429,7 +558,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return }
 
         // 运动模糊过滤：前 5 帧跳过阈值避免冷启动误拒；其余明显模糊帧直接丢弃
-        let sharpness = estimateSharpness(cgImage)
+        let sharpness = Self.estimateSharpness(cgImage)
         if highQuality {
             let median = recentSharpness.isEmpty ? 0 : recentSharpness.sorted()[recentSharpness.count / 2]
             recentSharpness.append(sharpness)
@@ -442,21 +571,28 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
 
         guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: highQuality ? 0.95 : 0.85) else { return }
         // Reserve room for the point cloud, JSON and ZIP directory.
-        guard capturedBytes + jpeg.count <= 1000 * 1024 * 1024 else {
+        let payload = depth.payload
+        guard capturedBytes + jpeg.count + payload.count <= 1000 * 1024 * 1024 else {
             storageFull = true
             captureStats = "实景包已达容量上限，可结束本间扫描"
             return
         }
         let outURL = folder.appendingPathComponent(String(format: "frame_%04d.jpg", currentKeyframes.count))
-        guard (try? jpeg.write(to: outURL, options: .atomic)) != nil else {
+        let depthURL = outURL.deletingPathExtension().appendingPathExtension("bin")
+        do {
+            try payload.write(to: depthURL, options: .atomic)
+            try jpeg.write(to: outURL, options: .atomic)
+        } catch {
+            try? FileManager.default.removeItem(at: depthURL)
             storageFull = true
             captureStats = "无法保存新照片，请检查可用空间"
             return
         }
 
-        capturedBytes += jpeg.count
-        let s = Double(scale)
-        samplePoints(from: frame, rgbImage: cgImage, scale: s)
+        capturedBytes += jpeg.count + payload.count
+        let sx = Double(cgImage.width) / Double(origW)
+        let sy = Double(cgImage.height) / Double(origH)
+        samplePoints(from: frame, depthMap: depth, rgbImage: cgImage)
 
         let intr = frame.camera.intrinsics
         let pose: [Double] = [
@@ -466,20 +602,22 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             Double(t.columns.3.x), Double(t.columns.3.y), Double(t.columns.3.z), Double(t.columns.3.w)
         ]
         let intrinsics: [Double] = [
-            Double(intr.columns.0.x) * s, Double(intr.columns.0.y) * s, Double(intr.columns.0.z),
-            Double(intr.columns.1.x) * s, Double(intr.columns.1.y) * s, Double(intr.columns.1.z),
-            Double(intr.columns.2.x) * s, Double(intr.columns.2.y) * s, Double(intr.columns.2.z)
+            Double(intr.columns.0.x) * sx, Double(intr.columns.0.y) * sy, Double(intr.columns.0.z),
+            Double(intr.columns.1.x) * sx, Double(intr.columns.1.y) * sy, Double(intr.columns.1.z),
+            Double(intr.columns.2.x) * sx, Double(intr.columns.2.y) * sy, Double(intr.columns.2.z)
         ]
         currentKeyframes.append(KeyframeRecord(
-            file: outURL,
+            file: outURL, depthFile: depthURL,
+            depthWidth: depth.width, depthHeight: depth.height, depthSource: depth.source,
+            timestamp: frame.timestamp, exposure: frame.camera.exposureDuration,
+            bias: Double(frame.camera.exposureOffset), sharpness: sharpness,
             pose: pose,
             intrinsics: intrinsics,
-            width: Double(scaled.extent.width),
-            height: Double(scaled.extent.height)
+            width: Double(cgImage.width),
+            height: Double(cgImage.height)
         ))
         lastFrameTransform = t
-        let src = hasLiDARDepth ? "LiDAR" : "特征点"
-        captureStats = "3DGS 采集 \(currentKeyframes.count)/\(maxKeyframes) · 点云 \(currentPoints.count) (\(src))"
+        captureStats = "RGB-D \(currentKeyframes.count)/\(maxKeyframes) · 点云 \(currentPoints.count)"
     }
 
     func start() {
@@ -495,16 +633,49 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         phase = .scanning
         coverage = RoomCoverage()
         guidance = "缓慢环视一周，扫过墙根、转角、门窗和家具。"
+        if tracking.configuration == nil {
+            let config = ARWorldTrackingConfiguration()
+            if let format = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing {
+                config.videoFormat = format
+            }
+            if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+                config.frameSemantics.insert(.sceneDepth)
+            }
+            tracking.run(config)
+        }
         session.run(configuration: .init())
         startKeyframeSampler()
     }
 
+    var hasSavedFrame: Bool { !currentKeyframes.isEmpty }
+
     func finishRoom() {
-        guard phase == .scanning else { return }
+        guard phase == .scanning, hasSavedFrame else { return }
         samplerTask?.cancel()
         samplerTask = nil
         phase = .building
-        session.stop(pauseARSession: false)
+        task = Task { [weak self] in
+            // Let an outstanding still finish and collect the far side of its IMU window.
+            for _ in 0..<40 {
+                if self?.stillTask == nil { break }
+                do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+            }
+            guard let self, self.phase == .building, !Task.isCancelled else { return }
+            self.stillTask?.cancel()
+            self.stillTask = nil
+            do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
+            guard self.phase == .building, !Task.isCancelled else { return }
+            self.recordedMotion = self.motionRecorder?.stop() ?? ScanMotion()
+            self.motionRecorder = nil
+            let n = self.currentKeyframes.filter { frame in
+                self.recordedMotion.windows(frame.timestamp, frame.exposure).values.allSatisfy { !$0.isEmpty }
+            }.count
+            let syncedStills = self.currentKeyframes.compactMap(\.still).filter { still in
+                self.recordedMotion.windows(still.timestamp, still.exposure).values.allSatisfy { !$0.isEmpty }
+            }.count
+            self.sensorStats = "IMU 对齐 · 静态 \(syncedStills)/\(self.stillCount) · RGB-D \(n)/\(self.currentKeyframes.count)"
+            self.session.stop(pauseARSession: false)
+        }
     }
 
     nonisolated func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
@@ -534,7 +705,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             samplerTask?.cancel()
             samplerTask = nil
             guard phase == .building || phase == .scanning else { return }
-            guard error == nil, phase == .building else {
+            guard error == nil, phase == .building, motionRecorder == nil else {
                 phase = .failed
                 interrupt(error?.localizedDescription ?? "扫描意外停止。")
                 return
@@ -562,10 +733,12 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         guard phase == .naming, let pending else { return }
         records.append(RoomRecord(capture: pending,
                                   name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  keyframes: currentKeyframes,
+                                  motion: recordedMotion, keyframes: currentKeyframes,
                                   points: currentPoints))
         currentKeyframes = []
         currentPoints = []
+        recordedMotion = ScanMotion()
+        sensorStats = ""
         captureStats = ""
         lastFrameTransform = nil
         self.pending = nil
@@ -574,7 +747,8 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
 
     func removeLast() {
         guard phase == .exportFailed, records.count > 1 else { return }
-        records.removeLast()
+        let removed = records.removeLast()
+        discardFiles(removed.keyframes)
         phase = .ready
     }
 
@@ -590,6 +764,8 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             do {
                 let result = try await RoomRecord.export(records, to: folder)
                 try Task.checkCancellation()
+                // Ownership of saved frame files moves to the local import queue.
+                records.removeAll()
                 phase = .closed
                 completion(result)
             } catch {
@@ -603,11 +779,13 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
 
     func interrupt(_ reason: String) {
         guard !interrupted, phase != .closed else { return }
+        let waitingForStill = phase == .building && motionRecorder != nil
         interrupted = true
+        cancelSensors()
         samplerTask?.cancel()
         samplerTask = nil
         if phase == .scanning || phase == .building {
-            let scanning = phase == .scanning
+            let scanning = phase == .scanning || waitingForStill
             phase = .failed
             task?.cancel()
             if scanning { session.stop() }
@@ -616,17 +794,25 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         guidance = reason
     }
 
+    private func discardFiles(_ frames: [KeyframeRecord]) {
+        for folder in Set(frames.map { $0.file.deletingLastPathComponent() }) {
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+
     func close() {
-        let scanning = phase == .scanning
+        let scanning = phase == .scanning || (phase == .building && motionRecorder != nil)
         phase = .closed
+        cancelSensors()
         samplerTask?.cancel()
         samplerTask = nil
         task?.cancel()
         session.delegate = nil
         if scanning { session.stop() }
         session.arSession.pause()
-        let unsavedFolders = Set(currentKeyframes.map { $0.file.deletingLastPathComponent() })
-        for folder in unsavedFolders { try? FileManager.default.removeItem(at: folder) }
+        discardFiles(currentKeyframes)
+        discardFiles(records.flatMap(\.keyframes))
+        records.removeAll()
         currentKeyframes = []
     }
 }
@@ -644,14 +830,46 @@ private struct RoomScanner: View {
     @Environment(\.scenePhase) private var scene
     @EnvironmentObject private var cancellation: CaptureCancellation
 
+    private func legend(_ color: Color, _ label: String) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(label)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             RoomCamera(view: scan.view).clipped()
+                .overlay {
+                    if scan.phase == .scanning, let mask = scan.mask {
+                        CoverageOverlay(mask: mask)
+                    }
+                }
+                .overlay(alignment: .top) {
+                    if scan.phase == .scanning {
+                        VStack(spacing: 5) {
+                            Text(scan.coverageHint).font(.subheadline.bold())
+                            HStack(spacing: 8) {
+                                legend(.red, "补拍")
+                                legend(.orange, "靠近")
+                                legend(.yellow, "横移")
+                                legend(.green, "完成")
+                                legend(.gray, "未知")
+                            }.font(.caption2)
+                        }
+                        .foregroundStyle(.white).padding(9)
+                        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(8).allowsHitTesting(false)
+                    }
+                }
             VStack(spacing: 10) {
                 if [.scanning, .building, .naming].contains(scan.phase) {
                     Text(scan.coverage.counts).font(.subheadline.monospacedDigit())
                     if !scan.captureStats.isEmpty {
                         Text(scan.captureStats).font(.caption.monospacedDigit()).foregroundStyle(.mint)
+                    }
+                    if !scan.sensorStats.isEmpty {
+                        Text(scan.sensorStats).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     if !scan.coverage.warning.isEmpty {
                         Text(scan.coverage.warning).font(.footnote).foregroundStyle(.orange).lineLimit(3)
@@ -661,6 +879,7 @@ private struct RoomScanner: View {
                 case .scanning:
                     Text(scan.guidance)
                     Button("结束本间扫描", action: scan.finishRoom).buttonStyle(.borderedProminent)
+                        .disabled(!scan.hasSavedFrame)
                 case .building:
                     ProgressView("正在生成房间轮廓…")
                 case .naming:
@@ -678,7 +897,7 @@ private struct RoomScanner: View {
                     if scan.interrupted {
                         Text("连续定位已结束。可导出已确认房间，或取消后重新扫描。").font(.footnote)
                     } else if scan.phase == .ready {
-                        Toggle("高清实景（原尺寸，最多 600 张）", isOn: $scan.highQuality)
+                        Toggle("高清实景（RGB-D + 自动静态拍照）", isOn: $scan.highQuality)
                         if !scan.records.isEmpty { Text("保持相机朝前，缓慢走到相邻房间后再开扫。") }
                     }
                     if !scan.records.isEmpty {

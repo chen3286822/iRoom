@@ -621,15 +621,16 @@ final class Household: ObservableObject {
             room.usdz = try await save(scan.usdz, "usdz")
             if let url = scan.structure { room.structure = try await save(url, "usdz") }
 
-            // 在 iPhone 端本地生成 3DGS 标准数据包（transforms.json + LiDAR points3d.ply + 高清防抖关键帧）
+            // 在 iPhone 端本地生成 RGB-D v2 采集包
             let bakeFolder = FileManager.default.temporaryDirectory
                 .appendingPathComponent("bake-" + UUID().uuidString)
             tempFolders.append(bakeFolder)
             let baseRoom = room
+            let motion = scan.motion
             let keyframes = scan.keyframes
             let points = scan.points
             let baked = await Task.detached(priority: .userInitiated) {
-                TextureBaker.bake(room: baseRoom, keyframes: keyframes, points: points, into: bakeFolder)
+                TextureBaker.bake(room: baseRoom, motion: motion, keyframes: keyframes, points: points, into: bakeFolder)
             }.value
 
             room.appearance = baked.appearance

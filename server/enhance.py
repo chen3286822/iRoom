@@ -141,10 +141,10 @@ def validate_appearance(value):
 
 
 def validate_frames_manifest(data):
-    """Validate optional frames.json keyframe manifest."""
-    require(isinstance(data, dict), "关键帧清单格式不正确")
+    """Read camera records from the v2 RGB-D manifest."""
+    require(isinstance(data, dict) and data.get("version") == 2, "关键帧清单格式不正确")
     frames = data.get("frames")
-    require(isinstance(frames, list) and len(frames) <= 200, "关键帧数量不正确")
+    require(isinstance(frames, list) and len(frames) <= 600, "关键帧数量不正确")
     valid = []
     for row in frames:
         if not isinstance(row, dict):
@@ -541,29 +541,20 @@ def enhance_room(room, store, consent=False):
     updated = json.loads(json.dumps(room))
     frames = []
     if updated.get("frames"):
+        import zipfile
         try:
-            raw = store.media(updated["frames"], "json").read_bytes()
-            frames = validate_frames_manifest(json.loads(raw))
-        except (ValueError, json.JSONDecodeError):
-            try:
-                import zipfile
-                with zipfile.ZipFile(store.media(updated["frames"], "zip")) as zf:
-                    if "frames.json" in zf.namelist():
-                        frames = validate_frames_manifest(json.loads(zf.read("frames.json")))
-            except Exception:
-                frames = []
+            with zipfile.ZipFile(store.media(updated["frames"], "zip")) as zf:
+                if zf.getinfo("capture.json").file_size <= 8 * 1024**2:
+                    frames = validate_frames_manifest(json.loads(zf.read("capture.json")))
+        except (ValueError, KeyError, OSError, zipfile.BadZipFile):
+            frames = []
 
     def load_photo(uid):
-        try:
-            return store.media(uid, "jpg").read_bytes()
-        except ValueError:
-            if updated.get("frames"):
-                import zipfile
-                with zipfile.ZipFile(store.media(updated["frames"], "zip")) as zf:
-                    name = f"{uid}.jpg"
-                    if name in zf.namelist():
-                        return zf.read(name)
-            raise
+        with zipfile.ZipFile(store.media(updated["frames"], "zip")) as zf:
+            name = f"images/{uid}.jpg"
+            if zf.getinfo(name).file_size > 48 * 1024**2:
+                raise ValueError("图片过大")
+            return zf.read(name)
 
     # 1. Surface PBR material & tint estimation (preserve client-baked appearance unless AI consent requested).
     existing_app = updated.get("appearance")

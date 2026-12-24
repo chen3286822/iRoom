@@ -15,6 +15,8 @@
             <key>public.filename-extension</key><array><string>iroomscan</string></array>
         </dict>
     </dict></array>
+    <key>NSMotionUsageDescription</key>
+    <string>扫描房间时记录陀螺仪和加速度，与照片对时，用于评估拍摄抖动。</string>
     <key>NSCameraUsageDescription</key>
     <string>使用摄像头扫描房间、绕拍重建家具和拍照录入库存。</string>
     <key>NSMicrophoneUsageDescription</key>

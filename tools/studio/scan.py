@@ -1,4 +1,4 @@
-"""iRoom Scan v1. A 48-byte little-endian envelope around the NAS capture."""
+"""iRoom Scan v2. A 48-byte little-endian envelope around the NAS capture."""
 import hashlib
 import os
 import struct
@@ -6,7 +6,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-MAGIC = b"IRSCAN\x01\n"
+MAGIC = b"IRSCAN\x02\n"
 HEADER = struct.Struct("<8sQ32s")
 LIMIT = 1024**3
 
@@ -36,7 +36,7 @@ def pack(source: Path, target: Path):
     if target.suffix.lower() != ".iroomscan" or not 0 < source.stat().st_size <= LIMIT:
         raise ValueError("请选择有效的采集包和 .iroomscan 输出文件。")
     with zipfile.ZipFile(source) as archive:
-        if not set(archive.namelist()).intersection({"frames.json", "transforms.json"}):
+        if archive.namelist()[:1] != ["capture.json"]:
             raise ValueError("缺少 iRoom 扫描数据。")
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         temp = Path(tmp) / "scan"
@@ -63,7 +63,7 @@ def unpack(source: Path, target: Path, check=lambda: None):
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="转换旧版 iRoom 采集包")
+    parser = argparse.ArgumentParser(description="封装 iRoom RGB-D v2 采集包")
     parser.add_argument("archive", type=Path)
     args = parser.parse_args()
     output = args.archive.with_suffix(".iroomscan")

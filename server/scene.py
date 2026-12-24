@@ -77,7 +77,7 @@ def validate_rooms(rooms, media, previous):
         identifier(room["group"])
         for field in ("usdz", "structure", "raw"):
             attachment(room, field, "json" if field == "raw" else "usdz")
-        any_attachment(room, "frames", ("zip", "json"))
+        any_attachment(room, "frames", ("zip",))
         any_attachment(room, "splat", ("splat", "ply"))
         attachment(room, "floorTexture", "jpg")
         if room.get("floorAO") is not None:

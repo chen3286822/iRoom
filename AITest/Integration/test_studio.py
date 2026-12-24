@@ -41,9 +41,9 @@ class Studio(unittest.TestCase):
         unpack(self.scan, target)
         self.assertEqual(target.read_bytes(), self.archive.read_bytes())
         good = self.scan.read_bytes()
-        self.assertEqual(good[:8], b"IRSCAN\x01\n")
+        self.assertEqual(good[:8], b"IRSCAN\x02\n")
         self.assertEqual(good[16:48], hashlib.sha256(good[48:]).digest())
-        for bad in [self.archive.read_bytes(), good[:-1], good[:6]+b"X"+good[7:],
+        for bad in [self.archive.read_bytes(), good[:-1], good[:6]+b"\x01"+good[7:], good[:6]+b"X"+good[7:],
                     good[:-1]+bytes([good[-1]^1])]:
             self.scan.write_bytes(bad)
             with self.assertRaises(ValueError):
@@ -135,20 +135,64 @@ class Studio(unittest.TestCase):
         with zipfile.ZipFile(self.archive) as z:
             files = {name: z.read(name) for name in z.namelist()}
         for key, value in [
-            ("file_path", "../photo.jpg"),
-            ("file_path", "images/missing.jpg"),
-            ("fl_x", float("nan")),
-            ("w", 200),
-            ("transform_matrix", [[1]]),
+            ("photo", "../photo.jpg"),
+            ("photo", "frame_0012"),
+            ("bias", float("nan")),
+            ("width", 200),
+            ("pose", [[1]]), ("depthWidth", 0), ("intrinsics", [0]*9),
         ]:
-            data = json.loads(files["transforms.json"])
+            data = json.loads(files["capture.json"])
             data["frames"][0][key] = value
             with zipfile.ZipFile(self.archive, "w") as z:
                 for name, original in files.items():
-                    z.writestr(name, json.dumps(data) if name == "transforms.json" else original)
+                    z.writestr(name, json.dumps(data) if name == "capture.json" else original)
             with self.assertRaises(ValueError):
                 convert_zip(self.archive, self.dest)
             self.assertFalse(self.dest.exists())
+
+    def test_rgbd_planes_pose_and_rejection(self):
+        import struct
+        with zipfile.ZipFile(self.archive) as z:
+            files = {name: z.read(name) for name in z.namelist()}
+
+        def write(payload):
+            with zipfile.ZipFile(self.archive, "w") as z:
+                for name, body in payload.items():
+                    z.writestr(name, body)
+
+        depth = "depth/frame_0000.bin"
+        files[depth] = struct.pack("<f", 1.25) * 768 + bytes([2]) * 768
+        for case in ("version", "missing", "truncated", "confidence", "duplicate time", "extra", "legacy"):
+            with self.subTest(case=case):
+                bad = files.copy()
+                data = json.loads(files["capture.json"])
+                if case == "version":
+                    data["version"] = 1
+                elif case == "missing":
+                    del bad[depth]
+                elif case == "truncated":
+                    bad[depth] = bad[depth][:-1]
+                elif case == "confidence":
+                    bad[depth] = bad[depth][:-1] + bytes([3])
+                elif case == "duplicate time":
+                    data["frames"][1]["timestamp"] = data["frames"][0]["timestamp"]
+                elif case == "extra":
+                    bad["depth/frame_0999.bin"] = bad[depth]
+                bad["capture.json"] = json.dumps(data)
+                if case == "legacy":
+                    bad = {"transforms.json": b"{}", "frames.json": b"{}"}
+                write(bad)
+                with self.assertRaises(ValueError):
+                    convert_zip(self.archive, self.dest)
+                self.assertFalse(self.dest.exists())
+        write(files)
+        converted = json.loads(convert_zip(self.archive, self.dest).read_bytes())
+        self.assertEqual((self.dest / depth).read_bytes(), files[depth])
+        self.assertEqual((self.dest / "capture.json").read_bytes(), files["capture.json"])
+        first = converted["frames"][0]
+        self.assertAlmostEqual(first["transform_matrix"][0][3], -0.33)
+        self.assertEqual(first["fl_x"], 240)
+        self.assertEqual(first["file_path"], "images/frame_0000.jpg")
 
     def test_cancel_and_storage(self):
         for cancel in (True, False):
