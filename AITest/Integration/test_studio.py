@@ -1,3 +1,4 @@
+import ctypes as c
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ from tools.studio.core import (
     gpu_slot,
 )
 from tools.studio.protocol import execute
+from tools.studio.scan import pack, unpack
 
 
 class Studio(unittest.TestCase):
@@ -30,7 +32,69 @@ class Studio(unittest.TestCase):
         self.root = Path(tmp.name)
         self.archive = self.root / "frames.zip"
         sample_zip(self.archive)
+        self.scan = self.root / "example.iroomscan"
+        pack(self.archive, self.scan)
         self.dest = self.root / "dataset"
+
+    def test_envelope(self):
+        target = self.root / "capture.zip"
+        unpack(self.scan, target)
+        self.assertEqual(target.read_bytes(), self.archive.read_bytes())
+        good = self.scan.read_bytes()
+        self.assertEqual(good[:8], b"IRSCAN\x01\n")
+        self.assertEqual(good[16:48], hashlib.sha256(good[48:]).digest())
+        for bad in [self.archive.read_bytes(), good[:-1], good[:6]+b"X"+good[7:],
+                    good[:-1]+bytes([good[-1]^1])]:
+            self.scan.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                unpack(self.scan, target)
+            self.assertEqual(target.read_bytes(), self.archive.read_bytes())
+        with self.assertRaises(ValueError):
+            unpack(self.archive, target)
+
+    def test_usb_transfer(self):
+        from tools.studio.usb import files, import_scan
+
+        name = "客厅.iroomscan"
+        items = (c.c_char_p * 5)(b"private.zip", b"../bad.iroomscan", name.encode(), b".", None)
+        content = self.scan.read_bytes()
+
+        class Phone:
+            def afc_read_directory(self, client, directory, out):
+                c.cast(out, c.POINTER(c.POINTER(c.c_char_p)))[0] = items
+                return 0
+
+            def afc_dictionary_free(self, items):
+                pass
+
+            def afc_file_open(self, client, path, mode, handle):
+                self.pos = 0
+                return 0
+
+            def afc_file_read(self, client, handle, block, length, out):
+                chunk = content[self.pos:self.pos+1024]
+                c.memmove(block, chunk, len(chunk))
+                self.pos += len(chunk)
+                out._obj.value = len(chunk)
+                return 0
+
+            def afc_file_close(self, client, handle):
+                self.closed = True
+
+        phone = Phone()
+        imports = self.root / "imports"
+        self.assertEqual(files(phone, None), {name: b"/Documents/" + name.encode()})
+        with self.assertRaises(ValueError):
+            import_scan(phone, None, "../bad.iroomscan", imports)
+        result = import_scan(phone, None, name, imports)
+        self.assertEqual(result.read_bytes(), content)
+        self.assertTrue(phone.closed)
+        content = content[:-1]
+        with self.assertRaises(ValueError):
+            import_scan(phone, None, name, imports)
+        with patch.object(phone, "afc_file_read", return_value=-1), self.assertRaises(OSError):
+            import_scan(phone, None, name, imports)
+        self.assertEqual(list(imports.iterdir()), [result])
 
     def test_extract_once(self):
         manifest = convert_zip(self.archive, self.dest)
@@ -88,7 +152,7 @@ class Studio(unittest.TestCase):
 
     def test_cancel_and_storage(self):
         for cancel in (True, False):
-            job = Job(Source(archive=self.archive), self.root, self.archive, 100)
+            job = Job(Source(archive=self.scan), self.root, self.archive, 100)
             if cancel:
                 job.stop.set()
             with patch("tools.studio.core.shutil.disk_usage") as usage:
@@ -113,7 +177,7 @@ class Studio(unittest.TestCase):
                 timer.start()
                 self.addCleanup(timer.cancel)
 
-        job = Job(Source(archive=self.archive), self.root, bundled_brush(), 30000, notify)
+        job = Job(Source(archive=self.scan), self.root, bundled_brush(), 30000, notify)
         with self.assertRaises(Cancelled):
             job.run()
         self.assertTrue((job.folder / "brush.log").exists())

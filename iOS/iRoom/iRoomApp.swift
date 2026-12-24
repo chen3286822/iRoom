@@ -96,6 +96,7 @@ struct HomeView: View {
     @AppStorage("showExampleWhenHasHome") private var showExampleWhenHasHome = false
     @AppStorage("hideExampleWhenEmpty") private var hideExampleWhenEmpty = false
     @State private var settings = false
+    @State private var exportingScan = false
     @State private var exampleFurniture: (room: Room, furniture: Furniture)?
     @State private var scanning = false
     @State private var searching = false
@@ -258,6 +259,8 @@ struct HomeView: View {
             .toolbar {
                 Menu {
                     Button("刷新数据", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                    Button("导出到电脑", systemImage: "externaldrive") { exportingScan = true }
+                        .disabled(isShowingExample || room?.frames == nil || uploading)
                     Button("扫描新房间", systemImage: "plus.viewfinder") { scanning = true }
                         .disabled(!house.pending.isEmpty || uploading)
                     Button("第一人称漫游", systemImage: "figure.walk") { walking = true }
@@ -313,6 +316,9 @@ struct HomeView: View {
                     roomID = hit.roomId
                     selected = hit.furnitureId
                 }
+            }
+            .sheet(isPresented: $exportingScan) {
+                if let room { ScanExportView(room: room) }
             }
             .sheet(isPresented: $settings) {
                 HomeSettingsSheet(

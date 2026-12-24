@@ -50,6 +50,23 @@ def brush(root):
     return folder
 
 
+def usb_libraries(cache):
+    archive = cache / "ios.zip"
+    if not archive.exists():
+        urllib.request.urlretrieve(
+            "https://api.nuget.org/v3-flatcontainer/imobiledevice-net/1.3.17/imobiledevice-net.1.3.17.nupkg",
+            archive)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != "c5e56223fb5be849f9f599b26898e459a985c9db90ecfe27121ed2eaa1e47b5b":
+        raise ValueError("USB library SHA-256 mismatch")
+    folder = cache / "usb"
+    folder.mkdir(exist_ok=True)
+    with zipfile.ZipFile(archive) as package:
+        for name in ("imobiledevice", "usbmuxd", "plist", "libssl-1_1-x64", "libcrypto-1_1-x64"):
+            path = folder / (name + ".dll")
+            path.write_bytes(package.read("runtimes/win-x64/native/" + path.name))
+    return folder
+
+
 def main():
     repo = Path(__file__).resolve().parents[2]
     app = repo / "artifacts/studio"
@@ -57,7 +74,7 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     assets = brush(cache)
     windows = sys.platform == "win32"
-    dist = app / "dist"
+    dist = app / "dist" / "0.3.0"
     output = dist / "iRoom Studio"
     build = app / "build"
     build.mkdir(exist_ok=True)
@@ -94,6 +111,8 @@ def main():
                 "--add-binary" if file.name.startswith("brush_app") else "--add-data",
                 f"{file}:brush-0.3.0",
             ]
+    if windows:
+        cmd += ["--add-data", f"{usb_libraries(cache)}:usb"]
     entry = "protocol.py" if windows else "desktop.py"
     subprocess.run(cmd + [str(repo / "tools/studio" / entry)], check=True, cwd=repo)
     if windows:
@@ -126,10 +145,12 @@ def main():
         license_file = next(p for p in pillow.files if str(p).endswith("/licenses/LICENSE"))
         shutil.copy(pillow.locate_file(license_file), output / "Pillow-LICENSE.txt")
         subprocess.run(
-            [sys.executable, "-m", "AITest.Integration.studio_sample", str(output / "sample.zip"), "--room"],
+            [sys.executable, "-m", "AITest.Integration.studio_sample", str(build / "sample.zip"), "--room"],
             cwd=repo,
             check=True,
         )
+        from tools.studio.scan import pack
+        pack(build / "sample.zip", output / "sample.iroomscan")
         shutil.make_archive(str(dist / "iRoom-Studio-Windows-x64"), "zip", output.parent, output.name)
 
 

@@ -185,6 +185,15 @@ final class Household: ObservableObject {
         if result.revision >= state?.revision ?? 0 { state = result }
     }
 
+    func exportScan(_ room: Room) async throws -> URL {
+        guard let id = room.frames, let service else { throw Notice("未找到高清采集包") }
+        let url = try await service.download(id, ext: "zip")
+        defer { try? FileManager.default.removeItem(at: url) }
+        return try await Task.detached(priority: .utility) {
+            try ScanExport.write(url, name: room.name)
+        }.value
+    }
+
     func syncScan() async throws {
         guard let service, let state, !pending.isEmpty else { return }
         var media: [URL: String] = [:]

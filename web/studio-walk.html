@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'">
+<title>实景漫游</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;overflow:hidden;background:#11181e;color:white;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif;user-select:none}
+canvas{width:100vw;height:100vh;display:block;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+nav,#hint,#state{position:fixed;background:#102125cf;border:1px solid #fff3;border-radius:15px;backdrop-filter:blur(18px);padding:8px;display:flex;gap:4px}
+nav{right:20px;top:20px;align-items:center}
+#state,#hint{left:50%;transform:translateX(-50%);padding:12px 18px;text-align:center}
+#state{top:45%}#hint{bottom:18px;white-space:nowrap;pointer-events:none}
+button{border:0;color:inherit;font:inherit;border-radius:9px;padding:9px 13px;background:transparent;cursor:pointer;touch-action:none}
+button:hover,button:active{background:#ffffff32}
+#pad{left:20px;bottom:20px;top:auto;right:auto;display:grid;grid-template-columns:repeat(3,40px)}
+#pad button{background:#ffffff14;font-size:18px;padding:7px 0}
+#pad button:active{background:#00a896}
+#pad button:first-child{grid-column:2}#pad button:nth-child(2){grid-column:1}
+#state[hidden]{display:none}
+@media(max-width:850px){#hint{display:none}}
+</style>
+<canvas aria-label="房间实景"></canvas>
+<div id="state" role="status">正在载入实景…</div>
+<nav><button id="reset">回到起点</button><button id="full">全屏</button><button id="exit">退出漫游</button></nav>
+<nav id="pad" aria-label="移动"><button data-key="KeyW" aria-label="前进">↑</button><button data-key="KeyA" aria-label="左移">←</button><button data-key="KeyS" aria-label="后退">↓</button><button data-key="KeyD" aria-label="右移">→</button></nav>
+<div id="hint">拖动环视　W A S D 移动　Q / E 升降　R 复位</div>
+<script type="module" src="studio-walk.js"></script>
+</html>

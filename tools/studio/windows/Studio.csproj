@@ -9,9 +9,11 @@
     <ApplicationIcon>$(StudioIcon)</ApplicationIcon>
     <ApplicationManifest>studio.manifest</ApplicationManifest>
     <PlatformTarget>x64</PlatformTarget>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3650.58" GeneratePathProperty="true"/>
+    <None Include="$(PkgMicrosoft_Web_WebView2)/LICENSE.txt;$(PkgMicrosoft_Web_WebView2)/NOTICE.txt" Link="WebView2-%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
     <Reference Include="System.Web"/><Reference Include="System.Web.Extensions"/>
     <Resource Include="../../../iOS/iRoom/Assets.xcassets/AppIcon.appiconset/AppIcon.png" Link="AppIcon.png"/>
   </ItemGroup>

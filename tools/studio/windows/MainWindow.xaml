@@ -1,6 +1,6 @@
 <Window x:Class="Studio.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Studio"
- Title="iRoom Studio" Width="884" Height="716" MinWidth="640" MinHeight="510" WindowStartupLocation="CenterScreen"
+ Title="iRoom Studio" Width="1000" Height="824" MinWidth="640" MinHeight="510" WindowStartupLocation="CenterScreen"
  FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14" Background="#F6F8F9" Foreground="#182E34"
  UseLayoutRounding="True" TextOptions.TextFormattingMode="Display" AllowDrop="True" DragOver="Drag" Drop="Dropped" Closing="ClosingWindow">
  <Window.Resources>
@@ -64,7 +64,7 @@
   </Style>
  </Window.Resources>
  <Grid x:Name="Page" Background="#F6F8F9">
-  <Grid.RowDefinitions><RowDefinition Height="64"/><RowDefinition/></Grid.RowDefinitions>
+  <Grid.RowDefinitions><RowDefinition Height="64"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <Border Background="White" BorderThickness="0,0,0,1" BorderBrush="#E5E9EB" Padding="26,0">
    <DockPanel>
     <Image Source="AppIcon.png" Width="32" Height="32" RenderOptions.BitmapScalingMode="HighQuality">
@@ -85,8 +85,8 @@
     <Border x:Name="Sources" Width="430" Background="#E6EBED" CornerRadius="11" Padding="3" Margin="0,0,0,18">
      <UniformGrid Columns="3">
       <RadioButton x:Name="FileTab" GroupName="Source" Content="本地文件" Click="Switch"/>
-      <RadioButton x:Name="NasTab" GroupName="Source" Content="NAS 或电脑" Click="Switch"/>
-      <RadioButton x:Name="PhoneTab" GroupName="Source" Content="连接 iPhone" Click="Switch"/>
+      <RadioButton x:Name="NasTab" GroupName="Source" Content="云端" Click="Switch"/>
+      <RadioButton x:Name="PhoneTab" GroupName="Source" Content="连接iPhone" Click="Switch"/>
      </UniformGrid>
     </Border>
     <Border Grid.Row="1" x:Name="Card" CornerRadius="22" BorderThickness="1" BorderBrush="#E0E7E8" Background="White" MinHeight="450" Padding="32,22">
@@ -97,7 +97,7 @@
         <Viewbox><local:RoomArt Width="342" Height="252"/></Viewbox>
        </Grid>
        <TextBlock Style="{StaticResource Title}" Text="重建房间实景"/>
-       <TextBlock Style="{StaticResource Note}" Text="拖入房间扫描文件（ZIP），或从电脑中选择。"/>
+       <TextBlock Style="{StaticResource Note}" Text="拖入房间扫描文件（.iroomscan），或从电脑中选择。"/>
        <Button Style="{StaticResource Primary}" Content="选择扫描文件" Click="Choose"/>
        <Button Content="用示例试一试" HorizontalAlignment="Center" Click="Sample"/>
       </StackPanel>
@@ -121,8 +121,11 @@
       <StackPanel x:Name="Phone">
        <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="54" Foreground="{StaticResource Accent}" Text="&#xE8EA;" Margin="0,0,0,22"/>
        <TextBlock Style="{StaticResource Title}" Text="从 iPhone 同步扫描"/>
-       <TextBlock Style="{StaticResource Note}" Text="让手机和电脑连接同一个可信 Wi-Fi。&#10;开启共享后，在 iPhone 的 iRoom 中选择「连接电脑或 NAS」。"/>
-       <Button Style="{StaticResource Primary}" Content="开启局域网共享" Click="Share"/>
+       <TextBlock Style="{StaticResource Note}" Text="用数据线连接并信任电脑。在手机的 iRoom 里选择房间，&#10;点右上角菜单中的「导出到电脑」，再点「导出扫描副本」。"/>
+       <Button Style="{StaticResource Primary}" Content="读取手机扫描" Click="ReadUsb"/>
+       <StackPanel x:Name="UsbFiles"/>
+       <TextBlock Style="{StaticResource Note}" Text="也可以在同一 Wi-Fi 下同步"/>
+       <Button Content="开启局域网共享" Click="Share" HorizontalAlignment="Center"/>
       </StackPanel>
       <StackPanel x:Name="Rooms">
        <TextBlock x:Name="RoomTitle" Style="{StaticResource Title}"/>
@@ -153,8 +156,6 @@
          </StackPanel>
         </StackPanel>
        </Border>
-       <Button Style="{StaticResource Primary}" Click="Train" Content="开始重建"/>
-       <StackPanel HorizontalAlignment="Center" Orientation="Horizontal"><Button Content="重新选择" Click="Back"/><Button x:Name="Restore" Content="载入已有结果" Click="Reopen"/></StackPanel>
       </StackPanel>
       <StackPanel x:Name="Working">
        <TextBlock x:Name="Stage" Style="{StaticResource Title}"/>
@@ -170,7 +171,8 @@
         <local:CloudView x:Name="Cloud" Width="450" Stretch="Uniform"/>
        </Border>
        <TextBlock x:Name="Hint" Style="{StaticResource Note}" FontSize="12"/>
-       <Button x:Name="Publish" Style="{StaticResource Primary}" Content="发布到房间" Click="Confirm"/>
+       <Button Style="{StaticResource Primary}" Click="Walk" Content="进入漫游"/>
+       <Button x:Name="Publish" HorizontalAlignment="Center" Content="发布到房间" Click="Confirm"/>
        <Button x:Name="Output" HorizontalAlignment="Center" Content="查看本机文件" Click="Open"/>
        <Button HorizontalAlignment="Center" Content="返回" Click="Back"/>
       </StackPanel>
@@ -184,5 +186,11 @@
     </Border>
    </Grid>
   </ScrollViewer>
+  <Border Grid.Row="2" x:Name="Actions" Background="White" Padding="12,12,12,7" BorderBrush="#E0E7E8" BorderThickness="0,1,0,0">
+   <StackPanel>
+       <Button Style="{StaticResource Primary}" x:Name="StartButton" Click="Train" Content="开始重建" Margin="0,0,0,2"/>
+       <StackPanel HorizontalAlignment="Center" Orientation="Horizontal"><Button Content="重新选择" Click="Back"/><Button x:Name="Restore" Content="载入已有结果" Click="Reopen"/></StackPanel>
+   </StackPanel>
+  </Border>
  </Grid>
 </Window>
