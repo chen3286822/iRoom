@@ -132,6 +132,25 @@ class Quality(unittest.TestCase):
                         self.assertEqual(dest.read_bytes(), b"old")
                     self.assertEqual(list(dest.parent.iterdir()), [dest])
 
+    def test_publish_round_trip_with_private_server(self):
+        from AITest.Integration.test_workflow import running, sample
+        from server.__main__ import create_server
+        from tools.splat.worker import Client, target, upload_ply_and_attach
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            expected = fixture(folder, 3)
+            server = create_server(("127.0.0.1", 0), folder / "data", "testOnly")
+            server.store.update("rooms", dict(revision=0, rooms=[sample()]))
+            with running(server) as url:
+                client = Client(url, "testOnly")
+                baseline = target(client.state(), "study")
+                upload_ply_and_attach(client, "study", folder / "test.ply", 0, "irgs2", baseline)
+                revision, _, media = target(client.state(), "study")
+                self.assertEqual(revision, baseline[0] + 1)
+                client.download(media, folder / "received.splat")
+                self.assertEqual((folder / "received.splat").read_bytes(), expected)
+
     def test_webgl(self):
         try:
             from playwright.sync_api import sync_playwright
