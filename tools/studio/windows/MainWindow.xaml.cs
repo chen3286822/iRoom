@@ -45,15 +45,19 @@ namespace Studio
             current=local;
             timer.Tick += (_,__) => UpdateTime();
             Quality.SelectionChanged += (_,__) => { if (Quality.SelectedIndex>=0) {current.Quality=Quality.SelectedIndex; UpdateSpecs();} };
-            SizeChanged+=(_,__)=>{
+            SizeChanged+=(_,__)=>Adjust();
+            Loaded += Start;
+            ShowPane(Import);
+        }
+        void Adjust()
+        {
+                if(visible==Ready) return;
                 double available=Page.ActualHeight-64;
                 double margin=Math.Max(12,Math.Min(62,(available-510)/2));
                 ContentArea.Margin=new Thickness(32,margin,32,margin);
                 Card.MinHeight=Math.Min(450,Math.Max(320,available-60-2*margin));
                 Art.Height=Math.Min(214,Math.Max(90,available-318));
-            };
-            Loaded += Start;
-            ShowPane(Import);
+
         }
 
         async void Start(object sender,RoutedEventArgs args)
@@ -67,11 +71,12 @@ namespace Studio
                         await Run(false);
                         await PreviewTask;
                         if (visible!=Result || Cloud.Source==null) throw new Exception(Error.Text);
-                        if (a.Length==4) {Directory.CreateDirectory(a[3]); Snapshot(a[3],"result");}
+                        if (a.Length==4) {Directory.CreateDirectory(a[3]); Snapshot(a[3],"result");await new WalkWindow(current.Folder,true).Check(Path.Combine(a[3],"walk.png"));}
                     }
                     Application.Current.Shutdown(0);
                 } catch (Exception ex) {
                     Trace.WriteLine(ex);
+                    if (a.Length==4) File.WriteAllText(Path.Combine(a[3],"failure.txt"),ex.ToString());
                     Application.Current.Shutdown(1);
                 }
                 return;
@@ -104,6 +109,9 @@ namespace Studio
         void ShowPane(StackPanel pane)
         {
             visible=pane;
+            Actions.Visibility=When(pane==Ready);
+            if(pane==Ready) {Card.MinHeight=320;ContentArea.Margin=new Thickness(32,16,32,12);}
+            else Adjust();
             foreach(var p in new[]{Import,Connect,Phone,Rooms,Ready,Working,Result,Recent})
                 p.Visibility=When(p==pane);
             Sources.Visibility=When(pane!=Working && pane!=Recent);
@@ -144,7 +152,7 @@ namespace Studio
         void ToShare(object sender,RoutedEventArgs e) { PhoneTab.IsChecked=true; Switch(sender,e); }
         void Choose(object sender,RoutedEventArgs e)
         {
-            var dialog=new OpenFileDialog{Filter="iRoom 扫描文件 (*.zip)|*.zip",Title="选择房间扫描文件"};
+            var dialog=new OpenFileDialog{Filter="iRoom 扫描文件 (*.iroomscan)|*.iroomscan",Title="选择房间扫描文件"};
             if(dialog.ShowDialog(this)==true) Pick(dialog.FileName,false);
         }
         void Drag(object sender,DragEventArgs e)
@@ -157,13 +165,24 @@ namespace Studio
             if(busy || previous!=null) return;
             var files=e.Data.GetData(DataFormats.FileDrop) as string[];
             if(files?.Length==1) Pick(files[0],false);
-            else Problem("请一次选择一个 ZIP 扫描文件。");
+            else Problem("请一次选择一个 .iroomscan 扫描文件。");
         }
-        void Sample(object sender,RoutedEventArgs e) => Pick(Path.Combine(AppRoot,"sample.zip"),true);
+        void Sample(object sender,RoutedEventArgs e) => Pick(Path.Combine(AppRoot,"sample.iroomscan"),true);
         void Pick(string path,bool sample)
         {
-            if(!File.Exists(path) || !path.EndsWith(".zip",StringComparison.OrdinalIgnoreCase)) {
-                Problem("请选择有效的 ZIP 扫描文件。"); return;
+            if(!File.Exists(path) || !path.EndsWith(".iroomscan",StringComparison.OrdinalIgnoreCase)) {
+                Problem("请选择有效的 .iroomscan 扫描文件。"); return;
+            }
+            try {
+                using var stream=File.OpenRead(path);
+                using var reader=new BinaryReader(stream);
+                if(stream.Length<=48 || stream.Length>1073741872L ||
+                    !reader.ReadBytes(8).SequenceEqual(new byte[]{73,82,83,67,65,78,1,10}) ||
+                    reader.ReadInt64()!=stream.Length-48) {
+                    Problem("扫描文件不完整或格式不正确，请从 iRoom 重新导出。");return;
+                }
+            } catch(Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+                Problem("无法打开扫描文件，请确认文件已下载并允许读取。");return;
             }
             FileTab.IsChecked=true;
             current=local=new Selection{Archive=path,Name=sample?"示例扫描":Path.GetFileName(path),Quality=sample?0:3};
@@ -208,6 +227,35 @@ namespace Studio
             nas.Host=Address.Text.Trim().TrimEnd('/');
             nas.Token=Code.Password;
             await LoadRooms();
+        }
+        async void ReadUsb(object sender,RoutedEventArgs e)
+        {
+            UsbFiles.Children.Clear();
+            Begin("正在读取 iPhone");
+            try {
+                using var engine=new Engine(new {action="usb-list"});
+                var r=await engine.Read() ?? throw new IOException("未能读取手机，请检查 Apple 设备驱动。");
+                foreach(string name in (System.Collections.IEnumerable)r["files"]) {
+                    var row=Row(name,"导入  ›");
+                    row.Click+=async (_,__)=>await ImportUsb(name);
+                    UsbFiles.Children.Add(row);
+                }
+                ShowPane(Phone);
+                if(UsbFiles.Children.Count==0) Problem("未找到扫描副本，请先在手机上导出。");
+            } catch(Exception ex) { ShowPane(Phone); Problem(ex.Message); }
+            finally { End(); }
+        }
+        async Task ImportUsb(string name)
+        {
+            Begin("正在复制扫描，请保持数据线连接");
+            try {
+                using var engine=new Engine(new {action="usb-import",name});
+                var r=await engine.Read() ?? throw new IOException("导入未完成，请检查数据线。");
+                ShowPane(Phone);
+                Pick((string)r["path"],false);
+                if(visible==Ready) {current.Name=name;Review();}
+            } catch(Exception ex) { ShowPane(Phone);Problem(ex.Message); }
+            finally { End(); }
         }
         async void Share(object sender,RoutedEventArgs e)
         {
@@ -349,7 +397,7 @@ namespace Studio
             Done.Text=published?"已发布到「"+current.Name+"」":"重建完成";
             Summary.Text=published?"在 iPhone 上刷新家庭数据即可查看。":current.Name+"   ·   已保存到这台电脑";
             Publish.Visibility=When(!published && current!=local);
-            Output.Style=current==local || published ? (Style)FindResource("Primary") : (Style)FindResource(typeof(Button));
+
             ShowPane(Result);
             PreviewTask=Preview(current.Folder);
         }
@@ -383,6 +431,11 @@ namespace Studio
             }
             if(JobList.Children.Count==0) JobList.Children.Add(new TextBlock{Text="还没有重建记录",Margin=new Thickness(0,40,0,40)});
             ShowPane(Recent);
+        }
+        void Walk(object sender,RoutedEventArgs e)
+        {
+            var viewer=new WalkWindow(current.Folder){Owner=this};
+            viewer.ShowDialog();
         }
         void Open(object sender,RoutedEventArgs e) => OpenFolder(visible==Recent?Runs:current.Folder);
         void OpenFolder(string path)

@@ -583,6 +583,24 @@ final class Household: ObservableObject {
         try commit(next)
     }
 
+    func exportScan(_ room: Room) async throws -> URL {
+        guard !busy else { throw Notice("正在同步，请稍后重试") }
+        guard let id = room.frames else { throw Notice("未找到高清采集包") }
+        busy = true
+        defer { busy = false }
+        // A synced room carries a server ID, but its original may still be on this phone.
+        let original = disk.uploads.first { $0.value == id }?.key
+        let url: URL
+        if let original, let file = try? await attachment(original, ext: "zip") {
+            url = file
+        } else {
+            url = try await attachment(id, ext: "zip")
+        }
+        return try await Task.detached(priority: .utility) {
+            try ScanExport.write(url, name: room.name)
+        }.value
+    }
+
     func syncScan() async throws {
         guard !busy, !pending.isEmpty else { throw Notice("正在同步，请稍后重试保存") }
         busy = true

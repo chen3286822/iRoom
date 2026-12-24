@@ -14,6 +14,15 @@ from tools.studio.core import Cancelled, Client, Job, LocalServer, Source, bundl
 
 def execute(request, emit, watch=False):
     action = request["action"]
+    if action in ("usb-list", "usb-import"):
+        from tools.studio.usb import documents, files, import_scan
+        with documents() as (lib, afc):
+            if action == "usb-list":
+                emit({"stage": "usb", "files": sorted(files(lib, afc))})
+            else:
+                path = import_scan(lib, afc, request["name"], data_dir() / "imports")
+                emit({"stage": "imported", "path": str(path)})
+        return
     if action == "share" and watch:
         server = LocalServer(data_dir() / "home", share=True)
         try:

@@ -2,6 +2,19 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+    <key>UTExportedTypeDeclarations</key>
+    <array><dict>
+        <key>UTTypeIdentifier</key><string>local.iroom.scan</string>
+        <key>UTTypeDescription</key><string>iRoom Scan</string>
+        <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+        <key>UTTypeTagSpecification</key><dict>
+            <key>public.filename-extension</key><array><string>iroomscan</string></array>
+        </dict>
+    </dict></array>
     <key>NSCameraUsageDescription</key>
     <string>使用摄像头扫描房间、绕拍重建家具和拍照录入库存。</string>
     <key>NSMicrophoneUsageDescription</key>

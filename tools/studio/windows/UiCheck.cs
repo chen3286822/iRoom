@@ -23,6 +23,11 @@ namespace Studio
             Height=MinHeight;
             Page.Measure(new Size(620,465));
             Page.Arrange(new Rect(0,0,620,465));
+            Details(null,null);
+            Page.UpdateLayout();
+            if(!StartButton.IsVisible || StartButton.TranslatePoint(new Point(0,StartButton.ActualHeight),Page).Y>Page.ActualHeight)
+                throw new Exception("Start action outside the window");
+            Save("compact-options");
             Back(null,null);
             Page.UpdateLayout();
             if(Scroll.ScrollableWidth>0 || Sources.ActualWidth<425) throw new Exception("Narrow window");
@@ -66,6 +71,7 @@ namespace Studio
             Sample(null,null);
             if(Steps!=100 || visible!=Ready) throw new Exception("Sample selection");
             Snapshot("review");
+            Details(null,null); Snapshot("options");
             Select(NasTab,Connect);
             Select(FileTab,Ready);
             if(Steps!=100) throw new Exception("Quality lost");

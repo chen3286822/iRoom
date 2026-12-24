@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from tools.studio.scan import unpack
 from tools.splat.ply_to_splat import convert_ply_to_splat
 from tools.splat.prepare_from_zip import check_training_input, convert_zip
 from tools.splat.worker import Client, publish_model, target, validate_model
@@ -206,10 +207,10 @@ class Job:
 
             self.info["capture_sha256"] = src.client.download(src.baseline[1], archive, progress)
         else:
-            if not src.archive or src.archive.stat().st_size > 1024**3:
-                raise ValueError("请选择不超过 1 GiB 的采集包")
+            if not src.archive:
+                raise ValueError("请选择扫描文件")
             self.event("copy")
-            shutil.copyfile(src.archive, archive)
+            unpack(src.archive, archive, self.check)
         self.check()
         self.event("prepare")
         dataset = self.folder / "dataset"

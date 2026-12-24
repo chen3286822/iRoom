@@ -70,7 +70,7 @@ class Desktop:
         self.steps = tk.StringVar(value="30000")
         self.address = tk.StringVar(value="http://")
         self.token = tk.StringVar()
-        self.message = tk.StringVar(value="选择 iPhone 导出的 frames.zip，或连接家庭服务。")
+        self.message = tk.StringVar(value="选择 iPhone 导出的 .iroomscan，或连接家庭服务。")
         self.progress = tk.StringVar()
         self.local = tk.StringVar(value="局域网共享默认关闭。开启后可从手机配对并同步扫描。")
         self.font = "Microsoft YaHei UI" if os.name == "nt" else "PingFang SC"
@@ -98,10 +98,10 @@ class Desktop:
         tabs = self.tabs = ttk.Notebook(root)
         tabs.pack(fill="x", padx=24, pady=(19, 0))
         file, nas, local = [ttk.Frame(tabs, padding=16) for _ in range(3)]
-        for pane, name in zip((file, nas, local), ("本地采集包", "已有 NAS / Mac", "本机家庭服务")):
+        for pane, name in zip((file, nas, local), ("本地文件", "云端", "连接iPhone")):
             tabs.add(pane, text=name)
         self.path = tk.StringVar(value="尚未选择采集包")
-        ttk.Button(file, text="选择 frames.zip", command=self.choose).pack(side="left")
+        ttk.Button(file, text="选择 .iroomscan", command=self.choose).pack(side="left")
         ttk.Label(file, textvariable=self.path, wraplength=450).pack(side="left", padx=15)
         row = self.connection = ttk.Frame(nas)
         row.pack(fill="x")
@@ -182,7 +182,7 @@ class Desktop:
     def choose(self):
         if self.busy:
             return
-        name = filedialog.askopenfilename(filetypes=[("iRoom 采集包", "*.zip")])
+        name = filedialog.askopenfilename(filetypes=[("iRoom 采集包", "*.iroomscan")])
         if name:
             self.detach()
             self.archive = Path(name)
@@ -393,7 +393,7 @@ class Desktop:
 
 def main():
     if os.name == "nt" and not getattr(sys, "frozen", False):
-        app = Path(__file__).resolve().parents[2] / "artifacts/studio/dist/iRoom Studio/iRoom Studio.exe"
+        app = Path(__file__).resolve().parents[2] / "artifacts/studio/dist/0.3.0/iRoom Studio/iRoom Studio.exe"
         if not app.exists():
             raise SystemExit("请先运行 python -m tools.studio.build")
         raise SystemExit(subprocess.call([str(app), *sys.argv[1:]]))
