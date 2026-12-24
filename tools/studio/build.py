@@ -10,7 +10,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from tools.studio.core import data_dir
 
 ASSETS = {
     "win32": (
@@ -52,10 +51,14 @@ def brush(root):
 
 
 def main():
-    app = data_dir()
-    app.mkdir(parents=True, exist_ok=True)
-    assets = brush(app)
     repo = Path(__file__).resolve().parents[2]
+    app = repo / "artifacts/studio"
+    cache = app / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    assets = brush(cache)
+    windows = sys.platform == "win32"
+    dist = app / "dist"
+    output = dist / "iRoom Studio"
     build = app / "build"
     build.mkdir(exist_ok=True)
     cmd = [
@@ -63,15 +66,15 @@ def main():
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--windowed",
+        "--console" if windows else "--windowed",
         "--onedir",
         "--noupx",
         "--name",
-        "iRoom Studio",
+        "StudioCore" if windows else "iRoom Studio",
         "--paths",
         str(repo),
         "--distpath",
-        str(app / "dist"),
+        str(output if windows else dist),
         "--specpath",
         str(build),
         "--workpath",
@@ -91,17 +94,43 @@ def main():
                 "--add-binary" if file.name.startswith("brush_app") else "--add-data",
                 f"{file}:brush-0.3.0",
             ]
-    subprocess.run(cmd + [str(repo / "tools/studio/desktop.py")], check=True, cwd=repo)
-    if sys.platform == "win32":
-        output = app / "dist" / "iRoom Studio"
+    entry = "protocol.py" if windows else "desktop.py"
+    subprocess.run(cmd + [str(repo / "tools/studio" / entry)], check=True, cwd=repo)
+    if windows:
+        icon = build / "iRoom.ico"
+        from PIL import Image
+
+        with Image.open(repo / "iOS/iRoom/Assets.xcassets/AppIcon.appiconset/AppIcon.png") as image:
+            image.save(icon, format="ICO", sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)])
+        subprocess.run(
+            [
+                "dotnet",
+                "build",
+                "tools/studio/windows/Studio.csproj",
+                "-c",
+                "Release",
+                "-o",
+                str(output),
+                "-p:NuGetAudit=false",
+                "-p:DebugType=None",
+                f"-p:StudioIcon={icon}",
+                "--artifacts-path",
+                str(build / "dotnet"),
+            ],
+            cwd=repo,
+            check=True,
+        )
         shutil.copy(repo / "tools/studio/README.md", output)
         shutil.copy(Path(sys.base_prefix) / "LICENSE.txt", output / "Python-LICENSE.txt")
         pillow = distribution("pillow")
         license_file = next(p for p in pillow.files if str(p).endswith("/licenses/LICENSE"))
         shutil.copy(pillow.locate_file(license_file), output / "Pillow-LICENSE.txt")
-        subprocess.run([sys.executable, "-m", "AITest.Integration.studio_sample", str(output / "sample.zip")],
-                       cwd=repo, check=True)
-        shutil.make_archive(str(app / "iRoom-Studio-Windows-x64"), "zip", output.parent, output.name)
+        subprocess.run(
+            [sys.executable, "-m", "AITest.Integration.studio_sample", str(output / "sample.zip"), "--room"],
+            cwd=repo,
+            check=True,
+        )
+        shutil.make_archive(str(dist / "iRoom-Studio-Windows-x64"), "zip", output.parent, output.name)
 
 
 if __name__ == "__main__":

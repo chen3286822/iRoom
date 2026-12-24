@@ -27,7 +27,7 @@ def data_dir():
 
 def bundled_brush():
     name = "brush_app.exe" if os.name == "nt" else "brush_app"
-    root = Path(getattr(sys, "_MEIPASS", data_dir()))
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2] / "artifacts/studio/cache"))
     return root / "brush-0.3.0" / name
 
 
@@ -97,13 +97,19 @@ class Source:
     client: Client | None = None
     room: str = ""
     baseline: tuple | None = None
+    name: str = ""
 
     @classmethod
     def selected(cls, client, state, room):
         baseline = target(state, room)
         if not baseline[1]:
             raise ValueError("该房间没有高清采集包")
-        return cls(client=client, room=room, baseline=baseline)
+        return cls(
+            client=client,
+            room=room,
+            baseline=baseline,
+            name=next(r["name"] for r in state["rooms"] if r["id"] == room),
+        )
 
 
 class Cancelled(Exception):
@@ -124,6 +130,7 @@ class Job:
         self.info = {
             "steps": steps,
             "room": source.room,
+            "name": source.archive.name if source.archive else source.name,
             "baseline": source.baseline,
             "server": source.client.base if source.client else None,
             "seed": 42,
