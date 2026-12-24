@@ -1,8 +1,8 @@
-"""Automated Mac Apple Silicon 3DGS training worker for iRoom.
+"""Automated desktop 3DGS training worker for iRoom.
 
 Watches an iRoom NAS/Mac server for rooms that have a `frames.zip` capture
 package but no trained `room.splat` yet, trains them using `brush_app` on
-Metal GPU, converts the output `.ply` to an IRGS file (32 or 128 B/splat),
+the local GPU, converts the output `.ply` to an IRGS file (32 or 128 B/splat),
 uploads it to `/api/media?ext=splat`, and attaches it via `POST /api/splat`.
 
 Examples:
@@ -16,6 +16,7 @@ Examples:
 """
 
 import argparse
+import sys
 from contextlib import nullcontext
 import json
 import hashlib
@@ -24,16 +25,23 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlsplit
 from pathlib import Path
 
+from server.ai import NoRedirect
 from .ply_to_splat import convert_ply_to_splat
-from .prepare_from_zip import convert_zip
+from .prepare_from_zip import convert_zip, check_training_input
 
 
 class Client:
     def __init__(self, base_url: str, code: str):
+        url = urlsplit(base_url)
+        if (url.scheme not in ("https", "http") or not url.hostname or url.username is not None
+                or url.path not in ("", "/") or url.query or url.fragment or not code):
+            raise ValueError("请填写服务根地址和配对码")
         self.base = base_url.rstrip("/") + "/api"
         self.code = code
+        self.open = urllib.request.build_opener(NoRedirect()).open
 
     def _headers(self, extra=None):
         h = {"Authorization": f"Bearer {self.code}"}
@@ -43,12 +51,12 @@ class Client:
 
     def state(self):
         req = urllib.request.Request(f"{self.base}/state", headers=self._headers())
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with self.open(req, timeout=30) as r:
             return json.loads(r.read().decode("utf-8"))
 
-    def download(self, media_id: str, dest: Path):
+    def download(self, media_id: str, dest: Path, progress=None):
         req = urllib.request.Request(f"{self.base}/media/{media_id}", headers=self._headers())
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with self.open(req, timeout=180) as r:
             size = int(r.headers.get("Content-Length", -1))
             if r.status != 200 or not 0 < size <= 1024**3:
                 raise ValueError("Invalid media response or length")
@@ -59,6 +67,8 @@ class Client:
                     for block in iter(lambda: r.read(1024**2), b""):
                         stream.write(block)
                         digest.update(block)
+                        if progress:
+                            progress(stream.tell(), size)
                     if stream.tell() != size or digest.hexdigest() != r.headers.get("X-Content-SHA256"):
                         raise ValueError("Incomplete media or missing/incorrect server SHA-256")
                     stream.close()
@@ -75,7 +85,7 @@ class Client:
                 headers=self._headers({"Content-Length": str(path.stat().st_size)}),
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=300) as r:
+            with self.open(req, timeout=300) as r:
                 return json.loads(r.read().decode("utf-8"))["id"]
 
     def attach_splat(self, room_id: str, splat_id: str, revision: int):
@@ -86,7 +96,7 @@ class Client:
             headers=self._headers({"Content-Type": "application/json"}),
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with self.open(req, timeout=30) as r:
             return json.loads(r.read().decode("utf-8"))
 
 
@@ -134,7 +144,8 @@ def train_and_attach(client: Client, brush: Path, room: dict, steps: int, max_sp
         out_dir = tmp / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
         client.download(frames_id, zip_path)
-        convert_zip(zip_path, dataset_dir)
+        manifest = convert_zip(zip_path, dataset_dir)
+        check_training_input(json.loads(manifest.read_text(encoding="utf8")))
         if refine_poses:
             from .refine import refine
             refined = tmp / "refined"
@@ -172,16 +183,22 @@ def upload_ply_and_attach(client: Client, room_id: str, ply_path: Path, max_spla
         src_n, out_n = convert_ply_to_splat(ply_path, splat_path, max_splats=max_splats, format_mode=format_mode)
         print(f"[worker] Packed {src_n} -> {out_n} splats ({splat_path.stat().st_size / 1e6:.1f} MB)")
         expected = validate_model(splat_path, out_n, format_mode)
+        publish_model(client, room_id, baseline, splat_path, expected)
+
+
+def publish_model(client, room_id, baseline, splat_path, expected):
+    with tempfile.TemporaryDirectory(prefix="iroom-verify-") as tmp_str:
         if target(client.state(), room_id) != baseline:
             raise ValueError("Revision, capture or model changed before upload")
         splat_id = client.upload(splat_path, "splat")
-        print(f"[worker] Uploaded {splat_id}, previous model={baseline[2]}")
+        print(f"[worker] Uploaded {splat_id}, previous model={baseline[2]}", file=sys.stderr)
         if client.download(splat_id, Path(tmp_str) / "verified.splat") != expected:
             raise ValueError("Uploaded model differs from local IRGS")
         if target(client.state(), room_id) != baseline:
             raise ValueError("Room changed during upload, model left unattached")
         client.attach_splat(room_id, splat_id, baseline[0])
-        print(f"[worker] Attached splat={splat_id} to room={room_id}!")
+        print(f"[worker] Attached splat={splat_id} to room={room_id}!", file=sys.stderr)
+        return splat_id
 
 
 def main():

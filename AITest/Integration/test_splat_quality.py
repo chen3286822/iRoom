@@ -42,7 +42,7 @@ class Quality(unittest.TestCase):
 
     def test_worker_retains_dataset_and_uploads_v2(self):
         from unittest.mock import Mock, patch
-        import zipfile
+        from AITest.Integration.studio_sample import sample_zip
         from tools.splat.worker import train_and_attach
 
         import hashlib
@@ -51,8 +51,7 @@ class Quality(unittest.TestCase):
             if media == "new":
                 path.write_bytes(uploaded[0])
                 return hashlib.sha256(uploaded[0]).hexdigest()
-            with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr("transforms.json", '{"frames": []}')
+            sample_zip(path)
 
         def brush(cmd, check):
             output = Path(cmd[cmd.index("--export-path") + 1])
@@ -121,8 +120,8 @@ class Quality(unittest.TestCase):
                 response = io.BytesIO(body)
                 response.status = 200
                 response.headers = {"Content-Length": "3", "X-Content-SHA256": digest}
-                with patch("urllib.request.urlopen", return_value=response):
-                    client = Client("http://localhost", "test")
+                client = Client("http://localhost", "test")
+                with patch.object(client, "open", return_value=response):
                     if body == b"abc":
                         self.assertEqual(client.download("id", dest), digest)
                         self.assertEqual(dest.read_bytes(), body)
