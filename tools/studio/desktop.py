@@ -392,6 +392,11 @@ class Desktop:
 
 
 def main():
+    if os.name == "nt" and not getattr(sys, "frozen", False):
+        app = Path(__file__).resolve().parents[2] / "artifacts/studio/dist/iRoom Studio/iRoom Studio.exe"
+        if not app.exists():
+            raise SystemExit("请先运行 python -m tools.studio.build")
+        raise SystemExit(subprocess.call([str(app), *sys.argv[1:]]))
     if len(sys.argv) == 3 and sys.argv[1] == "--smoke":
         root = tk.Tk()
         root.withdraw()

@@ -2,13 +2,37 @@
 
 import json
 import sys
+import os
+import socket
+import threading
+import zipfile
+from urllib.error import HTTPError, URLError
 from pathlib import Path
 
-from tools.studio.core import Client, Job, Source, bundled_brush, data_dir
+from tools.studio.core import Cancelled, Client, Job, LocalServer, Source, bundled_brush, data_dir
 
 
-def execute(request, emit):
+def execute(request, emit, watch=False):
     action = request["action"]
+    if action == "share" and watch:
+        server = LocalServer(data_dir() / "home", share=True)
+        try:
+            ips = [
+                ip
+                for ip in socket.gethostbyname_ex(socket.gethostname())[2]
+                if not ip.startswith(("127.", "169.254."))
+            ]
+            emit(
+                {
+                    "stage": "sharing",
+                    "code": server.code,
+                    "addresses": [f"http://{ip}:{server.http.server_port}" for ip in ips],
+                }
+            )
+            sys.stdin.buffer.readline()
+        finally:
+            server.close()
+        return
     client = None
     if request.get("address"):
         client = Client(request["address"], request["code"])
@@ -34,7 +58,18 @@ def execute(request, emit):
     if action == "train":
         job = Job(source, data_dir() / "runs", bundled_brush(), request.get("steps", 30000), emit)
         emit({"stage": "folder", "path": str(job.folder)})
+        if watch:
+            # The UI sends a byte to cancel. Closing its pipe also stops Brush.
+            def listen():
+                try:
+                    os.read(sys.stdin.fileno(), 1)
+                finally:
+                    job.stop.set()
+
+            threading.Thread(target=listen, daemon=True).start()
         job.run()
+    elif action == "reopen" and client:
+        Job.reopen(Path(request["folder"]), source, emit)
     elif action == "publish" and client and request.get("confirm") is True:
         job = Job.reopen(Path(request["folder"]), source, emit)
         job.publish(replace=request.get("replace") is True)
@@ -47,9 +82,24 @@ def main():
         print(json.dumps(event), flush=True)
 
     try:
-        execute(json.loads(sys.stdin.buffer.readline()), emit)
+        execute(json.loads(sys.stdin.buffer.readline()), emit, watch=True)
+    except Cancelled:
+        return
+    except zipfile.BadZipFile:
+        emit({"stage": "error", "message": "无法打开扫描文件。请重新导出完整的 ZIP 采集包。"})
+        raise SystemExit(1)
+    except HTTPError as exc:
+        message = {401: "配对码不正确或已过期，请重新输入。", 409: "家庭数据有更新，请刷新房间后再试。"}
+        emit({"stage": "error", "message": message.get(exc.code, f"服务请求失败（HTTP {exc.code}）")})
+        raise SystemExit(1)
+    except (URLError, TimeoutError):
+        emit({"stage": "error", "message": "无法连接，请检查服务地址和局域网连接。"})
+        raise SystemExit(1)
     except Exception as exc:
-        emit({"stage": "error", "message": str(exc)})
+        message = str(exc)
+        if isinstance(exc, (KeyError, ValueError, FileNotFoundError)) and message.isascii():
+            message = "未能读取完整的扫描或任务数据，请检查文件后再试。"
+        emit({"stage": "error", "message": message})
         raise SystemExit(1)
 
 

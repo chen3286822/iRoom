@@ -1,0 +1,400 @@
+using Microsoft.Win32;
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Json = System.Collections.Generic.Dictionary<string, object>;
+
+namespace Studio
+{
+    public partial class MainWindow : Window
+    {
+        static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"iRoomStudio");
+        static readonly string Runs = Path.Combine(Home,"runs");
+        static readonly string AppRoot = AppDomain.CurrentDomain.BaseDirectory;
+        readonly DispatcherTimer timer = new DispatcherTimer { Interval=TimeSpan.FromSeconds(1) };
+        readonly Stopwatch elapsed = new Stopwatch();
+        sealed class Selection {
+            public Json[] Rooms;
+            public int Revision;
+            public string Room, Name, Archive, Folder, Host, Token;
+            public bool Replace;
+            public Json Result;
+            public int Quality = 3;
+        }
+        Selection local = new Selection(), nas = new Selection(), phone = new Selection();
+        Selection current;
+        Engine server, active;
+        string stats, hardware = "正在检测设备…";
+        bool busy, cancelling;
+        StackPanel visible;
+        public MainWindow()
+        {
+            InitializeComponent();
+            Directory.CreateDirectory(Runs);
+            Height=Math.Min(Height,SystemParameters.WorkArea.Height-30);
+            Width=Math.Min(Width,SystemParameters.WorkArea.Width-24);
+            FileTab.IsChecked=true;
+            current=local;
+            timer.Tick += (_,__) => UpdateTime();
+            Quality.SelectionChanged += (_,__) => { if (Quality.SelectedIndex>=0) {current.Quality=Quality.SelectedIndex; UpdateSpecs();} };
+            SizeChanged+=(_,__)=>{
+                double available=Page.ActualHeight-64;
+                double margin=Math.Max(12,Math.Min(62,(available-510)/2));
+                ContentArea.Margin=new Thickness(32,margin,32,margin);
+                Card.MinHeight=Math.Min(450,Math.Max(320,available-60-2*margin));
+                Art.Height=Math.Min(214,Math.Max(90,available-318));
+            };
+            Loaded += Start;
+            ShowPane(Import);
+        }
+
+        async void Start(object sender,RoutedEventArgs args)
+        {
+            var a=Environment.GetCommandLineArgs();
+            if (a.Length>=3 && (a[1]=="--smoke" || a[1]=="--check-ui")) {
+                try {
+                    if(a[1]=="--check-ui") CheckUi(a[2]);
+                    else {
+                        Pick(Path.GetFullPath(a[2]),true);
+                        await Run(false);
+                        await PreviewTask;
+                        if (visible!=Result || Cloud.Source==null) throw new Exception(Error.Text);
+                        if (a.Length==4) {Directory.CreateDirectory(a[3]); Snapshot(a[3],"result");}
+                    }
+                    Application.Current.Shutdown(0);
+                } catch (Exception ex) {
+                    Trace.WriteLine(ex);
+                    Application.Current.Shutdown(1);
+                }
+                return;
+            }
+            hardware=await Task.Run(DetectGpu);
+            UpdateSpecs();
+        }
+
+        static string DetectGpu()
+        {
+            try {
+                var start=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"nvidia-smi.exe"),
+                    "--query-gpu=name,memory.total --format=csv,noheader") {
+                    CreateNoWindow=true,UseShellExecute=false,RedirectStandardOutput=true };
+                using(var p=Process.Start(start)) {
+                    if(p.WaitForExit(2500) && p.ExitCode==0) return p.StandardOutput.ReadLine();
+                }
+            } catch(Win32Exception) { }
+            return "自动选择图形处理器";
+        }
+        int Steps => int.Parse((string)((ListBoxItem)Quality.SelectedItem).Tag);
+        void UpdateSpecs()
+        {
+            var drive=new DriveInfo(Path.GetPathRoot(Runs));
+            Settings.Content=((ListBoxItem)Quality.SelectedItem).Content + (Options.Visibility==Visibility.Visible ? "  −" : "  ›");
+            Specs.Text=$"{hardware}\n{Steps:N0} 步   ·   原始位姿   ·   SH3   ·   种子 42\n可用空间 {drive.AvailableFreeSpace/1073741824.0:N0} GB";
+        }
+
+        static Visibility When(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
+        void ShowPane(StackPanel pane)
+        {
+            visible=pane;
+            foreach(var p in new[]{Import,Connect,Phone,Rooms,Ready,Working,Result,Recent})
+                p.Visibility=When(p==pane);
+            Sources.Visibility=When(pane!=Working && pane!=Recent);
+            Past.Visibility=When(pane!=Working && pane!=Recent);
+            Sharing.Visibility=When(server!=null && pane!=Working && (current!=phone || pane==Recent));
+            Error.Visibility=Visibility.Collapsed;
+            Scroll.ScrollToTop();
+        }
+        void Problem(string text) { Error.Text=text; Error.Visibility=Visibility.Visible; }
+        bool Ask(string title,string text) => MessageBox.Show(this,text,title,MessageBoxButton.YesNo,
+            MessageBoxImage.Question,MessageBoxResult.No)==MessageBoxResult.Yes;
+        void Switch(object sender,RoutedEventArgs e)
+        {
+            if (busy) return;
+            current=FileTab.IsChecked==true?local:NasTab.IsChecked==true?nas:phone;
+            Resume();
+        }
+        void Resume()
+        {
+            Quality.SelectedIndex=current.Quality;
+            if(current.Result!=null) Finish(current.Result);
+            else if(current.Name!=null) Review();
+            else if(current==local) ShowPane(Import);
+            else if(current.Rooms!=null || (current==phone && server!=null)) ListRooms();
+            else ShowPane(current==nas ? Connect : Phone);
+        }
+        void Back(object sender,RoutedEventArgs e)
+        {
+            bool refresh=visible==Result && current.Result?["stage"] as string=="published";
+            if(previous!=null) {current=previous; previous=null; History(null,null);return;}
+            if(visible!=Recent) {
+                current.Name=current.Room=current.Folder=current.Archive=null;
+                current.Result=null;
+            }
+            if(refresh && current!=local) { Reload(sender,e);return; }
+            Resume();
+        }
+        void ToShare(object sender,RoutedEventArgs e) { PhoneTab.IsChecked=true; Switch(sender,e); }
+        void Choose(object sender,RoutedEventArgs e)
+        {
+            var dialog=new OpenFileDialog{Filter="iRoom 扫描文件 (*.zip)|*.zip",Title="选择房间扫描文件"};
+            if(dialog.ShowDialog(this)==true) Pick(dialog.FileName,false);
+        }
+        void Drag(object sender,DragEventArgs e)
+        {
+            e.Effects=!busy && e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;
+            e.Handled=true;
+        }
+        void Dropped(object sender,DragEventArgs e)
+        {
+            if(busy || previous!=null) return;
+            var files=e.Data.GetData(DataFormats.FileDrop) as string[];
+            if(files?.Length==1) Pick(files[0],false);
+            else Problem("请一次选择一个 ZIP 扫描文件。");
+        }
+        void Sample(object sender,RoutedEventArgs e) => Pick(Path.Combine(AppRoot,"sample.zip"),true);
+        void Pick(string path,bool sample)
+        {
+            if(!File.Exists(path) || !path.EndsWith(".zip",StringComparison.OrdinalIgnoreCase)) {
+                Problem("请选择有效的 ZIP 扫描文件。"); return;
+            }
+            FileTab.IsChecked=true;
+            current=local=new Selection{Archive=path,Name=sample?"示例扫描":Path.GetFileName(path),Quality=sample?0:3};
+            Resume();
+        }
+        void Details(object sender,RoutedEventArgs e)
+        {
+            Options.Visibility=When(Options.Visibility!=Visibility.Visible);
+            UpdateSpecs();
+        }
+        void Review()
+        {
+            Options.Visibility=Visibility.Collapsed;
+            ItemName.Text=current.Name;
+            ItemName.ToolTip=current.Archive ?? current.Room;
+            Detail.Text=current==local ? (current.Quality==0 ? "快速体验重建流程，结果仅保存在这台电脑。" : "在这台电脑上处理，扫描文件不会上传。")
+                : current.Replace ? "已有实景会保留，直到你确认发布新结果。" : "重建完成后，确认发布即可在手机上查看。";
+            Restore.Visibility=When(current!=local);
+            UpdateSpecs();
+            ShowPane(Ready);
+        }
+
+        void Begin(string title,bool canStop=false)
+        {
+            busy=true; cancelling=false;
+            Stage.Text=title;
+            Progress.IsIndeterminate=true;
+            Progress.Value=0;
+            Stop.Visibility=When(canStop);
+            Stop.IsEnabled=true;
+            stats="";
+            elapsed.Restart();
+            UpdateTime();
+            timer.Start();
+            ShowPane(Working);
+        }
+        void End() { timer.Stop(); busy=false; active=null; }
+        void UpdateTime() { ProgressDetail.Text=stats+"已用时 "+elapsed.Elapsed.ToString(@"mm\:ss"); }
+        async void Login(object sender,RoutedEventArgs e)
+        {
+            if(string.IsNullOrWhiteSpace(Code.Password)) {Problem("请输入家庭服务的配对码。");return;}
+            nas.Host=Address.Text.Trim().TrimEnd('/');
+            nas.Token=Code.Password;
+            await LoadRooms();
+        }
+        async void Share(object sender,RoutedEventArgs e)
+        {
+            if(!Ask("开启局域网共享？","同一网络内持有配对码的设备可以读写这台电脑上的家庭数据。HTTP 未加密，请只在可信网络开启。")) return;
+            Begin("正在开启共享");
+            try {
+                server=new Engine(new {action="share"});
+                var r=await server.Read() ?? throw new Exception("无法开启共享，请检查端口 8765 是否被占用。");
+                phone.Token=(string)r["code"];
+                phone.Host="http://127.0.0.1:8765";
+                PairInfo.Text=string.Join("\n",((System.Collections.IEnumerable)r["addresses"]).Cast<string>())+"\n配对码  "+phone.Token;
+            } catch(Exception ex) {
+                server?.Dispose(); server=null; ShowPane(Phone); Problem(ex.Message); return;
+            } finally { End(); }
+            await LoadRooms();
+        }
+        void Logout(object sender,RoutedEventArgs e)
+        {
+            if(current==phone) {
+                if(!Ask("关闭共享？","手机会断开连接。本机数据会保留，下次开启时需要重新配对。")) return;
+                server.Dispose(); server=null; phone=current=new Selection(); PairInfo.Clear();
+            } else { nas=current=new Selection(); Code.Clear(); }
+            Resume();
+        }
+        async void Reload(object sender,RoutedEventArgs e) => await LoadRooms();
+        async Task LoadRooms()
+        {
+            Begin("正在读取房间");
+            try {
+                using(var engine=new Engine(new {action="rooms",address=current.Host,code=current.Token})) {
+                    var r=await engine.Read() ?? throw new Exception("没有收到家庭数据，请重试。");
+                    current.Rooms=ParseRooms(r);
+                    current.Revision=(int)r["revision"];
+                }
+                ListRooms();
+            } catch(Exception ex) { Resume(); Problem(ex.Message); }
+            finally { End(); }
+        }
+        internal static Json[] ParseRooms(Json r) => ((System.Collections.IEnumerable)r["rooms"]).Cast<Json>().ToArray();
+        void ListRooms()
+        {
+            bool share=current==phone;
+            RoomTitle.Text=share?"在 iPhone 上输入地址和配对码":"选择要重建的房间";
+            PairHint.Text=share?"同步扫描后，点「刷新房间」。":current.Host;
+            PairInfo.Visibility=When(share);
+            Disconnect.Content=share?"关闭共享":"断开连接";
+            RoomList.Children.Clear();
+            if(!(current.Rooms?.Length>0))
+                RoomList.Children.Add(new TextBlock{Text="还没有可重建的房间。请在手机扫描时开启高清实景。",Style=(Style)FindResource("Note")});
+            else foreach(var r in current.Rooms) {
+                var row=Row((string)r["name"],r["splat"]!=null?"已有实景  ›":"待重建  ›");
+                row.Click+=(_,__)=>{current.Room=(string)r["id"]; current.Name=(string)r["name"]; current.Replace=r["splat"]!=null; Review();};
+                RoomList.Children.Add(row);
+            }
+            ShowPane(Rooms);
+        }
+        static Button Row(string title,string detail)
+        {
+            var grid=new DockPanel{Width=424};
+            var note=new TextBlock{Text=detail,Foreground=Brushes.SlateGray,FontSize=13};
+            DockPanel.SetDock(note,Dock.Right); grid.Children.Add(note);
+            grid.Children.Add(new TextBlock{Text=title,TextAlignment=TextAlignment.Left,TextWrapping=TextWrapping.NoWrap,
+                TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(0,0,16,0)});
+            return new Button{Content=grid,Padding=new Thickness(12),HorizontalAlignment=HorizontalAlignment.Center};
+        }
+        async void Train(object sender,RoutedEventArgs e) => await Run(false);
+        async void Confirm(object sender,RoutedEventArgs e)
+        {
+            if(Ask("发布到「"+current.Name+"」？",(current.Replace?"这会替换房间当前的实景。":"发布后，手机刷新即可查看。")+"\n"+current.Host))
+                await Run(true);
+        }
+        void Cancel(object sender,RoutedEventArgs e)
+        {
+            cancelling=true;
+            Stage.Text="正在取消重建";
+            Stop.IsEnabled=false;
+            active?.Stop();
+        }
+        void Advance(Json r)
+        {
+            if(cancelling) return;
+            string stage=(string)r["stage"];
+            if(stage=="folder") { current.Folder=(string)r["path"]; return; }
+            Stage.Text=stage switch {
+                "download"=>"正在下载扫描文件", "prepare"=>"正在检查照片", "train"=>"正在重建空间",
+                "convert"=>"正在生成实景", "publishing"=>"正在发布并校验", _=>"正在准备扫描文件"
+            };
+            stats="";
+            Progress.IsIndeterminate=true;
+            if(stage=="train" && r.ContainsKey("iteration")) {
+                double ratio=Convert.ToDouble(r["iteration"])/Steps;
+                Progress.IsIndeterminate=false; Progress.Value=100*ratio;
+                stats=$"最近进度 {ratio:P0}    ·    ";
+            } else if(stage=="download" && r.ContainsKey("received")) {
+                Progress.IsIndeterminate=false;
+                Progress.Value=100*Convert.ToDouble(r["received"])/Convert.ToDouble(r["total"]);
+                stats=$"{Progress.Value:N0}%    ·    ";
+            }
+            UpdateTime();
+        }
+        async Task Run(bool publish, bool restore=false)
+        {
+            if(busy) return;
+            Begin(publish?"正在发布":restore?"正在检查结果":"正在准备重建",!publish && !restore);
+            try {
+                var request=new {action=publish?"publish":restore?"reopen":"train",address=current.Host,code=current.Token,
+                    revision=current.Revision,room=current.Room,archive=current.Archive,steps=Steps,
+                    folder=current.Folder,confirm=publish,replace=publish && current.Replace};
+                using(active=new Engine(request)) {
+                    Json r;
+                    while((r=await active.Read())!=null) {
+                        string stage=(string)r["stage"];
+                        if(stage=="cancelled") { Review(); Problem("已取消。已生成的文件保留在重建记录中。"); return; }
+                        if(stage==(publish?"published":"complete")) { Finish(r);return; }
+                        if(stage=="failed" || (publish && stage=="complete")) continue;
+                        Advance(r);
+                    }
+                    throw new Exception("重建服务意外退出，请重新打开任务。");
+                }
+            } catch(Exception ex) { Resume(); Problem(ex.Message); }
+            finally { End(); }
+        }
+        internal Task PreviewTask = Task.CompletedTask;
+        async Task Preview(string folder)
+        {
+            Hint.Text="正在生成预览…";
+            try {
+                await Cloud.LoadFile(Path.Combine(folder,"room.splat"));
+                if(current.Folder==folder) Hint.Text="点云预览   ·   拖动旋转，滚轮缩放";
+            } catch(Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException) {
+                if(current.Folder==folder) Hint.Text="无法加载预览，请检查本机文件。";
+            }
+        }
+        void Finish(Json r)
+        {
+            current.Result=r;
+            if((string)r["stage"]=="published") current.Rooms=null;
+            bool published=(string)r["stage"]=="published";
+            Done.Text=published?"已发布到「"+current.Name+"」":"重建完成";
+            Summary.Text=published?"在 iPhone 上刷新家庭数据即可查看。":current.Name+"   ·   已保存到这台电脑";
+            Publish.Visibility=When(!published && current!=local);
+            Output.Style=current==local || published ? (Style)FindResource("Primary") : (Style)FindResource(typeof(Button));
+            ShowPane(Result);
+            PreviewTask=Preview(current.Folder);
+        }
+        async void Reopen(object sender,RoutedEventArgs e)
+        {
+            var dialog=new OpenFileDialog{InitialDirectory=Runs,Filter="重建任务|job.json"};
+            if(dialog.ShowDialog(this)!=true) return;
+            current.Folder=Path.GetDirectoryName(dialog.FileName);
+            await Run(false,true);
+        }
+        Selection previous;
+        void History(object sender,RoutedEventArgs e)
+        {
+            JobList.Children.Clear();
+            foreach(string dir in Directory.GetDirectories(Runs).OrderByDescending(x=>x).Take(20)) {
+                try {
+                    var r=new JavaScriptSerializer().Deserialize<Json>(File.ReadAllText(Path.Combine(dir,"job.json")));
+                    var state=(string)r["stage"] switch {"complete"=>"已完成","published"=>"已发布","cancelled"=>"已取消",_=>"未完成"};
+                    var name=r.ContainsKey("name")?(string)r["name"]:"本机重建";
+                    var row=Row(name,$"{Directory.GetCreationTime(dir):MM/dd HH:mm}   ·   {state}   ›");
+                    row.Click+=(_,__)=>{
+                        if(!File.Exists(Path.Combine(dir,"room.splat"))) {OpenFolder(dir);return;}
+                        previous=current;
+                        current=new Selection{Name=name,Folder=dir};
+                        Finish(r);
+                        Publish.Visibility=Visibility.Collapsed;
+                        Sources.Visibility=Past.Visibility=Sharing.Visibility=Visibility.Collapsed;
+                    };
+                    JobList.Children.Add(row);
+                } catch(Exception ex) when (ex is IOException || ex is ArgumentException || ex is InvalidOperationException || ex is System.Collections.Generic.KeyNotFoundException) { }
+            }
+            if(JobList.Children.Count==0) JobList.Children.Add(new TextBlock{Text="还没有重建记录",Margin=new Thickness(0,40,0,40)});
+            ShowPane(Recent);
+        }
+        void Open(object sender,RoutedEventArgs e) => OpenFolder(visible==Recent?Runs:current.Folder);
+        void OpenFolder(string path)
+        {
+            if(!Directory.Exists(path)) { Problem("任务目录已移动或删除。");return; }
+            try { Process.Start(new ProcessStartInfo(path){UseShellExecute=true}); }
+            catch(Win32Exception ex) { Problem(ex.Message); }
+        }
+        void ClosingWindow(object sender,CancelEventArgs e)
+        {
+            if(busy) { e.Cancel=true; MessageBox.Show(this,"请先取消重建或等待当前操作完成。"); return; }
+            server?.Dispose();
+        }
+    }
+}

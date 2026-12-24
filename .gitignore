@@ -11,3 +11,7 @@ DerivedData/
 *.usdz
 !iOS/iRoom/Interior/*.usdz
 /iRoom-Interiors.blend*
+
+/artifacts/studio/
+/tools/studio/windows/bin/
+/tools/studio/windows/obj/
