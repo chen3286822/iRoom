@@ -2,6 +2,8 @@
 
 iPhone 扫描房间，在配对的 Mac 保存场景和家具库存。App 与 Web 使用同一份当前布局。默认单户、一层、中文界面。跨端数据契约见 [API.md](API.md)。
 
+[iRoom Studio 使用与构建 · Windows RTX / macOS 共用训练核心](tools/studio/README.md)
+
 [开发交接：iPhone 本地优先、NAS 断点续传与 Mac Studio](docs/local-first-studio.md)
 
 ## 第一人称漫游

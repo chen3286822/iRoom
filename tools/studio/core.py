@@ -1,0 +1,310 @@
+"""UI-independent application service for both Windows and macOS."""
+
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from tools.splat.ply_to_splat import convert_ply_to_splat
+from tools.splat.prepare_from_zip import check_training_input, convert_zip
+from tools.splat.worker import Client, publish_model, target, validate_model
+
+
+def data_dir():
+    if sys.platform == "win32":
+        return Path(os.environ["LOCALAPPDATA"]) / "iRoomStudio"
+    return Path.home() / "Library/Application Support/iRoomStudio"
+
+
+def bundled_brush():
+    name = "brush_app.exe" if os.name == "nt" else "brush_app"
+    root = Path(getattr(sys, "_MEIPASS", data_dir()))
+    return root / "brush-0.3.0" / name
+
+
+def process_options():
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+@contextmanager
+def awake():
+    helper = None
+    if os.name == "nt":
+        import ctypes
+
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
+    elif sys.platform == "darwin":
+        helper = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+    try:
+        yield
+    finally:
+        if os.name == "nt":
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+        if helper:
+            helper.terminate()
+            helper.wait()
+
+
+@contextmanager
+def gpu_slot(root):
+    """OS releases the process lock even when Studio terminates unexpectedly."""
+    with (root / ".gpu.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("已有重建任务正在运行，请等待完成") from exc
+        yield
+
+
+class LocalServer:
+    """Only expose on the network after an explicit request."""
+
+    def __init__(self, folder, share=False, port=8765):
+        from server.__main__ import create_server
+
+        self.code = secrets.token_hex(8)
+        self.http = create_server(("0.0.0.0" if share else "127.0.0.1", port), folder, self.code)
+        self.client = Client(f"http://127.0.0.1:{self.http.server_port}", self.code)
+        self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.http.shutdown()
+        self.http.server_close()
+        self.thread.join()
+
+
+@dataclass(frozen=True)
+class Source:
+    archive: Path | None = None
+    client: Client | None = None
+    room: str = ""
+    baseline: tuple | None = None
+
+    @classmethod
+    def selected(cls, client, state, room):
+        baseline = target(state, room)
+        if not baseline[1]:
+            raise ValueError("该房间没有高清采集包")
+        return cls(client=client, room=room, baseline=baseline)
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Job:
+    def __init__(self, source, root, brush, steps=30000, notify=lambda event: None):
+        if not 100 <= steps <= 100000:
+            raise ValueError("训练步数应在 100 到 100000 之间")
+        self.source, self.brush, self.steps = source, brush.resolve(), steps
+        self.notify = notify
+        self.stop = threading.Event()
+        self.running = threading.Lock()
+        root.mkdir(parents=True, exist_ok=True)
+        self.folder = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=root)).resolve()
+        self.model = self.folder / "room.splat"
+        self.info = {
+            "steps": steps,
+            "room": source.room,
+            "baseline": source.baseline,
+            "server": source.client.base if source.client else None,
+            "seed": 42,
+            "sh": 3,
+        }
+        self.event("ready")
+
+    @classmethod
+    def reopen(cls, folder, source, notify=lambda event: None):
+        info = json.loads((folder / "job.json").read_text(encoding="utf8"))
+        if (
+            info.get("stage") not in ("complete", "publishing")
+            or not source.client
+            or info["server"] != source.client.base
+            or info["room"] != source.room
+            or tuple(info["baseline"]) != source.baseline
+        ):
+            raise ValueError("任务未完成、已发布，或所选服务、家庭版本和房间与原任务不一致")
+        job = cls.__new__(cls)
+        job.source, job.folder, job.notify = source, folder, notify
+        job.model, job.info = folder / "room.splat", info
+        job.running = threading.Lock()
+        job.stop = threading.Event()
+        if validate_model(job.model, info["count"], info["mode"]) != info["sha256"]:
+            raise ValueError("任务文件校验失败")
+        job.event("complete")
+        return job
+
+    def event(self, stage, **values):
+        self.info.update(stage=stage, **values)
+        tmp = self.folder / "job.tmp"
+        tmp.write_text(json.dumps(self.info, ensure_ascii=False, indent=2), encoding="utf8")
+        tmp.replace(self.folder / "job.json")
+        self.notify(dict(self.info))
+
+    def check(self):
+        if self.stop.is_set():
+            raise Cancelled("已取消，已生成的文件保留在任务目录")
+
+    def run(self):
+        if not self.running.acquire(blocking=False):
+            raise RuntimeError("该任务已经在运行")
+        try:
+            if self.info["stage"] != "ready":
+                raise RuntimeError("请新建任务")
+            with gpu_slot(self.folder.parent), awake():
+                self._train()
+        except Cancelled:
+            self.event("cancelled")
+            raise
+        except Exception as error:
+            self.event("failed", error=str(error))
+            raise
+        finally:
+            self.running.release()
+
+    def _train(self):
+        self.check()
+        if not self.brush.is_file():
+            raise FileNotFoundError(f"找不到 Brush · {self.brush}")
+        if shutil.disk_usage(self.folder).free < 5 * 1024**3:
+            raise OSError("请为训练预留至少 5 GiB 可用空间")
+        src = self.source
+        archive = self.folder / "capture.zip"
+        if src.client:
+            if target(src.client.state(), src.room) != src.baseline:
+                raise ValueError("家庭已变更，请刷新并重新选择房间")
+            self.event("download")
+
+            def progress(received, total):
+                self.check()
+                self.notify({"stage": "download", "received": received, "total": total})
+
+            self.info["capture_sha256"] = src.client.download(src.baseline[1], archive, progress)
+        else:
+            if not src.archive or src.archive.stat().st_size > 1024**3:
+                raise ValueError("请选择不超过 1 GiB 的采集包")
+            self.event("copy")
+            shutil.copyfile(src.archive, archive)
+        self.check()
+        self.event("prepare")
+        dataset = self.folder / "dataset"
+        manifest = convert_zip(archive, dataset)
+        data = json.loads(manifest.read_text(encoding="utf8"))
+        check_training_input(data)
+        frames = data["frames"]
+        self.check()
+        self.event("train", frames=len(frames), checkpoint=0)
+        output = self.folder / "exports"
+        output.mkdir()
+        every = 15000 if self.steps % 15000 == 0 else self.steps
+        command = [
+            str(self.brush),
+            str(dataset),
+            "--total-steps",
+            str(self.steps),
+            "--sh-degree",
+            "3",
+            "--seed",
+            "42",
+            "--export-every",
+            str(every),
+            "--export-path",
+            str(output),
+            "--export-name",
+            "model_{iter}.ply",
+        ]
+        env = dict(os.environ, RUST_LOG="brush_cli=info,brush_process=info,wgpu_hal=info")
+        log_path = self.folder / "brush.log"
+        with (
+            log_path.open("wb") as log,
+            log_path.open("rb") as reader,
+            subprocess.Popen(
+                command,
+                cwd=self.folder,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                **process_options(),
+            ) as proc,
+        ):
+            try:
+                while proc.poll() is None:
+                    self.stop.wait(0.4)
+                    self.check()
+                    matches = re.findall(rb"Refine iter (\d+), (\d+) splats", reader.read())
+                    if matches:
+                        step, count = map(int, matches[-1])
+                        checkpoints = [k for k in self._exports(output) if k < step]
+                        self.event(
+                            "train", iteration=step, splats=count, checkpoint=max(checkpoints, default=0)
+                        )
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+        self.check()
+        ply = self._exports(output).get(self.steps)
+        if proc.returncode or not ply:
+            raise RuntimeError(
+                f"Brush 未生成最终模型（退出码 {proc.returncode}），请查看任务目录的 brush.log"
+            )
+        self.event("convert", checkpoint=self.steps, ply=str(ply.relative_to(self.folder)))
+        mode = "irgs2"
+        temp = self.model.with_suffix(".tmp")
+        try:
+            _, count = convert_ply_to_splat(ply, temp, 2097151, mode)
+        except ValueError as exc:
+            if "IRGS v2 requires" not in str(exc):
+                raise
+            mode = "irgs"
+            _, count = convert_ply_to_splat(ply, temp, 8388607, mode)
+        self.check()
+        digest = validate_model(temp, count, mode)
+        temp.replace(self.model)
+        self.event("complete", mode=mode, count=count, sha256=digest)
+
+    @staticmethod
+    def _exports(output):
+        return {
+            int(m[1]): p for p in output.glob("*.ply") if (m := re.fullmatch(r"model_(\d+)\.ply", p.name))
+        }
+
+    def publish(self, replace=False):
+        src = self.source
+        with self.running:
+            if not src.client or self.info["stage"] != "complete":
+                raise ValueError("只有已完成的服务端采集任务可发布")
+            if src.baseline[2] and not replace:
+                raise ValueError("替换现有模型需要再次确认")
+            digest = validate_model(self.model, self.info["count"], self.info["mode"])
+            if digest != self.info["sha256"]:
+                raise ValueError("本机模型已变化，请重新训练")
+            self.event("publishing")
+            try:
+                media = publish_model(src.client, src.room, src.baseline, self.model, digest)
+            except Exception:
+                self.event("complete")
+                raise
+            self.event("published", media=media)

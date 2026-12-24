@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -29,7 +30,9 @@ class Web(unittest.TestCase):
                 for path in ["/index.html", "/app.js", "/scene.js", "/style.css"]:
                     with urlopen(host + path) as response:
                         self.assertEqual(response.status, 200)
-                with subprocess.Popen(["swift", "AITest/Web/run.swift"], stdin=subprocess.PIPE,
+                runner = (["swift", "AITest/Web/run.swift"] if sys.platform == "darwin"
+                          else ["node", "AITest/Web/run.cjs"])
+                with subprocess.Popen(runner, stdin=subprocess.PIPE, encoding="utf-8",
                                       stdout=subprocess.PIPE, text=True) as test:
                     for line in test.stdout:
                         call = json.loads(line)
