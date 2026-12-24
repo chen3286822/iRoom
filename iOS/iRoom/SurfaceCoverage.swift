@@ -52,6 +52,7 @@ struct CoverageMask {
     let image: CGImage
     let projection: CGAffineTransform
     let hint: String
+    let counts: [Int]
 }
 
 struct CoverageOverlay: View {
@@ -67,16 +68,11 @@ struct CoverageOverlay: View {
 }
 
 struct SurfaceCoverage {
-    private struct Cell {
-        var firstDirection: SIMD3<Float>?
-        var complete = false
-    }
-    private var cells = [SIMD3<Int32>: Cell]()
-    private let maxCells = 180_000
+    private var grid = CoverageGrid()
 
     // Local luma differences on the original sensor image. A sharp background
     // cannot supply texture evidence for a different cell in the foreground.
-    private func detail(_ luma: UnsafePointer<UInt8>, stride: Int, x: Int, y: Int) -> Bool {
+    private static func detail(_ luma: UnsafePointer<UInt8>, stride: Int, x: Int, y: Int) -> Bool {
         var contrast = 0
         for dy in Swift.stride(from: -6, through: 6, by: 2) {
             for dx in Swift.stride(from: -6, through: 6, by: 2) {
@@ -102,11 +98,11 @@ struct SurfaceCoverage {
         let k = frame.camera.intrinsics, pose = frame.camera.transform
         let w = depth.width / 3, h = depth.height / 3
         guard w > 0, h > 0 else { return nil }
-        // Premultiplied RGBA. Green is deliberately the least intrusive.
+        // Premultiplied RGBA. Keep completed areas visible against warm surfaces.
         let colors: [[UInt8]] = [[43, 46, 50, 65], [105, 13, 20, 112], [105, 44, 4, 110],
-                                 [93, 76, 7, 98], [4, 45, 27, 50]]
-        let hints = ["深度不可靠，请换角度", "缓慢移动，补拍红色区域", "靠近橙色区域并稳住手机",
-                     "向侧面移动，补拍黄色区域", "中央区域已采集，可继续移动"]
+                                 [93, 76, 7, 98], [5, 108, 43, 116]]
+        let hints = ["深度不可靠，请换角度", "缓慢移动，补拍红色区域", "靠近并对准清晰边缘，纯色面可能保持橙色",
+                     "保持目标在画面中，横移约拍摄距离的 1/5", "中央区域已采集，可继续移动"]
         var rgba = [UInt8]()
         rgba.reserveCapacity(w * h * 4)
         var counts = [Int](repeating: 0, count: colors.count)
@@ -123,27 +119,13 @@ struct SurfaceCoverage {
                     let ray = SIMD4<Float>((u-k.columns.2.x)/k.columns.0.x,
                                            (k.columns.2.y-v)/k.columns.1.y, -1, 0)
                     let d = pose * ray
-                    let p = (pose.columns.3 + d * z) * 16
-                    let key = SIMD3<Int32>(Int32(floor(p.x)), Int32(floor(p.y)), Int32(floor(p.z)))
-                    var cell = cells[key] ?? Cell()
-                    if let width = savedWidth, !cell.complete, cells[key] != nil || cells.count < maxCells {
-                        let density = k.columns.0.x * Float(width) / Float(iw) / z
-                        if density >= 650, u >= 8, v >= 8, u < Float(iw-8), v < Float(ih-8),
-                           detail(luma, stride: stride, x: Int(u), y: Int(v)) {
-                            let center = (SIMD3<Float>(key) + 0.5) / 16
-                            let eye = pose.columns.3
-                            let direction = simd_normalize(center - SIMD3<Float>(eye.x, eye.y, eye.z))
-                            if let first = cell.firstDirection {
-                                cell.complete = simd_dot(first, direction) < 0.982
-                            } else {
-                                cell.firstDirection = direction
-                            }
-                        }
-                        cells[key] = cell
-                    }
-                    if cells[key] == nil { state = 1 }
-                    else if cell.complete { state = 4 }
-                    else { state = cell.firstDirection == nil ? 2 : 3 }
+                    let p = pose.columns.3 + d * z
+                    let eye = pose.columns.3
+                    let density = savedWidth.map { k.columns.0.x * Float($0) / Float(iw) / z }
+                    state = grid.sample(point: [p.x, p.y, p.z], eye: [eye.x, eye.y, eye.z],
+                                        savedDensity: density,
+                                        detail: u >= 8 && v >= 8 && u < Float(iw-8) && v < Float(ih-8)
+                                            && Self.detail(luma, stride: stride, x: Int(u), y: Int(v))).rawValue
                 }
                 rgba.append(contentsOf: colors[state])
                 if abs(2*x-w) < w/3 && abs(2*y-h) < h/3 { counts[state] += 1 }
@@ -157,7 +139,7 @@ struct SurfaceCoverage {
         else { return nil }
         let dominant = counts.indices.max { counts[$0] < counts[$1] } ?? 0
         return CoverageMask(image: image, projection: frame.displayTransform(for: orientation, viewportSize: viewport),
-                            hint: hints[dominant])
+                            hint: hints[dominant], counts: counts)
     }
 }
 #endif

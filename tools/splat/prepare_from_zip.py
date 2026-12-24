@@ -114,7 +114,9 @@ def _camera(row, path, previous, channels):
     if (any(type(x) not in (int, float) or not math.isfinite(x) for x in pose + intr + sensor)
             or sensor[0] <= previous or sensor[0] < 0 or sensor[1] < 0 or sensor[3] < 0
             or intr[0] <= 0 or intr[4] <= 0 or not 0 <= intr[6] < w or not 0 <= intr[7] < h
-            or intr[8] != 1 or pose[3::4] != [0, 0, 0, 1]):
+            or intr[8] != 1 or pose[3:15:4] != [0, 0, 0]
+            # ARKit Float32 transforms can differ by a few ULPs at 1.
+            or abs(pose[15] - 1) > 1e-6):
         raise ValueError("Invalid camera parameters or timestamp")
     windows = row.get("imu")
     if (not isinstance(windows, dict) or set(windows) != set(channels)
@@ -174,7 +176,7 @@ def _dataset(data, folder, names):
         calibration = dict(w=w, h=h, fl_x=intr[0], fl_y=intr[4], cx=intr[6], cy=intr[7])
         if not frames:
             result.update(calibration)
-        frames.append(dict(calibration, file_path=photo, transform_matrix=col_major_to_row_major_4x4(pose)))
+        frames.append(dict(calibration, file_path=photo, transform_matrix=col_major_to_row_major_4x4(pose[:15] + [1])))
     if expected != names:
         raise ValueError("Unreferenced capture files")
     return result

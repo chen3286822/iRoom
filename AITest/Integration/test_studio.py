@@ -139,6 +139,7 @@ class Studio(unittest.TestCase):
             ("photo", "frame_0012"),
             ("bias", float("nan")),
             ("width", 200),
+            ("pose", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.99999]),
             ("pose", [[1]]), ("depthWidth", 0), ("intrinsics", [0]*9),
         ]:
             data = json.loads(files["capture.json"])
@@ -185,11 +186,15 @@ class Studio(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     convert_zip(self.archive, self.dest)
                 self.assertFalse(self.dest.exists())
+        data = json.loads(files["capture.json"])
+        data["frames"][0]["pose"][15] = 0.9999998211860657
+        files["capture.json"] = json.dumps(data).encode()
         write(files)
         converted = json.loads(convert_zip(self.archive, self.dest).read_bytes())
         self.assertEqual((self.dest / depth).read_bytes(), files[depth])
         self.assertEqual((self.dest / "capture.json").read_bytes(), files["capture.json"])
         first = converted["frames"][0]
+        self.assertEqual(first["transform_matrix"][3], [0, 0, 0, 1])
         self.assertAlmostEqual(first["transform_matrix"][0][3], -0.33)
         self.assertEqual(first["fl_x"], 240)
         self.assertEqual(first["file_path"], "images/frame_0000.jpg")

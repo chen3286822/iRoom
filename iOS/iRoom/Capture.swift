@@ -258,6 +258,51 @@ private struct RoomCoverage {
     }
 }
 
+#if DEBUG
+private struct CaptureMetrics {
+    private let start = CACurrentMediaTime()
+    private var lastReport = 0.0
+    private var lastFrame = 0.0
+    private var lastUpdate = 0.0
+    private var maxGap = 0.0
+    private var worstAge = 0.0
+    private var updates = 0
+    private var visible = 0
+    private var peak = 0
+    private var colors = [Int](repeating: 0, count: 5)
+    mutating func record(now: Double, frame: ARFrame?, mask: CoverageMask?, saved: Int, stills: Int, bytes: Int) {
+        updates += 1
+        if let t = frame?.timestamp, t > lastFrame {
+            lastFrame = t
+            if lastUpdate > 0 { maxGap = max(maxGap, now - lastUpdate) }
+            lastUpdate = now
+        }
+        if let mask {
+            visible += 1
+            for i in colors.indices { colors[i] += mask.counts[i] }
+        }
+        if lastFrame > 0 { worstAge = max(worstAge, CACurrentMediaTime() - lastFrame) }
+        let elapsed = now - start
+        guard elapsed - lastReport >= 2 else { return }
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / 4)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        if result == KERN_SUCCESS { peak = max(peak, Int(info.phys_footprint / 1048576)) }
+        let hz = Double(visible) / (elapsed - lastReport)
+        print("[Scan] t=\(Int(elapsed)) frames=\(saved) stills=\(stills) mb=\(bytes/1048576) active=\(visible)/\(updates) hz=\(String(format: "%.1f",hz)) gapMS=\(Int(maxGap*1000)) ageMS=\(Int(worstAge*1000)) peakMiB=\(peak) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) center=\(colors)")
+        lastReport = elapsed
+        visible = 0
+        updates = 0
+        worstAge = 0
+        colors = [Int](repeating: 0, count: 5)
+    }
+}
+#endif
+
 @MainActor @objc(IRoomScanCoordinator)
 private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDelegate, RoomCaptureViewDelegate {
     enum Phase: Equatable { case scanning, building, naming, ready, exporting, failed, exportFailed, closed }
@@ -266,6 +311,12 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     private var surface = SurfaceCoverage()
     @Published private(set) var mask: CoverageMask?
     @Published private(set) var coverageHint = ""
+    private var checkedFormat = false
+    private var restoreFormat: ARWorldTrackingConfiguration?
+    private var formatDeadline = 0.0
+    #if DEBUG
+    private var metrics = CaptureMetrics()
+    #endif
     private var lastAttempt = -Double.infinity
     private var motionRecorder: MotionRecorder?
     private var recordedMotion = ScanMotion()
@@ -275,7 +326,13 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     private var stillAttempt = -Double.infinity
     private var stillBytes = 0
     private var stillCount = 0
-    private var stillStatus = ""
+    private var stillStatus = "" {
+        didSet {
+            #if DEBUG
+            if oldValue != stillStatus { print("[Still] \(stillStatus)") }
+            #endif
+        }
+    }
     @Published private(set) var sensorStats = ""
     @Published private(set) var phase = Phase.ready
     @Published private(set) var coverage = RoomCoverage()
@@ -327,6 +384,11 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         surface = SurfaceCoverage()
         mask = nil
         coverageHint = "正在等待深度…"
+        checkedFormat = false
+        restoreFormat = nil
+        #if DEBUG
+        metrics = CaptureMetrics()
+        #endif
         lastAttempt = -Double.infinity
         currentKeyframes = []
         currentPoints = []
@@ -408,7 +470,39 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
     }
 
     private func updateCoverage(into folder: URL) {
-        guard let frame = tracking.currentFrame, case .normal = frame.camera.trackingState,
+        let now = CACurrentMediaTime()
+        #if DEBUG
+        defer {
+            metrics.record(now: now, frame: tracking.currentFrame, mask: mask, saved: currentKeyframes.count,
+                           stills: stillCount, bytes: capturedBytes)
+        }
+        #endif
+        // RoomPlan can replace our requested format when starting the session.
+        // Preserve its configuration and world origin. Try once, before recording.
+        if !checkedFormat, highQuality, tracking.currentFrame != nil,
+           let active = tracking.configuration as? ARWorldTrackingConfiguration {
+            checkedFormat = true
+            if let format = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing,
+               !active.videoFormat.isRecommendedForHighResolutionFrameCapturing,
+               let updated = active.copy() as? ARWorldTrackingConfiguration {
+                #if DEBUG
+                print("[Format] from=\(active.videoFormat.imageResolution) fps=\(active.videoFormat.framesPerSecond) to=\(format.imageResolution) fps=\(format.framesPerSecond)")
+                #endif
+                updated.videoFormat = format
+                restoreFormat = active
+                formatDeadline = now + 4
+                tracking.run(updated)
+                return
+            }
+        }
+        if let previous = restoreFormat, now >= formatDeadline {
+            restoreFormat = nil
+            tracking.run(previous)
+            mask = nil
+            stableSince = nil
+            return
+        }
+        guard let frame = tracking.currentFrame, now - frame.timestamp < 0.5, case .normal = frame.camera.trackingState,
               let orientation = view.window?.windowScene?.interfaceOrientation,
               orientation != .unknown, let depth = DepthSample(frame) else {
             mask = nil
@@ -422,6 +516,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             coverageHint = "正在等待相机曝光稳定"
             return
         }
+        restoreFormat = nil
         let count = currentKeyframes.count
         if !storageFull, count < maxKeyframes, frame.timestamp - lastAttempt >= 0.18 {
             lastAttempt = frame.timestamp
@@ -450,11 +545,10 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         guard highQuality, !storageFull, stillTask == nil, let index = currentKeyframes.indices.last,
               currentKeyframes[index].still == nil else { return }
         guard stillBytes < 400 * 1024 * 1024 else { stillStatus = "静态容量已满"; return }
-        guard let config = tracking.configuration as? ARWorldTrackingConfiguration,
-              config.videoFormat.isRecommendedForHighResolutionFrameCapturing else {
-            stillStatus = "当前格式仅支持 RGB-D"
-            return
-        }
+        guard let config = tracking.configuration as? ARWorldTrackingConfiguration else { return }
+        // RoomPlan can change the streaming format. A recommendation is not
+        // a capability check. Verify the returned dimensions and calibration.
+        let recommended = config.videoFormat.isRecommendedForHighResolutionFrameCapturing
         let t = frame.timestamp, pose = frame.camera.transform
         guard let anchor = stableSince, t > anchor.time, t - anchor.time < 0.6,
               simd_distance(pose.columns.3, anchor.pose.columns.3) < 0.018,
@@ -466,6 +560,9 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         guard t - anchor.time >= 0.18, t - stillAttempt >= 1.2 else { return }
         stableSince = nil
         stillAttempt = t
+        #if DEBUG
+        print("[Still] recommended=\(recommended) preview=\(frame.camera.imageResolution)")
+        #endif
         stillStatus = "拍照中"
         let id = scanID
         let session = tracking
@@ -478,13 +575,16 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
                 let camera = photo.camera
                 let width = CVPixelBufferGetWidth(photo.capturedImage)
                 let height = CVPixelBufferGetHeight(photo.capturedImage)
+                #if DEBUG
+                print("[Still] actual=\(width)x\(height) calibration=\(camera.imageResolution) tracking=\(camera.trackingState) delay=\(photo.timestamp - t) exposure=\(camera.exposureDuration)")
+                #endif
                 guard case .normal = camera.trackingState,
                       photo.timestamp.isFinite, photo.timestamp >= t, photo.timestamp - t < 2,
                       camera.exposureDuration.isFinite, camera.exposureDuration > 0,
                       camera.exposureOffset.isFinite, width * height > previewPixels,
                       width <= 8192, height <= 8192, width * height <= 32_000_000,
                       Int(camera.imageResolution.width) == width, Int(camera.imageResolution.height) == height else {
-                    self.stillStatus = "静态帧无效，继续 RGB-D"
+                    self.stillStatus = width * height <= previewPixels ? "当前格式仅支持 RGB-D" : "静态帧无效，继续 RGB-D"
                     return
                 }
                 let m = camera.transform, k = camera.intrinsics
@@ -531,7 +631,12 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
                 self.stillCount += 1
                 self.stillStatus = "\(width)×\(height)"
             } catch {
-                if self?.scanID == id, !Task.isCancelled { self?.stillStatus = "拍照失败，稍后重试" }
+                #if DEBUG
+                print("[Still] error=\((error as NSError).domain) code=\((error as NSError).code)")
+                #endif
+                if self?.scanID == id, !Task.isCancelled {
+                    self?.stillStatus = recommended ? "拍照失败，稍后重试" : "当前格式拍照失败，继续 RGB-D"
+                }
             }
         }
     }
@@ -851,7 +956,7 @@ private struct RoomScanner: View {
                             Text(scan.coverageHint).font(.subheadline.bold())
                             HStack(spacing: 8) {
                                 legend(.red, "补拍")
-                                legend(.orange, "靠近")
+                                legend(.orange, "细节不足")
                                 legend(.yellow, "横移")
                                 legend(.green, "完成")
                                 legend(.gray, "未知")

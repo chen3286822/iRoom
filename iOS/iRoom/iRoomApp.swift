@@ -176,260 +176,266 @@ struct HomeView: View {
         return keys
     }
 
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    SyncSummary()
-                    Button { searching = true } label: {
-                        HStack {
-                            Image(systemName: "magnifyingglass")
-                            Text("找家具或物品").foregroundStyle(.secondary)
+    private var homeContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                SyncSummary()
+                Button { searching = true } label: {
+                    HStack {
+                        Image(systemName: "magnifyingglass")
+                        Text("找家具或物品").foregroundStyle(.secondary)
+                        Spacer()
+                        Image(systemName: "mic.fill")
+                    }
+                    .padding().background(.background, in: RoundedRectangle(cornerRadius: 18))
+                }
+                if !house.pending.isEmpty {
+                    Button(uploading ? "正在打包高清关键帧与 LiDAR 点云…" : "重试保存到本机 \(house.pending.count) 个房间") {
+                        sync()
+                    }.disabled(uploading)
+                }
+                if isShowingExample {
+                    Button { settings = true } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(.orange)
+                            Text("示例家庭（只读预览 · 三室两卫一厨一书房）")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.primary)
                             Spacer()
-                            Image(systemName: "mic.fill")
+                            Text("设置")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
                         }
-                        .padding().background(.background, in: RoundedRectangle(cornerRadius: 18))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
                     }
-                    if !house.pending.isEmpty {
-                        Button(uploading ? "正在打包高清关键帧与 LiDAR 点云…" : "重试保存到本机 \(house.pending.count) 个房间") {
-                            sync()
-                        }.disabled(uploading)
-                    }
-                    if isShowingExample {
-                        Button { settings = true } label: {
+                }
+                if let room {
+                    roomPicker(room)
+                    previewCard(room)
+                    if house.canManage && !isShowingExample && groupCount > 1 {
+                        Button { composing = true } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: "sparkles")
-                                    .foregroundStyle(.orange)
-                                Text("示例家庭（只读预览 · 三室两卫一厨一书房）")
+                                Image(systemName: "house.lodge")
+                                    .foregroundStyle(.tint)
+                                Text("有 \(groupCount) 组独立扫描的房间，点此拼合为完整家庭")
                                     .font(.footnote.weight(.medium))
                                     .foregroundStyle(.primary)
                                 Spacer()
-                                Text("设置")
+                                Image(systemName: "chevron.right")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
-                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+                            .background(.background, in: RoundedRectangle(cornerRadius: 14))
                         }
                     }
-                    if let room {
-                        roomPicker(room)
-                        previewCard(room)
-                        if house.canManage && !isShowingExample && groupCount > 1 {
-                            Button { composing = true } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "house.lodge")
-                                        .foregroundStyle(.tint)
-                                    Text("有 \(groupCount) 组独立扫描的房间，点此拼合为完整家庭")
-                                        .font(.footnote.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(.background, in: RoundedRectangle(cornerRadius: 14))
+                    if house.canManage && splitHintCount > 0 {
+                        Button { splitting = true } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "scissors")
+                                    .foregroundStyle(.tint)
+                                Text("检测到 \(splitHintCount) 处可能连通的区域，点此拆分")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
                             }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.background, in: RoundedRectangle(cornerRadius: 14))
                         }
-                        if house.canManage && splitHintCount > 0 {
-                            Button { splitting = true } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "scissors")
-                                        .foregroundStyle(.tint)
-                                    Text("检测到 \(splitHintCount) 处可能连通的区域，点此拆分")
-                                        .font(.footnote.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(.background, in: RoundedRectangle(cornerRadius: 14))
-                            }
-                        }
-                        HStack {
-                            Text("\(visible.flatMap(\.furniture).count) 件家具").font(.headline)
-                            Spacer()
-                        }
-                        furnitureList
-                    } else if isShowingExample {
-                        ProgressView("正在加载示例家庭…")
-                            .frame(maxWidth: .infinity, minHeight: 240)
-                    } else {
-                        ContentUnavailableView("还没有房间", systemImage: "viewfinder",
-                                               description: Text("从一间房开始，沿墙缓慢移动手机。"))
-                            .frame(minHeight: 280)
-                        Button { scanning = true } label: {
-                            Label("扫描房间", systemImage: "viewfinder").frame(maxWidth: .infinity)
-                        }.buttonStyle(.borderedProminent).controlSize(.large)
-                            .disabled(!house.pending.isEmpty || uploading)
-                        if !house.paired {
-                            Button("连接 电脑或 NAS") { pairing = true }.frame(maxWidth: .infinity)
-                        }
-                        Button("浏览示例家庭") {
-                            hideExampleWhenEmpty = false
-                            whole = true
-                        }
-                        .frame(maxWidth: .infinity)
                     }
-                }.padding()
-            }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(activeHome.home)
-            .toolbar {
-                Menu {
-                    Button("刷新数据", systemImage: "arrow.clockwise") { Task { await refresh() } }
-                        .disabled(house.busy)
-                    Button(house.paired ? "重新配对" : "连接 电脑或 NAS", systemImage: "network") { pairing = true }
-                        .disabled(house.busy || !house.pending.isEmpty)
-                    Button("导出到电脑", systemImage: "externaldrive") { exportingScan = true }
-                        .disabled(house.busy || isShowingExample || room?.frames == nil || uploading)
-                    Button("扫描新房间", systemImage: "plus.viewfinder") { scanning = true }
+                    HStack {
+                        Text("\(visible.flatMap(\.furniture).count) 件家具").font(.headline)
+                        Spacer()
+                    }
+                    furnitureList
+                } else if isShowingExample {
+                    ProgressView("正在加载示例家庭…")
+                        .frame(maxWidth: .infinity, minHeight: 240)
+                } else {
+                    ContentUnavailableView("还没有房间", systemImage: "viewfinder",
+                                           description: Text("从一间房开始，沿墙缓慢移动手机。"))
+                        .frame(minHeight: 280)
+                    Button { scanning = true } label: {
+                        Label("扫描房间", systemImage: "viewfinder").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).controlSize(.large)
                         .disabled(!house.pending.isEmpty || uploading)
-                    Button("第一人称漫游", systemImage: "figure.walk") { walking = true }
-                        .disabled(room == nil)
-                    Button("拼合完整家庭", systemImage: "square.grid.2x2") { composing = true }
-                        .disabled(!house.canManage || isShowingExample || room == nil || (groupCount < 2 && groupRooms.count < 2))
-                    Button("拆分房间", systemImage: "scissors") { splitting = true }
-                        .disabled(!house.canManage || isShowingExample || room == nil || whole)
-                    Button("AI 拼合房间", systemImage: "square.on.square") { stitching = true }
-                        .disabled(!house.canManage || isShowingExample || groupCount < 2)
-                    Divider()
-                    Button("删除当前房间", systemImage: "trash", role: .destructive) {
-                        roomToDelete = room
+                    if !house.paired {
+                        Button("连接 电脑或 NAS") { pairing = true }.frame(maxWidth: .infinity)
                     }
-                    .disabled(isShowingExample || !(room.map { house.canDelete($0) } ?? false) || whole || !house.pending.isEmpty || uploading || deleting)
-                    Divider()
-                    Button("设置", systemImage: "gearshape") { settings = true }
-                    if house.paired {
-                        Button("断开配对", systemImage: "wifi.slash", role: .destructive) { disconnecting = true }
-                            .disabled(house.busy || !house.pending.isEmpty || uploading || deleting)
+                    Button("浏览示例家庭") {
+                        hideExampleWhenEmpty = false
+                        whole = true
                     }
-                } label: { Image(systemName: "ellipsis.circle") }
-            }
-            .sheet(isPresented: $pairing) { PairView() }
-            .confirmationDialog("断开配对？", isPresented: $disconnecting, titleVisibility: .visible) {
-                Button("清除配对并返回本机家庭", role: .destructive) {
-                    do { try house.unpair() } catch { self.error = error.localizedDescription }
+                    .frame(maxWidth: .infinity)
                 }
-            } message: {
-                Text("服务器数据不变。本机保留缓存和 \(house.waiting) 项待同步内容，重新连接同一地址后可继续。")
+            }.padding()
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .navigationTitle(activeHome.home)
+    }
+
+    private var homeMenu: some View {
+        Menu {
+            Button("刷新数据", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                .disabled(house.busy)
+            Button(house.paired ? "重新配对" : "连接 电脑或 NAS", systemImage: "network") { pairing = true }
+                .disabled(house.busy || !house.pending.isEmpty)
+            Button("导出到电脑", systemImage: "externaldrive") { exportingScan = true }
+                .disabled(house.busy || isShowingExample || room?.frames == nil || uploading)
+            Button("扫描新房间", systemImage: "plus.viewfinder") { scanning = true }
+                .disabled(!house.pending.isEmpty || uploading)
+            Button("第一人称漫游", systemImage: "figure.walk") { walking = true }
+                .disabled(room == nil)
+            Button("拼合完整家庭", systemImage: "square.grid.2x2") { composing = true }
+                .disabled(!house.canManage || isShowingExample || room == nil || (groupCount < 2 && groupRooms.count < 2))
+            Button("拆分房间", systemImage: "scissors") { splitting = true }
+                .disabled(!house.canManage || isShowingExample || room == nil || whole)
+            Button("AI 拼合房间", systemImage: "square.on.square") { stitching = true }
+                .disabled(!house.canManage || isShowingExample || groupCount < 2)
+            Divider()
+            Button("删除当前房间", systemImage: "trash", role: .destructive) {
+                roomToDelete = room
             }
-            .task { await house.reconnect() }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { Task { await house.reconnect() } }
+            .disabled(isShowingExample || !(room.map { house.canDelete($0) } ?? false) || whole || !house.pending.isEmpty || uploading || deleting)
+            Divider()
+            Button("设置", systemImage: "gearshape") { settings = true }
+            if house.paired {
+                Button("断开配对", systemImage: "wifi.slash", role: .destructive) { disconnecting = true }
+                    .disabled(house.busy || !house.pending.isEmpty || uploading || deleting)
             }
-            .refreshable { await refresh() }
-            .task(id: isShowingExample) {
-                guard isShowingExample else { return }
-                do {
-                    try await house.loadExample()
-                    whole = true
-                } catch {
-                    if !Task.isCancelled { self.error = error.localizedDescription }
+        } label: { Image(systemName: "ellipsis.circle") }
+    }
+
+    var body: some View {
+        NavigationStack {
+            homeContent
+                .toolbar { homeMenu }
+                .sheet(isPresented: $pairing) { PairView() }
+                .confirmationDialog("断开配对？", isPresented: $disconnecting, titleVisibility: .visible) {
+                    Button("清除配对并返回本机家庭", role: .destructive) {
+                        do { try house.unpair() } catch { self.error = error.localizedDescription }
+                    }
+                } message: {
+                    Text("服务器数据不变。本机保留缓存和 \(house.waiting) 项待同步内容，重新连接同一地址后可继续。")
                 }
-            }
-            .task(id: [house.address ?? ""] + mediaLoadKeys) {
-                do { try await house.loadModels(visible) }
-                catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-            }
-            .fullScreenCover(isPresented: $scanning) {
-                ScanView { scans in
-                    house.pending = scans
-                    sync()
+                .task { await house.reconnect() }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { Task { await house.reconnect() } }
                 }
-            }
-            .fullScreenCover(isPresented: $walking) {
-                if let room {
-                    WalkthroughView(rooms: groupRooms, initialRoom: room)
+                .refreshable { await refresh() }
+                .task(id: isShowingExample) {
+                    guard isShowingExample else { return }
+                    do {
+                        try await house.loadExample()
+                        whole = true
+                    } catch {
+                        if !Task.isCancelled { self.error = error.localizedDescription }
+                    }
                 }
-            }
-            .sheet(item: $editor) { item in
-                FurnitureEditor(room: item.room, id: item.id, revision: item.revision)
-            }
-            .sheet(isPresented: $searching) {
-                SearchView(useExample: isShowingExample) { hit in
-                    whole = false
-                    roomID = hit.roomId
-                    selected = hit.furnitureId
+                .task(id: [house.address ?? ""] + mediaLoadKeys) {
+                    do { try await house.loadModels(visible) }
+                    catch { if !Task.isCancelled { self.error = error.localizedDescription } }
                 }
-            }
-            .sheet(isPresented: $exportingScan) {
-                if let room { ScanExportView(room: room) }
-            }
-            .sheet(isPresented: $settings) {
-                HomeSettingsSheet(
-                    hasRealHome: !home.rooms.isEmpty,
-                    showExample: Binding(
-                        get: { isShowingExample },
-                        set: { value in
-                            if home.rooms.isEmpty {
-                                hideExampleWhenEmpty = !value
-                            } else {
-                                showExampleWhenHasHome = value
+                .fullScreenCover(isPresented: $scanning) {
+                    ScanView { scans in
+                        house.pending = scans
+                        sync()
+                    }
+                }
+                .fullScreenCover(isPresented: $walking) {
+                    if let room {
+                        WalkthroughView(rooms: groupRooms, initialRoom: room)
+                    }
+                }
+                .sheet(item: $editor) { item in
+                    FurnitureEditor(room: item.room, id: item.id, revision: item.revision)
+                }
+                .sheet(isPresented: $searching) {
+                    SearchView(useExample: isShowingExample) { hit in
+                        whole = false
+                        roomID = hit.roomId
+                        selected = hit.furnitureId
+                    }
+                }
+                .sheet(isPresented: $exportingScan) {
+                    if let room { ScanExportView(room: room) }
+                }
+                .sheet(isPresented: $settings) {
+                    HomeSettingsSheet(
+                        hasRealHome: !home.rooms.isEmpty,
+                        showExample: Binding(
+                            get: { isShowingExample },
+                            set: { value in
+                                if home.rooms.isEmpty {
+                                    hideExampleWhenEmpty = !value
+                                } else {
+                                    showExampleWhenHasHome = value
+                                }
+                                if value { whole = true }
+                                roomID = nil
+                                selected = nil
                             }
-                            if value { whole = true }
-                            roomID = nil
+                        )
+                    )
+                }
+                .sheet(isPresented: Binding(
+                    get: { exampleFurniture != nil },
+                    set: { if !$0 { exampleFurniture = nil } }
+                )) {
+                    if let pair = exampleFurniture {
+                        ExampleFurnitureSheet(room: pair.room, furniture: pair.furniture)
+                    }
+                }
+                .sheet(isPresented: $composing) {
+                    if let room {
+                        ComposeHomeView(home: home, baseRoom: room) { id in
+                            roomID = id
+                            whole = true
                             selected = nil
                         }
-                    )
-                )
-            }
-            .sheet(isPresented: Binding(
-                get: { exampleFurniture != nil },
-                set: { if !$0 { exampleFurniture = nil } }
-            )) {
-                if let pair = exampleFurniture {
-                    ExampleFurnitureSheet(room: pair.room, furniture: pair.furniture)
+                    }
                 }
-            }
-            .sheet(isPresented: $composing) {
-                if let room {
-                    ComposeHomeView(home: home, baseRoom: room) { id in
+                .sheet(isPresented: $stitching) {
+                    StitchView(home: home) { id in
                         roomID = id
                         whole = true
                         selected = nil
                     }
                 }
-            }
-            .sheet(isPresented: $stitching) {
-                StitchView(home: home) { id in
-                    roomID = id
-                    whole = true
-                    selected = nil
-                }
-            }
-            .sheet(isPresented: $splitting) {
-                if let room {
-                    SplitRoomView(room: room, revision: home.revision) { id in
-                        roomID = id
-                        whole = true
-                        selected = nil
+                .sheet(isPresented: $splitting) {
+                    if let room {
+                        SplitRoomView(room: room, revision: home.revision) { id in
+                            roomID = id
+                            whole = true
+                            selected = nil
+                        }
                     }
                 }
-            }
-            .sheet(isPresented: $layout) {
-                if let room { LayoutView(room: room, home: home) }
-            }
-            .alert(
-                "删除房间？",
-                isPresented: Binding(
-                    get: { roomToDelete != nil },
-                    set: { if !$0 { roomToDelete = nil } }
-                ),
-                presenting: roomToDelete
-            ) { target in
-                Button("取消", role: .cancel) { roomToDelete = nil }
-                Button("确认删除", role: .destructive) { deleteRoom(target) }
-            } message: { target in
-                Text("将删除「\(target.name)」及其家具、全部库存和布局记录，无法撤销。")
-            }
-            .notice($error)
+                .sheet(isPresented: $layout) {
+                    if let room { LayoutView(room: room, home: home) }
+                }
+                .alert(
+                    "删除房间？",
+                    isPresented: Binding(
+                        get: { roomToDelete != nil },
+                        set: { if !$0 { roomToDelete = nil } }
+                    ),
+                    presenting: roomToDelete
+                ) { target in
+                    Button("取消", role: .cancel) { roomToDelete = nil }
+                    Button("确认删除", role: .destructive) { deleteRoom(target) }
+                } message: { target in
+                    Text("将删除「\(target.name)」及其家具、全部库存和布局记录，无法撤销。")
+                }
+                .notice($error)
         }
         .onChange(of: shouldStayAwake) { _, active in
             UIApplication.shared.isIdleTimerDisabled = active

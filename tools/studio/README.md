@@ -1,6 +1,6 @@
 # iRoom Studio · Windows 与 macOS
 
-Windows 采用原生 WPF 界面，Mac 仍使用 Tk 界面，两端共用 Python 训练核心。Windows x64 已在 RTX 5080 上实测。Apple Silicon 的打包路径待在 Mac 验收。当前为本地开发版，尚未签名或公证。
+Windows 使用 WPF，Apple Silicon Mac 使用 SwiftUI、AppKit 和 Metal，均通过私有管道调用同一 StudioCore。Python 运行时随核心分发。Mac 开发版采用本机临时签名，未公证。
 
 ## 用电脑重建
 
@@ -27,7 +27,7 @@ Windows USB 使用 [iMobileDevice-net 1.3.17](https://www.nuget.org/packages/iMo
 
 ## 构建与验收
 
-在仓库根目录用带 Tk 的原生 Python 3.10 或 3.11 建立独立虚拟环境。Windows 使用 x64 和 .NET SDK 9 或更新版本，需安装 .NET Framework 4.8 开发包，运行时使用系统 .NET Framework 4.8。Mac 使用 arm64。构建器从 [Brush 0.3.0 官方发布](https://github.com/ArthurBrussee/brush/releases/tag/v0.3.0) 下载对应平台的归档并核验固定 SHA-256。Brush 的 Apache 2.0 许可及说明保留在 brush-0.3.0 下。
+在仓库根目录用原生 Python 3.10 或 3.11 建立独立虚拟环境。Windows 使用 x64 和 .NET SDK 9 或更新版本，需安装 .NET Framework 4.8 开发包，运行时使用系统 .NET Framework 4.8。Mac 使用 arm64，需 Xcode 和 macOS 14 以上。构建器从 [Brush 0.3.0 官方发布](https://github.com/ArthurBrussee/brush/releases/tag/v0.3.0) 下载对应平台的归档并核验固定 SHA-256。Brush 的 Apache 2.0 许可及说明保留在 brush-0.3.0 下。
 
 ```sh
 python -m pip install "pyinstaller>=6.10,<7" "pillow>=11,<13"
@@ -38,11 +38,11 @@ python -m tools.studio.scan sample.zip
 python -m unittest AITest.Integration.test_studio -v
 ```
 
-构建缓存、临时文件与发布包分别位于仓库内已被 Git 忽略的 `artifacts/studio/cache`、`artifacts/studio/build` 和 `artifacts/studio/dist`。Windows 的 EXE 在 dist/0.3.0/iRoom Studio 文件夹，ZIP 在 dist/0.3.0 下。家庭数据库和训练任务仍属于用户数据，不随重建发布包而移除。Windows 可运行 `"iRoom Studio.exe" --smoke sample.iroomscan`，这会启动隐藏窗口、完成 100 步训练并载入结果预览。使用 --check-ui 后接输出目录可验证来源切换并保存窗口渲染图。设置环境变量 IROOM_GPU_TEST=1 可启用真实训练、取消和临时家庭发布测试。Mac 需验证 .app 中 Brush 的执行权限、Metal、局域网访问与休眠断言。
+构建缓存、临时文件与发布包分别位于仓库内已被 Git 忽略的 `artifacts/studio/cache`、`artifacts/studio/build` 和 `artifacts/studio/dist`。Windows 的 EXE 在 dist/0.3.0/iRoom Studio 文件夹，ZIP 在 dist/0.3.0 下。家庭数据库和训练任务仍属于用户数据，不随重建发布包而移除。Windows 可运行 `"iRoom Studio.exe" --smoke sample.iroomscan`，这会启动隐藏窗口、完成 100 步训练并载入结果预览。使用 --check-ui 后接输出目录可验证来源切换并保存窗口渲染图。设置环境变量 IROOM_GPU_TEST=1 可启用真实训练、取消和临时家庭发布测试。Mac 打开 dist/0.3.0/iRoom Studio.app，选择或拖入文件。支持访达、隔空投送、家庭服务、共享和重建记录。运行 python -m tools.studio.desktop --smoke /path/to/new.iroomscan 可验证 100 步和 Metal 读回。M3 Pro 实测通过，配对、局域网共享、发布和休眠断言仍需独立验收。
 
 ## 共用核心和原生 UI
 
-`core.py` 管理 Job、Source、LocalServer 与系统适配，复用 tools/splat 的下载、转换和发布。Mac 桌面入口直接调用核心。Windows 通过随包的 StudioCore.exe 调用同一协议。开发时可调用 `python -m tools.studio.protocol`，每个进程从标准输入读一行 UTF-8 JSON，标准输出每行一个 JSON 事件。不要通过命令行参数或日志传配对码。
+`core.py` 管理 Job、Source、LocalServer 与系统适配，复用 tools/splat 的下载、转换和发布。Mac 入口为 mac/App.swift，核心位于 Contents/Resources/StudioCore。Windows 通过随包的 StudioCore.exe 调用同一协议。开发时可调用 `python -m tools.studio.protocol`，每个进程从标准输入读一行 UTF-8 JSON，标准输出每行一个 JSON 事件。不要通过命令行参数或日志传配对码。
 
 - `{"action":"train","archive":"sample.iroomscan","steps":100}` 启动本机任务。folder 事件返回任务目录。
 - rooms 需要 address、code，返回 revision 和房间列表。服务端 train 需要 address、code、room、revision 和 steps。

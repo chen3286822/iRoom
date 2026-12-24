@@ -60,7 +60,7 @@ git status -sb
 
 ## 桌面端进展 · Windows 与 Mac 共享核心
 
-2026-12-24 已实现 [Studio 共享核心、桌面界面和构建入口](../tools/studio/README.md)。在 Windows 上已用 RTX 5080 完成合成场景 30000 步训练、真实 GPU 取消、独立家庭发布与便携包解压启动测试。在 Mac 上继续使用 tools/studio，Windows 已使用原生 WPF 前端，发布目录为仓库内的 artifacts/studio/dist。Mac 先验收 arm64 打包、Metal、文件权限、配对和休眠，再决定是否替换 Tk 界面。不要复制训练与发布逻辑。后文为初始设计目标，当前 Windows 实现不包含自动领取、优化器断点恢复或系统凭据持久化。
+2026-12-24 已实现 [Studio 共享核心、桌面界面和构建入口](../tools/studio/README.md)。在 Windows 上已用 RTX 5080 完成合成场景 30000 步训练、真实 GPU 取消、独立家庭发布与便携包解压启动测试。Mac 已换为 SwiftUI + Metal，Windows 使用 WPF，两端均通过私有管道调用 StudioCore，发布目录为 artifacts/studio/dist。Mac 已验证 arm64 打包、本地训练和 Metal 回读，配对、共享与休眠待验收。不要复制训练与发布逻辑。后文为初始设计目标，当前 Windows 实现不包含自动领取、优化器断点恢复或系统凭据持久化。
 
 ## 第二阶段 · iRoom Studio for Mac
 

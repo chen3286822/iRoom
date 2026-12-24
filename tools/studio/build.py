@@ -83,15 +83,15 @@ def main():
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--console" if windows else "--windowed",
+        "--console",
         "--onedir",
         "--noupx",
         "--name",
-        "StudioCore" if windows else "iRoom Studio",
+        "StudioCore",
         "--paths",
         str(repo),
         "--distpath",
-        str(output if windows else dist),
+        str(output if windows else build / "core"),
         "--specpath",
         str(build),
         "--workpath",
@@ -113,9 +113,12 @@ def main():
             ]
     if windows:
         cmd += ["--add-data", f"{usb_libraries(cache)}:usb"]
-    entry = "protocol.py" if windows else "desktop.py"
+    entry = "protocol.py"
     subprocess.run(cmd + [str(repo / "tools/studio" / entry)], check=True, cwd=repo)
-    if windows:
+    if not windows:
+        from tools.studio.mac.build import package
+        package(repo, build, dist)
+    else:
         icon = build / "iRoom.ico"
         from PIL import Image
 

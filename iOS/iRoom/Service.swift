@@ -139,6 +139,9 @@ final class Household: ObservableObject {
         #if DEBUG && targetEnvironment(simulator)
         let env = ProcessInfo.processInfo.environment
         return env["IROOM_TEST_URL"] != nil || env["IROOM_TEST_OFFLINE"] != nil
+        #elseif DEBUG
+        // Device capture checks must never reconnect to the owner's paired home.
+        return ProcessInfo.processInfo.environment["IROOM_TEST_OFFLINE"] == "1"
         #else
         return false
         #endif

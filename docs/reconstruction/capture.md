@@ -6,11 +6,11 @@
 
 每帧 photo 取 frame_0000 起的连续编号，对应 images/frame_0000.jpg 和 depth/frame_0000.bin。width、height 是保存的 JPEG 像素宽高。pose 为相机到世界的列主序 4×4，单位米，右、上、向后为正。intrinsics 为 JPEG 像素标定的列主序 3×3。timestamp 是 ARFrame 系统运行秒，exposure 是曝光秒，bias 为曝光偏置 EV，sharpness 为缩略图拉普拉斯方差。depthSource 记录 sceneDepth 或 smoothedSceneDepth。禁止把平滑深度标为原始观测。
 
-depthWidth × depthHeight 个小端 Float32 米制光轴深度，紧接相同数量的 UInt8 置信度，按原图方向、从上到下行优先，无行填充。置信度 0、1、2 分别为低、中、高。非有限或非正深度无效。深度内参按宽高比分别缩放 JPEG 内参。反投影使用像素中心、翻转 y 和 z。消费端按可靠性过滤，无同步深度和置信度时不提交该帧。缩放与显示方向变换独立。静态照片与 IMU 按下列规则记录。传感器硬件延迟和卷帘读出时间仍待实测。
+depthWidth × depthHeight 个小端 Float32 米制光轴深度，紧接相同数量的 UInt8 置信度，按原图方向、从上到下行优先，无行填充。置信度 0、1、2 分别为低、中、高。非有限或非正深度无效。Studio 仅对位姿右下角与 1 的绝对误差允许 1e-6，底行前三项仍须为零。只在派生训练矩阵中将右下角置为 1，原始清单不变。深度内参按宽高比分别缩放 JPEG 内参。反投影使用像素中心、翻转 y 和 z。消费端按可靠性过滤，无同步深度和置信度时不提交该帧。缩放与显示方向变换独立。静态照片与 IMU 按下列规则记录。传感器硬件延迟和卷帘读出时间仍待实测。
 
 ## 静态照片与运动同步
 
-- 高清模式请求 [Apple 推荐配置](https://developer.apple.com/documentation/arkit/arconfiguration/recommendedvideoformatforhighresolutionframecapturing)，RoomPlan 运行后检查实际 videoFormat。画面稳定约 180 ms，位移小于 1.8 cm 且转角约 1.4° 内时，用 [ARSession.captureHighResolutionFrame](https://developer.apple.com/documentation/arkit/arsession/capturehighresolutionframe(completion:)) 自动请求。单次只允许一个请求，相邻尝试至少间隔 1.2 秒。每个关键帧至多触发一张。清晰度门槛及移动阈值为初值。标准模式仅保存 RGB-D 和 IMU。
+- 高清模式请求 [Apple 推荐配置](https://developer.apple.com/documentation/arkit/arconfiguration/recommendedvideoformatforhighresolutionframecapturing)，RoomPlan 运行后检查实际 videoFormat。高清模式在 RoomPlan 启动后若格式被替换，复制实际追踪配置并重试推荐格式一次，四秒内未恢复有效追踪和深度则回退。推荐标志为假时仍可尝试拍照，以返回尺寸、标定与质量检查决定是否接收。画面稳定约 180 ms，位移小于 1.8 cm 且转角约 1.4° 内时，用 [ARSession.captureHighResolutionFrame](https://developer.apple.com/documentation/arkit/arsession/capturehighresolutionframe(completion:)) 自动请求。单次只允许一个请求，相邻尝试至少间隔 1.2 秒。每个关键帧至多触发一张。清晰度门槛及移动阈值为初值。标准模式仅保存 RGB-D 和 IMU。
 - 可选 frames[i].still 对应 stills/frame_NNNN.jpg，编号只关联触发记录。静态照片的 timestamp、pose、intrinsics、width、height、exposure、bias、sharpness、imu 全部独立。只接收实际像素总数大于视频帧且标定尺寸匹配的照片。静态照片没有深度关联，不能直接套用触发帧的 LiDAR 或姿态。不能假定静态照片的时间在下一张 RGB-D 之前。静态照片上限 400 MiB，RGB-D 加静态图共用 1000 MiB 预算，另留传感器及归档空间。
 - 以 [ARFrame.timestamp](https://developer.apple.com/documentation/arkit/arframe/timestamp) 和 [CMLogItem.timestamp](https://developer.apple.com/documentation/coremotion/cmlogitem/timestamp) 的秒值直接匹配，不使用回调到达时间或墙钟。假设两路在设备运行期间使用一致的单调时间基准。未估计硬件时延、镜头与设备轴变换、滚动读出方向和行时间。同步标记代表采样覆盖情况，不能作为硬件对时精度证明。
 - 根字段 motion 为 {"gyro": N, "accel": M}。各请求 100 Hz，保留原始测量时间戳，按设备轴记录旋转速率 rad/s 与含重力加速度 g。每通道最多 300000 条。数量为零时省略对应文件。imu/gyro.bin 与 imu/accel.bin 分别按小端 <dfff 重复存放时间戳 Float64 和 xyz 三个 Float32，每样本 20 字节。每间房重新开始，传感器缺失不阻塞扫描。
@@ -19,9 +19,10 @@ depthWidth × depthHeight 个小端 Float32 米制光轴深度，紧接相同数
 
 ## Mac 与真机快速验收
 
-从仓库根目录运行以下命令。第一项使用与 Python 相同的两路异步样本，第二项编译真机路径。签名安装仍在 Xcode 中完成。
+从仓库根目录运行以下命令。分别检查覆盖格、异步运动样本和真机路径构建。签名安装仍在 Xcode 中完成。
 
 ```sh
+swiftc iOS/iRoom/CoverageGrid.swift AITest/Integration/CheckCoverage.swift -o "$TMPDIR/iroom-grid" && "$TMPDIR/iroom-grid"
 swiftc iOS/iRoom/ScanMotion.swift AITest/Integration/CheckMotion.swift -o "$TMPDIR/iroom-motion-check" && "$TMPDIR/iroom-motion-check"
 xcodebuild -project iOS/iRoom.xcodeproj -scheme iRoom -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 ```
@@ -39,7 +40,7 @@ python3 -m tools.studio.check_capture "/path/to/new.iroomscan"
 
 ## 覆盖引导
 
-预览使用当前可见深度回查房间坐标中的表面格，屏幕方向和裁切使用 ARFrame.displayTransform。每格只累计成功落盘的不同视角。红缺照片，橙建议靠近或稳住，黄需横移，绿代表采集条件达标，灰为不可靠。纯色墙可能保守地维持橙色，不得伪造完成率。当前画面外和从未发现的区域不能从可见像素推算。初始阈值见 SurfaceCoverage.swift，必须用实测校准。
+预览使用当前可见深度回查房间坐标中的表面格，屏幕方向和裁切使用 ARFrame.displayTransform。每格只累计成功落盘的不同视角。保留两个相隔较远的参考方向，约 11° 视差才变绿，避免中间首帧漏掉左右两侧的组合。原地停稳不会增加视差。约一米处建议横移 25–35 cm。红缺照片，橙建议靠近或稳住，黄需横移，绿代表采集条件达标，灰为不可靠。纯色墙可能保守地维持橙色，不得伪造完成率。当前画面外和从未发现的区域不能从可见像素推算。初始阈值见 SurfaceCoverage.swift，必须用实测校准。
 
 ## 测试步骤
 

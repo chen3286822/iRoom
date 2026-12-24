@@ -12,6 +12,10 @@ private struct SplatUniforms {
     var formatVersion: Int32
 }
 
+#if os(macOS)
+typealias SplatHostView = MacWalkView
+#else
+typealias SplatHostView = UIView
 /// 零依赖原生 Metal 3D Gaussian Splatting 渲染视图。
 /// 同时支持：
 /// - 高精度 `IRGS` v1（32B 头 + 32B/splat：`float32 pos + half3 scale + half alpha + half4 rot + uchar4 rgb`）
@@ -31,7 +35,9 @@ struct SplatViewport: UIViewRepresentable {
     }
 }
 
-final class SplatMTKContainer: UIView, MTKViewDelegate {
+#endif
+
+final class SplatMTKContainer: SplatHostView, MTKViewDelegate {
     private let mtkView = MTKView()
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
@@ -50,16 +56,31 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
     private let sortBuckets = 16384
     private var loadedURL: URL?
 
+    #if !os(macOS)
     private var rooms: [Room]
     private var walls: [WalkGeometry.WallSegment] = []
     private var state: WalkCameraState
     private var lastLookStart: (yaw: Float, pitch: Float) = (0, 0)
+    #endif
     private var lastSortPos: SIMD3<Float> = SIMD3(999, 999, 999)
     private var lastSortFwd: SIMD3<Float> = SIMD3(0, 0, 1)
     private var sorting = false
     private let sortQueue = DispatchQueue(label: "iroom.splat.sort", qos: .userInteractive)
     private var lastTimestamp: CFTimeInterval = CACurrentMediaTime()
 
+    #if os(macOS)
+    init(splatURL: URL) {
+        device = MTLCreateSystemDefaultDevice()
+        queue = device?.makeCommandQueue()
+        super.init(frame: .zero)
+        setup(splatURL)
+    }
+
+    override func layout() {
+        super.layout()
+        mtkView.frame = bounds
+    }
+    #else
     init(rooms: [Room], splatURL: URL, state: WalkCameraState) {
         self.rooms = rooms
         self.state = state
@@ -67,19 +88,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         self.queue = device?.makeCommandQueue()
         super.init(frame: .zero)
 
-        mtkView.device = device
-        // 采用屏幕原生倍率，便于对照同一机位的高清细节。
-        mtkView.contentScaleFactor = UIScreen.main.scale
-        // 与 Brush / 3DGS 训练一致：在 sRGB 空间直接预乘混合，避免 pow(2.2) 导致的色彩和透明度偏移。
-        mtkView.colorPixelFormat = .bgra8Unorm
-        mtkView.clearColor = MTLClearColor(red: 0.08, green: 0.09, blue: 0.10, alpha: 1.0)
-        mtkView.preferredFramesPerSecond = 60
-        mtkView.isPaused = false
-        mtkView.enableSetNeedsDisplay = false
-        mtkView.delegate = self
-        addSubview(mtkView)
-
-        buildPipeline()
+        setup(splatURL)
         walls = WalkGeometry.solidWalls(for: rooms)
         if let first = rooms.first, state.currentRoomID == nil {
             let spawn = WalkGeometry.spawnPoint(in: first)
@@ -92,15 +101,36 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleLook))
         pan.maximumNumberOfTouches = 1
         mtkView.addGestureRecognizer(pan)
-
-        loadSplat(from: splatURL)
     }
-
-    required init?(coder: NSCoder) { nil }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         mtkView.frame = bounds
+    }
+
+    #endif
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setup(_ splatURL: URL) {
+        mtkView.device = device
+        // 采用屏幕原生倍率，便于对照同一机位的高清细节。
+        #if os(macOS)
+        if checkDraw { mtkView.framebufferOnly = false }
+        #else
+        mtkView.contentScaleFactor = UIScreen.main.scale
+        #endif
+        // 与 Brush / 3DGS 训练一致：在 sRGB 空间直接预乘混合，避免 pow(2.2) 导致的色彩和透明度偏移。
+        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.clearColor = MTLClearColor(red: 0.08, green: 0.09, blue: 0.10, alpha: 1.0)
+        mtkView.preferredFramesPerSecond = 60
+        mtkView.isPaused = false
+        mtkView.enableSetNeedsDisplay = false
+        mtkView.delegate = self
+        addSubview(mtkView)
+
+        buildPipeline()
+        loadSplat(from: splatURL)
     }
 
     private func buildPipeline() {
@@ -301,6 +331,7 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         pipeline = try? device.makeRenderPipelineState(descriptor: desc)
     }
 
+    #if !os(macOS)
     func update(rooms: [Room], splatURL: URL, state: WalkCameraState) {
         self.rooms = rooms
         self.state = state
@@ -309,6 +340,8 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             loadSplat(from: splatURL)
         }
     }
+
+    #endif
 
     private func loadSplat(from url: URL) {
         loadedURL = url
@@ -448,6 +481,9 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         let dt = Float(min(0.08, max(0.0, now - lastTimestamp)))
         lastTimestamp = now
 
+        #if os(macOS)
+        state.move(dt)
+        #else
         if let req = state.teleportRequest {
             state.teleportRequest = nil
             if let pt = req.point {
@@ -487,8 +523,10 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         } else if abs(pos.y - state.position.y) > 0.001 {
             state.position = pos
         }
+    #endif
     }
 
+    #if !os(macOS)
     @objc private func handleLook(_ gesture: UIPanGestureRecognizer) {
         if gesture.state == .began {
             lastLookStart = (state.yaw, state.pitch)
@@ -497,6 +535,8 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
         state.yaw = lastLookStart.yaw - Float(delta.x) * 0.0055
         state.pitch = max(-1.15, min(1.15, lastLookStart.pitch - Float(delta.y) * 0.0045))
     }
+
+    #endif
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
@@ -554,6 +594,12 @@ final class SplatMTKContainer: UIView, MTKViewDelegate {
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: drawCount)
         }
         enc.endEncoding()
+        #if os(macOS)
+        if checkDraw, drawCount > 0 {
+            checkDraw = false
+            checkFrame(drawable.texture, command: cmd)
+        }
+        #endif
         cmd.present(drawable)
         cmd.commit()
     }
