@@ -18,7 +18,8 @@ Examples:
 import argparse
 from contextlib import nullcontext
 import json
-import shutil
+import hashlib
+import struct
 import subprocess
 import tempfile
 import time
@@ -48,19 +49,34 @@ class Client:
     def download(self, media_id: str, dest: Path):
         req = urllib.request.Request(f"{self.base}/media/{media_id}", headers=self._headers())
         with urllib.request.urlopen(req, timeout=180) as r:
-            with dest.open("wb") as stream:
-                shutil.copyfileobj(r, stream)
+            size = int(r.headers.get("Content-Length", -1))
+            if r.status != 200 or not 0 < size <= 1024**3:
+                raise ValueError("Invalid media response or length")
+            digest = hashlib.sha256()
+            with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as stream:
+                part = Path(stream.name)
+                try:
+                    for block in iter(lambda: r.read(1024**2), b""):
+                        stream.write(block)
+                        digest.update(block)
+                    if stream.tell() != size or digest.hexdigest() != r.headers.get("X-Content-SHA256"):
+                        raise ValueError("Incomplete media or missing/incorrect server SHA-256")
+                    stream.close()
+                    part.replace(dest)
+                    return digest.hexdigest()
+                finally:
+                    stream.close()
+                    part.unlink(missing_ok=True)
 
     def upload(self, path: Path, ext: str) -> str:
-        data = path.read_bytes()
-        req = urllib.request.Request(
-            f"{self.base}/media?ext={ext}",
-            data=data,
-            headers=self._headers({"Content-Length": str(len(data))}),
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=300) as r:
-            return json.loads(r.read().decode("utf-8"))["id"]
+        with path.open("rb") as data:
+            req = urllib.request.Request(
+                f"{self.base}/media?ext={ext}", data=data,
+                headers=self._headers({"Content-Length": str(path.stat().st_size)}),
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=300) as r:
+                return json.loads(r.read().decode("utf-8"))["id"]
 
     def attach_splat(self, room_id: str, splat_id: str, revision: int):
         body = json.dumps({"revision": revision, "roomId": room_id, "splat": splat_id}).encode("utf-8")
@@ -74,9 +90,35 @@ class Client:
             return json.loads(r.read().decode("utf-8"))
 
 
+def target(state, room_id):
+    room = next((r for r in state["rooms"] if r["id"] == room_id), None)
+    if not room:
+        raise ValueError("Room no longer exists")
+    return state["revision"], room.get("frames"), room.get("splat")
+
+
+def validate_model(path, count, mode):
+    size = path.stat().st_size
+    if size > 256 * 1024**2:
+        raise ValueError("Model exceeds 256 MiB. Set --max-splats or use --format irgs")
+    with path.open("rb") as stream:
+        header = stream.read(32)
+        version, stride = (2, 128) if mode == "irgs2" else (1, 32)
+        if (count <= 0 or size != 32 + count * stride or
+                header[:12] != struct.pack("<4sII", b"IRGS", version, count)):
+            raise ValueError("Invalid IRGS header, count or length")
+        digest = hashlib.sha256(header)
+        for block in iter(lambda: stream.read(1024**2), b""):
+            digest.update(block)
+        return digest.hexdigest()
+
+
 def train_and_attach(client: Client, brush: Path, room: dict, steps: int, max_splats: int, refine_poses=False, format_mode="irgs", keep_runs=None):
     room_id = room["id"]
     frames_id = room["frames"]
+    baseline = target(client.state(), room_id)
+    if baseline[1:] != (frames_id, None):
+        raise ValueError("Capture changed or room already has a model")
     print(f"[worker] Training room '{room['name']}' ({room_id}) from frames={frames_id}...")
     if keep_runs:
         keep_runs.mkdir(parents=True, exist_ok=True)
@@ -114,19 +156,31 @@ def train_and_attach(client: Client, brush: Path, room: dict, steps: int, max_sp
             if not candidates:
                 raise RuntimeError("Brush did not export any .ply file")
             ply_path = candidates[-1]
-        upload_ply_and_attach(client, room_id, ply_path, max_splats, format_mode)
+        try:
+            upload_ply_and_attach(client, room_id, ply_path, max_splats, format_mode, baseline)
+        except Exception:
+            if not keep_runs:
+                recovery = Path(tempfile.mkdtemp(prefix="iroom-recovery-")) / "final.ply"
+                ply_path.replace(recovery)
+                print(f"[worker] Publish failed. Retained PLY at {recovery}")
+            raise
 
 
-def upload_ply_and_attach(client: Client, room_id: str, ply_path: Path, max_splats: int, format_mode="irgs"):
+def upload_ply_and_attach(client: Client, room_id: str, ply_path: Path, max_splats: int, format_mode: str, baseline):
     with tempfile.TemporaryDirectory(prefix="iroom-splat-pack-") as tmp_str:
         splat_path = Path(tmp_str) / "room.splat"
         src_n, out_n = convert_ply_to_splat(ply_path, splat_path, max_splats=max_splats, format_mode=format_mode)
         print(f"[worker] Packed {src_n} -> {out_n} splats ({splat_path.stat().st_size / 1e6:.1f} MB)")
-        if splat_path.stat().st_size > 256 * 1024**2:
-            raise ValueError("Model exceeds 256 MiB. Set --max-splats or use --format irgs")
+        expected = validate_model(splat_path, out_n, format_mode)
+        if target(client.state(), room_id) != baseline:
+            raise ValueError("Revision, capture or model changed before upload")
         splat_id = client.upload(splat_path, "splat")
-        st = client.state()
-        client.attach_splat(room_id, splat_id, st["revision"])
+        print(f"[worker] Uploaded {splat_id}, previous model={baseline[2]}")
+        if client.download(splat_id, Path(tmp_str) / "verified.splat") != expected:
+            raise ValueError("Uploaded model differs from local IRGS")
+        if target(client.state(), room_id) != baseline:
+            raise ValueError("Room changed during upload, model left unattached")
+        client.attach_splat(room_id, splat_id, baseline[0])
         print(f"[worker] Attached splat={splat_id} to room={room_id}!")
 
 
@@ -160,12 +214,10 @@ def main():
         return
     if args.upload_ply:
         if not args.room_id:
-            st = client.state()
-            if not st["rooms"]:
-                raise SystemExit("No rooms found on server")
-            args.room_id = st["rooms"][-1]["id"]
-            print(f"[worker] Using latest room: {st['rooms'][-1]['name']} ({args.room_id})")
-        upload_ply_and_attach(client, args.room_id, args.upload_ply.expanduser().resolve(), args.max_splats, args.format)
+            parser.error("--upload-ply requires an explicit --room-id")
+        baseline = target(client.state(), args.room_id)
+        upload_ply_and_attach(client, args.room_id, args.upload_ply.expanduser().resolve(),
+                              args.max_splats, args.format, baseline)
         return
 
     if not args.brush or not args.brush.is_file():

@@ -45,7 +45,12 @@ class Quality(unittest.TestCase):
         import zipfile
         from tools.splat.worker import train_and_attach
 
-        def download(_, path):
+        import hashlib
+        uploaded = []
+        def download(media, path):
+            if media == "new":
+                path.write_bytes(uploaded[0])
+                return hashlib.sha256(uploaded[0]).hexdigest()
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr("transforms.json", '{"frames": []}')
 
@@ -57,19 +62,75 @@ class Quality(unittest.TestCase):
         def upload(path, ext):
             self.assertEqual(ext, "splat")
             self.assertEqual(len(path.read_bytes()), 160)
+            uploaded.append(path.read_bytes())
             return "new"
 
         client = Mock()
         client.download.side_effect = download
         client.upload.side_effect = upload
-        client.state.return_value = {"revision": 2}
         room = {"id": "room", "name": "Kitchen", "frames": "capture"}
+        client.state.return_value = {"revision": 2, "rooms": [room]}
         with tempfile.TemporaryDirectory() as tmp, patch("tools.splat.worker.subprocess.run", brush):
             train_and_attach(client, Path("brush"), room, 15000, 0, format_mode="irgs2", keep_runs=Path(tmp))
             run = next(Path(tmp).iterdir())
             self.assertTrue((run / "dataset/transforms.json").is_file())
             self.assertTrue((run / "output/final.ply").is_file())
             client.attach_splat.assert_called_once_with("room", "new", 2)
+
+    def test_publish_refuses_stale_or_corrupt_results(self):
+        from unittest.mock import Mock
+        from tools.splat.worker import upload_ply_and_attach, validate_model
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder, 3)
+            path = folder / "test.splat"
+            digest = validate_model(path, 1, "irgs2")
+            path.write_bytes(path.read_bytes()[:-1])
+            with self.assertRaises(ValueError):
+                validate_model(path, 1, "irgs2")
+            room = {"id": "a", "frames": "zip", "splat": "old"}
+            state = {"revision": 1, "rooms": [room]}
+            changed = dict(state, revision=2)
+            for before, after, result in [
+                (changed, state, digest),
+                (dict(state, rooms=[dict(room, frames="other")]), state, digest),
+                (state, changed, digest),
+                (state, dict(state, rooms=[dict(room, splat="other")]), digest),
+                (state, state, "corrupt"),
+            ]:
+                client = Mock()
+                client.state.side_effect = [before, after]
+                client.download.return_value = result
+                with self.assertRaises(ValueError):
+                    upload_ply_and_attach(client, "a", folder / "test.ply", 0,
+                                          "irgs2", (1, "zip", "old"))
+                client.attach_splat.assert_not_called()
+                if before != state:
+                    client.upload.assert_not_called()
+
+    def test_download_checks_size_and_digest_before_replace(self):
+        import hashlib
+        import io
+        from unittest.mock import patch
+        from tools.splat.worker import Client
+        digest = hashlib.sha256(b"abc").hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "capture.zip"
+            dest.write_bytes(b"old")
+            for body in [b"ab", b"xyz", b"abc"]:
+                response = io.BytesIO(body)
+                response.status = 200
+                response.headers = {"Content-Length": "3", "X-Content-SHA256": digest}
+                with patch("urllib.request.urlopen", return_value=response):
+                    client = Client("http://localhost", "test")
+                    if body == b"abc":
+                        self.assertEqual(client.download("id", dest), digest)
+                        self.assertEqual(dest.read_bytes(), body)
+                    else:
+                        with self.assertRaises(ValueError):
+                            client.download("id", dest)
+                        self.assertEqual(dest.read_bytes(), b"old")
+                    self.assertEqual(list(dest.parent.iterdir()), [dest])
 
     def test_webgl(self):
         try:
