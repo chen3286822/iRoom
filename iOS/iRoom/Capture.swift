@@ -689,7 +689,7 @@ private struct RoomScanner: View {
                             Button(scan.phase == .failed ? "重扫本间" : (scan.records.isEmpty ? "开始扫描" : "扫描下一间"), action: scan.start)
                         }
                         if !scan.records.isEmpty {
-                            Button("完成 \(scan.records.count) 间") {
+                            Button("保存到本机（\(scan.records.count) 间）") {
                                 scan.export { result in
                                     onComplete(result)
                                     dismiss()

@@ -11,13 +11,16 @@ struct Pairing: Codable {
          kSecAttrAccount as String: "active"]
     }
 
-    static func read() -> Pairing? {
+    static func read() throws -> Pairing? {
         var q = query
         q[kSecReturnData as String] = true
         var value: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &value) == errSecSuccess,
-              let data = value as? Data else { return nil }
-        return try? JSONDecoder().decode(Self.self, from: data)
+        let result = SecItemCopyMatching(q as CFDictionary, &value)
+        if result == errSecItemNotFound { return nil }
+        guard result == errSecSuccess, let data = value as? Data else {
+            throw Notice("无法读取配对信息，请解锁后重试")
+        }
+        return try JSONDecoder().decode(Self.self, from: data)
     }
 
     func save() throws {
@@ -40,8 +43,11 @@ struct Pairing: Codable {
 
 struct LocalHome: Codable {
     var home = HomeState(revision: 0, home: "我的家", floor: "一层", rooms: [], layouts: [], ai: false)
+    var lastSync: Date?
+    var downloadedSplats: [String: String]?
     var groups = Set<String>()
     var uploads = [String: String]()
+    var submittedRooms: [String: Room]?
     var originals = [String: Room]()
     var localPlans = [Layout]()
 
@@ -68,12 +74,17 @@ struct LocalHome: Codable {
             let batch = waiting.filter { $0.group == group }
             let matches = remote.rooms.filter { $0.group == group }
             if matches.isEmpty {
+                for room in batch { submittedRooms?[room.id] = nil }
                 combined.rooms.append(contentsOf: batch)
             } else {
                 // An interrupted POST may already have committed this scan.
                 guard batch.count == matches.count, batch.allSatisfy({ local in
-                    matches.contains { $0.id == local.id && $0.raw == local.raw.flatMap { uploads[$0] } }
+                    guard var sent = submittedRooms?[local.id],
+                          let received = matches.first(where: { $0.id == local.id }) else { return false }
+                    sent.splat = received.splat
+                    return sent.syncContent == received.syncContent
                 }) else { throw Notice("同一组扫描已在另一端变更，本机副本已保留") }
+                for room in batch { submittedRooms?[room.id] = nil }
                 groups.remove(group)
             }
         }
@@ -89,6 +100,18 @@ struct LocalHome: Codable {
         home = combined
     }
 
+    mutating func edit(_ action: String, _ fields: [String: Any]) throws {
+        guard action == "delete", let id = fields["roomId"] as? String,
+              let room = home.rooms.first(where: { $0.id == id }), groups.contains(room.group) else {
+            throw Notice("此操作需要连接服务并完成同步")
+        }
+        guard submittedRooms?[id] == nil else { throw Notice("上次上传结果未确认，请先刷新再删除") }
+        home.rooms.removeAll { $0.id == id }
+        home.layouts.removeAll { $0.roomId == id }
+        localPlans.removeAll { $0.roomId == id }
+        if !home.rooms.contains(where: { $0.group == room.group }) { groups.remove(room.group) }
+    }
+
     func search(_ query: String, in data: HomeState) -> [Hit] {
         let cleaned = query.replacingOccurrences(of: "^(请问|帮我|我想|找一下|找|我的)+|(?:放在|放|在)?(?:哪里|哪儿|哪)(?:呢|了|啊)?[？?]?$",
                                                  with: "", options: .regularExpression)
@@ -99,8 +122,10 @@ struct LocalHome: Codable {
             for f in room.furniture {
                 let base = [data.home, data.floor, room.name, f.name]
                 func append(_ id: String, _ path: [String], _ labels: [String]) {
-                    if labels.contains(where: { $0.localizedCaseInsensitiveContains(cleaned) }) {
-                        hits.append(Hit(id: id, path: path.joined(separator: " › "), roomId: room.id, furnitureId: f.id))
+                    let fullPath = path.joined(separator: " › ")
+                    if labels.contains(where: { $0.localizedCaseInsensitiveContains(cleaned) })
+                        || fullPath.localizedCaseInsensitiveContains(cleaned) {
+                        hits.append(Hit(id: id, path: fullPath, roomId: room.id, furnitureId: f.id))
                     }
                 }
                 append(f.id, base, [f.name] + f.aliases + f.attributes)
@@ -117,6 +142,29 @@ struct LocalHome: Codable {
 }
 
 extension Room {
+    // The server stamps confirmedAt and normalizes names and material colors on POST.
+    var syncContent: Room {
+        var copy = self
+        copy.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.appearance?.floor?.tint = appearance?.floor?.tint?.lowercased()
+        copy.appearance?.wall?.tint = appearance?.wall?.tint?.lowercased()
+        copy.appearance?.ceiling?.tint = appearance?.ceiling?.tint?.lowercased()
+        for i in furniture.indices {
+            copy.furniture[i].name = furniture[i].name.trimmingCharacters(in: .whitespacesAndNewlines)
+            for c in furniture[i].containers.indices {
+                let container = furniture[i].containers[c]
+                copy.furniture[i].containers[c].name = container.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                for j in container.items.indices {
+                    var item = container.items[j]
+                    item.name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    item.confirmedAt = nil
+                    copy.furniture[i].containers[c].items[j] = item
+                }
+            }
+        }
+        return copy
+    }
+
     // Only attachment fields are remapped. Never replace arbitrary strings in user data.
     mutating func resolveMedia(_ resolve: (String, String) async throws -> String) async throws {
         if let raw { self.raw = try await resolve(raw, "json") }
@@ -131,6 +179,13 @@ extension Room {
         for i in furniture.indices {
             if let id = furniture[i].photo { furniture[i].photo = try await resolve(id, "jpg") }
             if let id = furniture[i].frontTexture { furniture[i].frontTexture = try await resolve(id, "jpg") }
+            for c in furniture[i].containers.indices {
+                for j in furniture[i].containers[c].items.indices {
+                    if let id = furniture[i].containers[c].items[j].photo {
+                        furniture[i].containers[c].items[j].photo = try await resolve(id, "jpg")
+                    }
+                }
+            }
             if let id = furniture[i].model { furniture[i].model = try await resolve(id, "usdz") }
         }
     }

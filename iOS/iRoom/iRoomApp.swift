@@ -9,8 +9,13 @@ struct IRoomApp: App {
             Group {
                 if let home = house.state {
                     HomeView(home: home)
-                } else {
+                } else if house.isTest {
                     PairView()
+                } else {
+                    VStack {
+                        Text(house.status)
+                        Button("重试读取") { house.restore() }
+                    }.padding()
                 }
             }
             .environmentObject(house)
@@ -21,7 +26,9 @@ struct IRoomApp: App {
 
 struct PairView: View {
     @EnvironmentObject private var house: Household
-    @AppStorage("address") private var address = "http://"
+    @Environment(\.dismiss) private var dismiss
+    @State private var address = "http://"
+    @State private var includeLocal = false
     @State private var code = ""
     @State private var error = ""
     @State private var busy = false
@@ -36,18 +43,26 @@ struct PairView: View {
                     Text("在 Mac 上启动 iRoom，确认两台设备连在同一个可信 Wi-Fi 下。")
                         .foregroundStyle(.secondary)
                 }.listRowBackground(Color.clear).listRowSeparator(.hidden)
-                Section("Mac 服务") {
+                Section("Mac 或 NAS 服务") {
                     TextField("http://Mac名称.local:8765", text: $address)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("配对码", text: $code).textContentType(.oneTimeCode)
+                    if house.paired, house.waiting > 0 {
+                        Text("切换服务时，待同步内容将留在原地址的本机副本中。")
+                    }
+                    if !house.paired, house.waiting > 0 {
+                        Toggle("将本机扫描和附件同步到此家庭", isOn: $includeLocal)
+                        Text("本机保留独立副本。关闭时不会上传已有扫描。").font(.footnote)
+                    }
                     Button(busy ? "连接中…" : "连接") { connect() }
                         .disabled(code.isEmpty || busy)
                 }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
-                Text("照片和模型保存在 Mac。每次向外部模型发送数据前都会询问你。HTTP 局域网传输未加密。")
+                Text("配对后新扫描和编辑会同步至该服务。每次向外部模型发送数据前都会询问你。HTTP 局域网传输未加密。")
                     .font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear)
             }
             .navigationTitle("iRoom")
+            .onAppear { if !house.isTest { address = house.address ?? "http://" } }
             #if DEBUG && targetEnvironment(simulator)
             .task {
                 let env = ProcessInfo.processInfo.environment
@@ -65,7 +80,11 @@ struct PairView: View {
         busy = true
         Task {
             defer { busy = false }
-            do { try await house.pair(address, code: code) }
+            do {
+                try await house.pair(address, code: code, includeLocal: includeLocal)
+                dismiss()
+                await house.reconnect()
+            }
             catch { self.error = error.localizedDescription }
         }
     }
@@ -94,7 +113,9 @@ struct HomeView: View {
     @State private var selected: String?
     @State private var editor: Editor?
     @AppStorage("showExampleWhenHasHome") private var showExampleWhenHasHome = false
-    @AppStorage("hideExampleWhenEmpty") private var hideExampleWhenEmpty = false
+    @State private var hideExampleWhenEmpty = true
+    @State private var pairing = false
+    @State private var disconnecting = false
     @State private var settings = false
     @State private var exampleFurniture: (room: Room, furniture: Furniture)?
     @State private var scanning = false
@@ -158,6 +179,7 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    SyncSummary()
                     Button { searching = true } label: {
                         HStack {
                             Image(systemName: "magnifyingglass")
@@ -168,7 +190,7 @@ struct HomeView: View {
                         .padding().background(.background, in: RoundedRectangle(cornerRadius: 18))
                     }
                     if !house.pending.isEmpty {
-                        Button(uploading ? "正在打包高清关键帧与 LiDAR 点云…" : "重试上传 \(house.pending.count) 个房间") {
+                        Button(uploading ? "正在打包高清关键帧与 LiDAR 点云…" : "重试保存到本机 \(house.pending.count) 个房间") {
                             sync()
                         }.disabled(uploading)
                     }
@@ -193,7 +215,7 @@ struct HomeView: View {
                     if let room {
                         roomPicker(room)
                         previewCard(room)
-                        if !isShowingExample && groupCount > 1 {
+                        if house.canManage && !isShowingExample && groupCount > 1 {
                             Button { composing = true } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: "house.lodge")
@@ -211,7 +233,7 @@ struct HomeView: View {
                                 .background(.background, in: RoundedRectangle(cornerRadius: 14))
                             }
                         }
-                        if splitHintCount > 0 {
+                        if house.canManage && splitHintCount > 0 {
                             Button { splitting = true } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: "scissors")
@@ -245,6 +267,9 @@ struct HomeView: View {
                             Label("扫描房间", systemImage: "viewfinder").frame(maxWidth: .infinity)
                         }.buttonStyle(.borderedProminent).controlSize(.large)
                             .disabled(!house.pending.isEmpty || uploading)
+                        if !house.paired {
+                            Button("连接 Mac 或 NAS") { pairing = true }.frame(maxWidth: .infinity)
+                        }
                         Button("浏览示例家庭") {
                             hideExampleWhenEmpty = false
                             whole = true
@@ -258,26 +283,43 @@ struct HomeView: View {
             .toolbar {
                 Menu {
                     Button("刷新数据", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                        .disabled(house.busy)
+                    Button(house.paired ? "重新配对" : "连接 Mac 或 NAS", systemImage: "network") { pairing = true }
+                        .disabled(house.busy || !house.pending.isEmpty)
                     Button("扫描新房间", systemImage: "plus.viewfinder") { scanning = true }
                         .disabled(!house.pending.isEmpty || uploading)
                     Button("第一人称漫游", systemImage: "figure.walk") { walking = true }
                         .disabled(room == nil)
                     Button("拼合完整家庭", systemImage: "square.grid.2x2") { composing = true }
-                        .disabled(isShowingExample || room == nil || (groupCount < 2 && groupRooms.count < 2))
+                        .disabled(!house.canManage || isShowingExample || room == nil || (groupCount < 2 && groupRooms.count < 2))
                     Button("拆分房间", systemImage: "scissors") { splitting = true }
-                        .disabled(isShowingExample || room == nil || whole)
+                        .disabled(!house.canManage || isShowingExample || room == nil || whole)
                     Button("AI 拼合房间", systemImage: "square.on.square") { stitching = true }
-                        .disabled(isShowingExample || groupCount < 2)
+                        .disabled(!house.canManage || isShowingExample || groupCount < 2)
                     Divider()
                     Button("删除当前房间", systemImage: "trash", role: .destructive) {
                         roomToDelete = room
                     }
-                    .disabled(isShowingExample || room == nil || whole || !house.pending.isEmpty || uploading || deleting)
+                    .disabled(isShowingExample || !(room.map { house.canDelete($0) } ?? false) || whole || !house.pending.isEmpty || uploading || deleting)
                     Divider()
                     Button("设置", systemImage: "gearshape") { settings = true }
-                    Button("断开配对", systemImage: "wifi.slash", role: .destructive) { house.unpair() }
-                        .disabled(!house.pending.isEmpty || uploading || deleting)
+                    if house.paired {
+                        Button("断开配对", systemImage: "wifi.slash", role: .destructive) { disconnecting = true }
+                            .disabled(house.busy || !house.pending.isEmpty || uploading || deleting)
+                    }
                 } label: { Image(systemName: "ellipsis.circle") }
+            }
+            .sheet(isPresented: $pairing) { PairView() }
+            .confirmationDialog("断开配对？", isPresented: $disconnecting, titleVisibility: .visible) {
+                Button("清除配对并返回本机家庭", role: .destructive) {
+                    do { try house.unpair() } catch { self.error = error.localizedDescription }
+                }
+            } message: {
+                Text("服务器数据不变。本机保留缓存和 \(house.waiting) 项待同步内容，重新连接同一地址后可继续。")
+            }
+            .task { await house.reconnect() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { Task { await house.reconnect() } }
             }
             .refreshable { await refresh() }
             .task(id: isShowingExample) {
@@ -289,7 +331,7 @@ struct HomeView: View {
                     if !Task.isCancelled { self.error = error.localizedDescription }
                 }
             }
-            .task(id: mediaLoadKeys) {
+            .task(id: [house.address ?? ""] + mediaLoadKeys) {
                 do { try await house.loadModels(visible) }
                 catch { if !Task.isCancelled { self.error = error.localizedDescription } }
             }
@@ -456,7 +498,7 @@ struct HomeView: View {
                         .overlay(Capsule().stroke((whole || isShowingExample) ? Color.secondary.opacity(0.15) : Color.accentColor.opacity(0.32)))
                 }
                 .buttonStyle(.plain)
-                .disabled(whole || isShowingExample)
+                .disabled(!house.canManage || whole || isShowingExample)
             }
             .padding(10)
         }
@@ -477,7 +519,7 @@ struct HomeView: View {
                                     Button("删除「\(r.name)」", systemImage: "trash", role: .destructive) {
                                         roomToDelete = r
                                     }
-                                    .disabled(!house.pending.isEmpty || uploading || deleting)
+                                    .disabled(!house.canDelete(r) || !house.pending.isEmpty || uploading || deleting)
                                 }
                             }
                     }
@@ -562,12 +604,45 @@ struct HomeView: View {
                 roomID = first
                 selected = nil
                 whole = false
+                await house.reconnect()
             } catch { self.error = error.localizedDescription }
         }
     }
 }
 
+private struct SyncSummary: View {
+    @EnvironmentObject private var house: Household
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let address = house.address {
+                Text("\(house.online ? "在线" : "离线") · \(address)")
+                if let date = house.lastSync { Text("上次同步 \(date.formatted())") }
+            }
+            Text("\(house.status) · 待同步 \(house.waiting) 项")
+            if !house.fallbackRooms.isEmpty {
+                Text("使用上次已下载的实景：" + house.fallbackRooms.sorted().joined(separator: "、"))
+            }
+            if house.transferring {
+                Text(house.transferLabel)
+                if house.total > 0 {
+                    let current = Double(house.received)
+                    let total = Double(house.total)
+                    ProgressView(value: min(current, total), total: total)
+                    Text(String(format: "%.1f / %.1f MiB · %.0f%%", current / 1048576,
+                                total / 1048576, current * 100 / total)).monospacedDigit()
+                } else { ProgressView() }
+            } else if house.busy { ProgressView() }
+            if !house.canManage && !(house.state?.rooms.isEmpty ?? true) {
+                Text("拼合、拆分与布局优化需联网并完成同步。")
+            }
+        }.font(.footnote).foregroundStyle(.secondary)
+    }
+}
+
 private struct HomeSettingsSheet: View {
+    @EnvironmentObject private var house: Household
+    @State private var pairing = false
     @AppStorage("keepHomeAwake") private var keepHomeAwake = false
     @Environment(\.dismiss) private var dismiss
     let hasRealHome: Bool
@@ -576,9 +651,14 @@ private struct HomeSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("同步") {
+                    SyncSummary()
+                    Button(house.paired ? "重新配对" : "连接 Mac 或 NAS") { pairing = true }
+                        .disabled(house.busy || !house.pending.isEmpty)
+                }
                 Section("屏幕") {
                     Toggle("使用 iRoom 时保持亮屏", isOn: $keepHomeAwake)
-                    Text("扫描、上传和漫游时自动保持亮屏。开启后浏览家庭时也保持亮屏，切到后台后恢复系统设置。")
+                    Text("扫描、保存和漫游时自动保持亮屏。开启后浏览家庭时也保持亮屏，切到后台后恢复系统设置。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -586,7 +666,7 @@ private struct HomeSettingsSheet: View {
                     Toggle("显示示例家庭（三室两卫一厨一书房）", isOn: $showExample)
                     Text(hasRealHome
                          ? "检测到已录入自己的家庭，示例家庭默认隐藏。开启后可浏览、寻物和第一人称漫游 7 房间示例，关闭即返回我的家。"
-                         : "当前尚未录入自己的房间，默认展示 7 房间典型家庭示例（只读预览）。上传自己的房间后将自动隐藏。")
+                         : "当前尚未录入自己的房间，开启后可离线浏览示例家庭。保存自己的房间后将自动隐藏。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -596,6 +676,7 @@ private struct HomeSettingsSheet: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .sheet(isPresented: $pairing) { PairView() }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

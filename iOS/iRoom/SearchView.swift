@@ -127,13 +127,12 @@ struct SearchView: View {
     }
 
     private func search() {
-        guard !busy, !query.isEmpty, let service = house.service else { return }
+        guard !busy, !query.isEmpty else { return }
         busy = true
         Task {
             defer { busy = false }
             do {
-                if !useExample { try await house.refresh() }
-                hits = try await service.search(query, example: useExample)
+                hits = try await house.search(query, example: useExample)
             } catch { speech.message = error.localizedDescription }
         }
     }

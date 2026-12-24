@@ -84,10 +84,11 @@ struct FurnitureEditor: View {
                     Toggle("允许移动", isOn: furniture.movable)
                     Button("补拍识别标签", systemImage: "camera") {
                         target = RecognitionTarget(id: furniture.wrappedValue.id)
-                    }
+                    }.disabled(!house.online)
+                    if !house.online { Text("拍照识别需要连接 Mac 或 NAS，仍可手动编辑。").font(.caption) }
                 }
                 Section("实物外形") {
-                    if modelFile != nil { Text("重建成功，保存后同步到 Mac") }
+                    if modelFile != nil { Text("重建成功，保存到本机后可同步") }
                     else if furniture.wrappedValue.model != nil { Text("已关联实拍模型") }
                     Button("绕拍并重建 USDZ", systemImage: "viewfinder.circle") { reconstruct = true }
                 }
@@ -106,7 +107,7 @@ struct FurnitureEditor: View {
                         Button("手动添加物品", systemImage: "plus") { container.items.append(Item(name: "")) }
                         Button("拍照录入柜内物品", systemImage: "camera") {
                             target = RecognitionTarget(id: container.id, container: container.id)
-                        }
+                        }.disabled(!house.online)
                         if container.items.isEmpty {
                             Button("移除空隔层", role: .destructive) {
                                 let id = container.id
@@ -150,22 +151,32 @@ struct FurnitureEditor: View {
     }
 
     private func save() {
-        guard let service = house.service, !saving else { return }
+        guard !saving else { return }
         saving = true
         Task {
             defer { saving = false }
             do {
                 var draft = room
                 var item = draft.furniture[index]
+                func checkedName(_ value: String) throws -> String {
+                    let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard (1...120).contains(name.unicodeScalars.count) else {
+                        throw Notice("家具、隔层和物品名称请填写 1 至 120 个字符")
+                    }
+                    return name
+                }
+                item.name = try checkedName(item.name)
                 item.aliases = item.aliases.cleaned
                 item.attributes = item.attributes.cleaned
                 for c in item.containers.indices {
+                    item.containers[c].name = try checkedName(item.containers[c].name)
                     for i in item.containers[c].items.indices {
+                        item.containers[c].items[i].name = try checkedName(item.containers[c].items[i].name)
                         let aliases = item.containers[c].items[i].aliases.cleaned
                         item.containers[c].items[i].aliases = aliases
                     }
                 }
-                if let modelFile { item.model = try await service.upload(modelFile, ext: "usdz") }
+                if let modelFile { item.model = try await house.saveLocal(modelFile, ext: "usdz") }
                 draft.furniture[index] = item
                 try await house.update("room", ["room": draft.jsonObject()], revision: revision)
                 if let modelFile { try? FileManager.default.removeItem(at: modelFile) }

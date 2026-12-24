@@ -41,6 +41,10 @@ enum MediaCache {
 
 // A private serial URLSession delegate queue owns the file handle and transfer state.
 final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    enum Retry: LocalizedError {
+        case fullDownload
+        var errorDescription: String? { "重新下载后仍未通过校验，请检查服务器文件" }
+    }
     private let file: URL
     private var part: URL { file.appendingPathExtension("part") }
     private var tagFile: URL { part.appendingPathExtension("etag") }
@@ -88,19 +92,36 @@ final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         do {
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            if http.statusCode == 416 { discardPartial() }
+            if http.statusCode == 416 {
+                // The previous process may have received the last byte before installing.
+                if offset > 0, let hash = http.value(forHTTPHeaderField: "X-Content-SHA256"),
+                   http.value(forHTTPHeaderField: "Content-Range") == "bytes */\(offset)",
+                   http.value(forHTTPHeaderField: "ETag") == "\"\(hash)\"",
+                   (try? String(contentsOf: tagFile, encoding: .utf8)) == "\"\(hash)\"",
+                   try MediaCache.digest(part) == hash {
+                    try MediaCache.install(part, at: file, digest: hash)
+                    try? FileManager.default.removeItem(at: tagFile)
+                    completion?.resume(returning: file)
+                    completion = nil
+                    completionHandler(.cancel)
+                    return
+                }
+                discardPartial()
+                throw Retry.fullDownload
+            }
             guard [200, 206].contains(http.statusCode), response.expectedContentLength > 0 else {
                 throw Notice("附件下载失败（HTTP \(http.statusCode)），请刷新重试")
             }
             expected = http.value(forHTTPHeaderField: "X-Content-SHA256")
             let tag = http.value(forHTTPHeaderField: "ETag")
             if http.statusCode == 206 {
+                guard response.expectedContentLength <= Int64.max - offset else { throw URLError(.badServerResponse) }
                 total = offset + response.expectedContentLength
                 guard offset > 0, let expected, tag == "\"\(expected)\"",
                       tag == (try? String(contentsOf: tagFile, encoding: .utf8)),
                       http.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(total-1)/\(total)" else {
                     discardPartial()
-                    throw Notice("续传范围或版本不一致，请重新刷新")
+                    throw Retry.fullDownload
                 }
             } else {
                 // Older servers and changed validators return a full response.
@@ -137,6 +158,7 @@ final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard completion != nil else { return }
         defer { completion = nil }
         do {
             try stream?.close()
@@ -145,7 +167,7 @@ final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
             let hash = try MediaCache.digest(part)
             guard expected == nil || hash == expected else {
                 discardPartial()
-                throw Notice("模型校验失败，已丢弃损坏的下载，请刷新重试")
+                throw Retry.fullDownload
             }
             try MediaCache.install(part, at: file, digest: hash)
             try? FileManager.default.removeItem(at: tagFile)

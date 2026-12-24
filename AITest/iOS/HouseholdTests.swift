@@ -23,6 +23,28 @@ final class HouseholdTests: XCTestCase {
     }
 
     @MainActor
+    func testOfflineExampleWithoutPairing() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        app.launchEnvironment["IROOM_TEST_OFFLINE"] = "1"
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        XCTAssertTrue(app.buttons["扫描房间"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["连接 Mac 或 NAS"].exists)
+        app.buttons["浏览示例家庭"].tap()
+        XCTAssertTrue(app.navigationBars["示例家庭"].waitForExistence(timeout: 8))
+        app.buttons.matching(NSPredicate(format: "label CONTAINS '找家具或物品'")).firstMatch.tap()
+        let field = app.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("passport")
+        app.buttons["查找"].tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS '护照'")).firstMatch
+            .waitForExistence(timeout: 5))
+        #endif
+    }
+
+    @MainActor
     func testFindAndPreview() throws {
         #if targetEnvironment(simulator)
         continueAfterFailure = false
