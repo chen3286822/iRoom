@@ -398,7 +398,6 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         captureStats = "RGB-D 0/\(maxKeyframes) · 点云 0"
         lastFrameTransform = nil
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kf-" + UUID().uuidString)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         samplerTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 66_000_000) } catch { return }
@@ -502,7 +501,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             stableSince = nil
             return
         }
-        guard let frame = tracking.currentFrame, now - frame.timestamp < 0.5, case .normal = frame.camera.trackingState,
+        guard let frame = tracking.currentFrame, frame.timestamp >= 0, now - frame.timestamp < 0.5, case .normal = frame.camera.trackingState,
               let orientation = view.window?.windowScene?.interfaceOrientation,
               orientation != .unknown, let depth = DepthSample(frame) else {
             mask = nil
@@ -511,7 +510,11 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             return
         }
         guard frame.timestamp.isFinite, frame.camera.exposureDuration.isFinite,
-              frame.camera.exposureOffset.isFinite else {
+              frame.camera.exposureDuration > 0, frame.camera.exposureOffset.isFinite,
+              CaptureChecks.calibrated(frame.camera.transform, frame.camera.intrinsics,
+                                       width: CVPixelBufferGetWidth(frame.capturedImage),
+                                       height: CVPixelBufferGetHeight(frame.capturedImage)) else {
+            stableSince = nil
             mask = nil
             coverageHint = "正在等待相机曝光稳定"
             return
@@ -522,7 +525,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
             lastAttempt = frame.timestamp
             captureKeyframeIfMoved(frame, depth: depth, into: folder)
         }
-        scheduleStill(frame, folder: folder)
+        if currentKeyframes.count < maxKeyframes { scheduleStill(frame, folder: folder) }
         let status = motionRecorder?.status(at: frame.timestamp) ?? "IMU 未开启"
         let line = "静态 \(stillCount) · \(stillStatus) · \(status)"
         if sensorStats != line { sensorStats = line }
@@ -578,12 +581,15 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
                 #if DEBUG
                 print("[Still] actual=\(width)x\(height) calibration=\(camera.imageResolution) tracking=\(camera.trackingState) delay=\(photo.timestamp - t) exposure=\(camera.exposureDuration)")
                 #endif
-                guard case .normal = camera.trackingState,
-                      photo.timestamp.isFinite, photo.timestamp >= t, photo.timestamp - t < 2,
-                      camera.exposureDuration.isFinite, camera.exposureDuration > 0,
-                      camera.exposureOffset.isFinite, width * height > previewPixels,
-                      width <= 8192, height <= 8192, width * height <= 32_000_000,
-                      Int(camera.imageResolution.width) == width, Int(camera.imageResolution.height) == height else {
+                let normal: Bool
+                if case .normal = camera.trackingState { normal = true } else { normal = false }
+                if let reason = CaptureChecks.stillRejection(
+                    tracking: normal, timestamp: photo.timestamp, preview: t,
+                    exposure: camera.exposureDuration, bias: Double(camera.exposureOffset),
+                    width: width, height: height, resolution: camera.imageResolution, previewPixels: previewPixels) {
+                    #if DEBUG
+                    print("[Still] rejected=\(reason)")
+                    #endif
                     self.stillStatus = width * height <= previewPixels ? "当前格式仅支持 RGB-D" : "静态帧无效，继续 RGB-D"
                     return
                 }
@@ -594,9 +600,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
                 let intr = [k.columns.0, k.columns.1, k.columns.2].flatMap {
                     [Double($0.x), Double($0.y), Double($0.z)]
                 }
-                guard pose.allSatisfy({ $0.isFinite }), intr.allSatisfy({ $0.isFinite }),
-                      intr[0] > 0, intr[4] > 0, intr[6] >= 0, intr[6] < Double(width),
-                      intr[7] >= 0, intr[7] < Double(height) else {
+                guard CaptureChecks.calibrated(m, k, width: width, height: height) else {
                     self.stillStatus = "静态标定不可用"
                     return
                 }
@@ -614,8 +618,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
                     self.stillStatus = "请稳住重拍"
                     return
                 }
-                guard self.capturedBytes + jpeg.count <= 1000 * 1024 * 1024,
-                      self.stillBytes + jpeg.count <= 400 * 1024 * 1024 else {
+                guard !self.storageFull, CaptureChecks.fits(used: self.capturedBytes, adding: jpeg.count, stillUsed: self.stillBytes) else {
                     self.stillStatus = "静态容量已满"
                     self.stillBytes = 400 * 1024 * 1024
                     return
@@ -677,7 +680,7 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: highQuality ? 0.95 : 0.85) else { return }
         // Reserve room for the point cloud, JSON and ZIP directory.
         let payload = depth.payload
-        guard capturedBytes + jpeg.count + payload.count <= 1000 * 1024 * 1024 else {
+        guard CaptureChecks.fits(used: capturedBytes, adding: jpeg.count + payload.count) else {
             storageFull = true
             captureStats = "实景包已达容量上限，可结束本间扫描"
             return
@@ -685,10 +688,14 @@ private final class RoomScan: NSObject, ObservableObject, RoomCaptureSessionDele
         let outURL = folder.appendingPathComponent(String(format: "frame_%04d.jpg", currentKeyframes.count))
         let depthURL = outURL.deletingPathExtension().appendingPathExtension("bin")
         do {
-            try payload.write(to: depthURL, options: .atomic)
-            try jpeg.write(to: outURL, options: .atomic)
+            if currentKeyframes.isEmpty {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            }
+            try CaptureChecks.writePair(depth: payload, image: jpeg, to: outURL)
         } catch {
-            try? FileManager.default.removeItem(at: depthURL)
+            if currentKeyframes.isEmpty, (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.isEmpty == true {
+                try? FileManager.default.removeItem(at: folder)
+            }
             storageFull = true
             captureStats = "无法保存新照片，请检查可用空间"
             return
