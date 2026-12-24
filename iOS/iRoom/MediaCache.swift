@@ -28,6 +28,19 @@ enum MediaCache {
         return actual == expected
     }
 
+    static func clearDownloads(in folder: URL) throws {
+        let fm = FileManager.default
+        let files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        // Local originals live in a separate captures folder. Never delete
+        // snapshots, the upload queue, or unrecognized files.
+        for file in files {
+            let pattern = #"^[0-9a-f]{64}\.(splat|usdz|png|jpg)(\.sha256|\.part(\.etag)?)?$"#
+            if file.lastPathComponent.range(of: pattern, options: .regularExpression) != nil {
+                try fm.removeItem(at: file)
+            }
+        }
+    }
+
     static func install(_ source: URL, at file: URL, digest: String) throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: file.path) {
@@ -48,7 +61,7 @@ final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
     private let file: URL
     private var part: URL { file.appendingPathExtension("part") }
     private var tagFile: URL { part.appendingPathExtension("etag") }
-    private let progress: @Sendable (Int64, Int64) -> Void
+    private let progress: @Sendable (Int64, Int64, Bool) -> Void
     private var completion: CheckedContinuation<URL, Error>?
     private var stream: FileHandle?
     private var offset: Int64 = 0
@@ -57,7 +70,7 @@ final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
     private var failure: Error?
     private var lastUpdate = Date.distantPast
 
-    init(file: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) {
+    init(file: URL, progress: @escaping @Sendable (Int64, Int64, Bool) -> Void) {
         self.file = file
         self.progress = progress
     }
@@ -77,9 +90,14 @@ final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
         config.urlCache = nil
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        return try await withCheckedThrowingContinuation { continuation in
-            completion = continuation
-            session.dataTask(with: request).resume()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                completion = continuation
+                session.dataTask(with: request).resume()
+            }
+        } onCancel: {
+            session.invalidateAndCancel()
         }
     }
 
@@ -135,7 +153,7 @@ final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
             }
             stream = try FileHandle(forWritingTo: part)
             try stream?.seek(toOffset: UInt64(offset))
-            progress(offset, total)
+            progress(offset, total, expected != nil)
             completionHandler(.allow)
         } catch {
             failure = error
@@ -145,11 +163,12 @@ final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         do {
+            guard Int64(data.count) <= total - offset else { throw URLError(.badServerResponse) }
             try stream?.write(contentsOf: data)
             offset += Int64(data.count)
             if Date().timeIntervalSince(lastUpdate) > 0.15 || offset == total {
                 lastUpdate = Date()
-                progress(offset, total)
+                progress(offset, total, expected != nil)
             }
         } catch {
             failure = error

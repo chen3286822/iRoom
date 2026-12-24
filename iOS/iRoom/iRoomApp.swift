@@ -40,11 +40,11 @@ struct PairView: View {
                     Image(systemName: "house.and.flag.fill")
                         .font(.system(size: 42)).foregroundStyle(.tint)
                     Text("连接你的家").font(.title.bold())
-                    Text("在 Mac 上启动 iRoom，确认两台设备连在同一个可信 Wi-Fi 下。")
+                    Text("在 Windows 或 Mac 的 iRoom Studio 开启局域网共享，或使用已有 NAS。请连接同一可信局域网。")
                         .foregroundStyle(.secondary)
                 }.listRowBackground(Color.clear).listRowSeparator(.hidden)
-                Section("Mac 或 NAS 服务") {
-                    TextField("http://Mac名称.local:8765", text: $address)
+                Section("电脑或 NAS 服务") {
+                    TextField("http://主机地址:8765", text: $address)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("配对码", text: $code).textContentType(.oneTimeCode)
                     if house.paired, house.waiting > 0 {
@@ -268,7 +268,7 @@ struct HomeView: View {
                         }.buttonStyle(.borderedProminent).controlSize(.large)
                             .disabled(!house.pending.isEmpty || uploading)
                         if !house.paired {
-                            Button("连接 Mac 或 NAS") { pairing = true }.frame(maxWidth: .infinity)
+                            Button("连接 电脑或 NAS") { pairing = true }.frame(maxWidth: .infinity)
                         }
                         Button("浏览示例家庭") {
                             hideExampleWhenEmpty = false
@@ -284,7 +284,7 @@ struct HomeView: View {
                 Menu {
                     Button("刷新数据", systemImage: "arrow.clockwise") { Task { await refresh() } }
                         .disabled(house.busy)
-                    Button(house.paired ? "重新配对" : "连接 Mac 或 NAS", systemImage: "network") { pairing = true }
+                    Button(house.paired ? "重新配对" : "连接 电脑或 NAS", systemImage: "network") { pairing = true }
                         .disabled(house.busy || !house.pending.isEmpty)
                     Button("扫描新房间", systemImage: "plus.viewfinder") { scanning = true }
                         .disabled(!house.pending.isEmpty || uploading)
@@ -498,7 +498,7 @@ struct HomeView: View {
                         .overlay(Capsule().stroke((whole || isShowingExample) ? Color.secondary.opacity(0.15) : Color.accentColor.opacity(0.32)))
                 }
                 .buttonStyle(.plain)
-                .disabled(!house.canManage || whole || isShowingExample)
+                .disabled(house.busy || whole || isShowingExample)
             }
             .padding(10)
         }
@@ -620,11 +620,18 @@ private struct SyncSummary: View {
                 if let date = house.lastSync { Text("上次同步 \(date.formatted())") }
             }
             Text("\(house.status) · 待同步 \(house.waiting) 项")
+            if house.legacyServer {
+                Text("服务未提供 SHA-256，仅能校验本机文件，暂不支持断点续传。")
+            }
             if !house.fallbackRooms.isEmpty {
                 Text("使用上次已下载的实景：" + house.fallbackRooms.sorted().joined(separator: "、"))
             }
             if house.transferring {
-                Text(house.transferLabel)
+                HStack {
+                    Text(house.transferLabel)
+                    Spacer()
+                    Button("暂停下载") { house.cancelDownload() }.buttonStyle(.borderless)
+                }
                 if house.total > 0 {
                     let current = Double(house.received)
                     let total = Double(house.total)
@@ -634,13 +641,15 @@ private struct SyncSummary: View {
                 } else { ProgressView() }
             } else if house.busy { ProgressView() }
             if !house.canManage && !(house.state?.rooms.isEmpty ?? true) {
-                Text("拼合、拆分与布局优化需联网并完成同步。")
+                Text("可手调布局并保存草稿。拼合、拆分和自动建议需联网并完成同步。")
             }
         }.font(.footnote).foregroundStyle(.secondary)
     }
 }
 
 private struct HomeSettingsSheet: View {
+    @State private var clearing = false
+    @State private var cacheError: String?
     @EnvironmentObject private var house: Household
     @State private var pairing = false
     @AppStorage("keepHomeAwake") private var keepHomeAwake = false
@@ -653,8 +662,14 @@ private struct HomeSettingsSheet: View {
             Form {
                 Section("同步") {
                     SyncSummary()
-                    Button(house.paired ? "重新配对" : "连接 Mac 或 NAS") { pairing = true }
+                    Button(house.paired ? "重新配对" : "连接 电脑或 NAS") { pairing = true }
                         .disabled(house.busy || !house.pending.isEmpty)
+                }
+                if house.paired {
+                    Section("本机存储") {
+                        Button("清除下载缓存", role: .destructive) { clearing = true }
+                            .disabled(house.busy || house.transferring)
+                    }
                 }
                 Section("屏幕") {
                     Toggle("使用 iRoom 时保持亮屏", isOn: $keepHomeAwake)
@@ -677,6 +692,17 @@ private struct HomeSettingsSheet: View {
                 }
             }
             .sheet(isPresented: $pairing) { PairView() }
+            .confirmationDialog("清除已下载的实景、贴图和家具模型？", isPresented: $clearing, titleVisibility: .visible) {
+                Button("清除下载缓存", role: .destructive) {
+                    Task {
+                        do { try await house.clearDownloads() }
+                        catch { cacheError = error.localizedDescription }
+                    }
+                }
+            } message: {
+                Text("本机扫描原件、房间记录和待同步内容会保留。需要联网刷新才能重新下载。")
+            }
+            .notice($cacheError)
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

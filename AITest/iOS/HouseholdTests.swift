@@ -30,7 +30,7 @@ final class HouseholdTests: XCTestCase {
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)"]
         app.launch()
         XCTAssertTrue(app.buttons["扫描房间"].waitForExistence(timeout: 6))
-        XCTAssertTrue(app.buttons["连接 Mac 或 NAS"].exists)
+        XCTAssertTrue(app.buttons["连接 电脑或 NAS"].exists)
         app.buttons["浏览示例家庭"].tap()
         XCTAssertTrue(app.navigationBars["示例家庭"].waitForExistence(timeout: 8))
         app.buttons.matching(NSPredicate(format: "label CONTAINS '找家具或物品'")).firstMatch.tap()

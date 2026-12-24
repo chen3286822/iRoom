@@ -26,7 +26,7 @@ struct Service {
         guard let url = URL(string: address), ["http", "https"].contains(url.scheme),
               url.host != nil, url.user == nil, url.password == nil,
               url.query == nil, url.fragment == nil, ["", "/"].contains(url.path),
-              !code.isEmpty else { throw Notice("请填写完整的 Mac 地址和配对码") }
+              !code.isEmpty else { throw Notice("请填写完整的服务地址和配对码") }
         base = url.appendingPathComponent("api")
         self.code = code
     }
@@ -84,7 +84,7 @@ struct Service {
         return media.id
     }
 
-    func download(_ id: String, to file: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL {
+    func download(_ id: String, to file: URL, progress: @escaping @Sendable (Int64, Int64, Bool) -> Void) async throws -> URL {
         let req = request("media/\(id)")
         do {
             return try await MediaTransfer(file: file, progress: progress).start(req)
@@ -116,6 +116,7 @@ final class Household: ObservableObject {
     @Published private(set) var floorAOs: [String: URL] = [:]
     @Published private(set) var textures: [String: URL] = [:]
     @Published private(set) var splats: [String: URL] = [:]
+    @Published private(set) var legacyServer = false
     @Published private(set) var fallbackRooms = Set<String>()
     @Published var pending: [ScannedRoom] = []
     private(set) var service: Service?
@@ -132,6 +133,7 @@ final class Household: ObservableObject {
     private var folder = LocalHome.folder(nil)
     private var downloads = [URL: Task<URL, Error>]()
     private var transferID: UUID?
+    private var transferFile: URL?
     private let testFolder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     var isTest: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -222,8 +224,31 @@ final class Household: ObservableObject {
         textures = [:]
         splats = [:]
         fallbackRooms = []
+        legacyServer = false
         transferID = nil
         transferLabel = ""
+    }
+
+    func cancelDownload() {
+        if let transferFile { downloads[transferFile]?.cancel() }
+    }
+
+    func clearDownloads() async throws {
+        guard paired, !busy, downloads.isEmpty, pending.isEmpty else {
+            throw Notice("请先等待当前操作完成")
+        }
+        busy = true
+        defer { busy = false }
+        let origin = folder
+        online = false
+        resetMedia()
+        try await Task.detached(priority: .utility) {
+            try MediaCache.clearDownloads(in: origin)
+        }.value
+        var next = disk
+        next.downloadedSplats = nil
+        try commit(next)
+        status = "已清除下载缓存。刷新可重新下载。"
     }
 
     func pair(_ address: String, code: String, includeLocal: Bool = false) async throws {
@@ -292,10 +317,11 @@ final class Household: ObservableObject {
         let token = UUID()
         let task = Task<URL, Error> {
             defer {
-                if transferID == token { transferLabel = ""; transferID = nil }
+                if transferID == token { transferLabel = ""; transferID = nil; transferFile = nil }
             }
             if ext == "splat" {
                 transferID = token
+                transferFile = file
                 transferLabel = label + " · 等待响应"
                 received = 0
                 total = 0
@@ -303,11 +329,13 @@ final class Household: ObservableObject {
             if await Task.detached(priority: .utility, operation: { MediaCache.verified(file) }).value {
                 return file
             }
+            try Task.checkCancellation()
             guard !local, let api else { throw Notice("本机附件缺失或损坏") }
-            return try await api.download(id, to: file) { [weak self] bytes, size in
+            return try await api.download(id, to: file) { [weak self] bytes, size, verified in
                 Task { @MainActor in
                     guard let self, self.transferID == token else { return }
                     if self.total == 0 { self.transferLabel = label + (bytes > 0 ? " · 续传" : " · 下载") }
+                    if !verified { self.legacyServer = true }
                     self.total = size
                     self.received = bytes
                     if bytes == size { self.transferLabel = label + " · 校验" }
@@ -490,6 +518,10 @@ final class Household: ObservableObject {
             status = paired ? "同步完成" : "本机数据已就绪"
         } catch {
             online = false
+            if (error as? URLError)?.code == .cancelled || error is CancellationError {
+                status = "下载已暂停。刷新可继续。"
+                return
+            }
             status = "同步未完成，已保留本机数据。\(error.localizedDescription)"
             throw error
         }
@@ -518,7 +550,8 @@ final class Household: ObservableObject {
             if paired { Task { await self.reconnect() } }
             return
         }
-        if !paired || !online || waiting > 0 {
+        let localPlan = disk.localPlans.first { $0.id == (fields["layoutId"] as? String) }
+        if !canManage || (localPlan != nil && action == "archive") {
             var next = disk
             try next.edit(action, fields)
             try commit(next)
@@ -529,6 +562,21 @@ final class Household: ObservableObject {
         defer { busy = false }
         var body = fields
         body["revision"] = revision
+        if let plan = localPlan, action == "apply" {
+            // Validate and save on the server first. Persist the returned plan ID
+            // before applying so a failed second POST can be retried from the list.
+            let saved: HomeState = try await service.post("layout", [
+                "revision": revision, "roomId": plan.roomId,
+                "title": plan.title, "poses": try plan.poses.jsonObject()
+            ])
+            guard let remote = saved.layouts.first, remote.roomId == plan.roomId,
+                  remote.poses == plan.poses else { throw Notice("服务端返回的方案与本机不一致") }
+            var staged = disk
+            staged.localPlans.removeAll { $0.id == plan.id }
+            try staged.merge(saved)
+            try commit(staged)
+            body = ["layoutId": remote.id, "revision": saved.revision]
+        }
         let result: HomeState = try await service.post(action, body)
         var next = disk
         try next.merge(result)

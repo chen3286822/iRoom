@@ -101,6 +101,10 @@ struct LocalHome: Codable {
     }
 
     mutating func edit(_ action: String, _ fields: [String: Any]) throws {
+        if ["layout", "archive", "apply"].contains(action) {
+            try editLayout(action, fields)
+            return
+        }
         guard action == "delete", let id = fields["roomId"] as? String,
               let room = home.rooms.first(where: { $0.id == id }), groups.contains(room.group) else {
             throw Notice("此操作需要连接服务并完成同步")

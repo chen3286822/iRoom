@@ -74,12 +74,17 @@ struct LayoutView: View {
                         }
                         Button("拖拽与旋转微调", systemImage: "move.3d") { editing = true; before = false }
                         Divider()
+                        if !house.canManage {
+                            Text("手调方案保存在本机。已同步房间需联网后应用，自动建议需要连接服务。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         Text("布局建议").font(.headline)
                         TextField("例如：书桌靠窗", text: $goal).textFieldStyle(.roundedBorder)
                         HStack {
                             Button("生成建议") { suggest(false) }.buttonStyle(.borderedProminent)
                             if home.ai { Button("让 AI 排序") { consent = true } }
                         }
+                        .disabled(!house.canManage)
                         ForEach(plans) { plan in
                             Button {
                                 preview = plan
@@ -180,7 +185,7 @@ struct StitchView: View {
                     Button(busy ? "匹配中…" : "AI 自动拼合") { consent = true }
                         .disabled(busy || base.isEmpty || other.isEmpty)
                 } else {
-                    Text("Mac 未配置 AI。可使用连续扫描在 iPhone 上直接合并多个房间。")
+                    Text("家庭服务未配置 AI。可使用连续扫描在 iPhone 上直接合并多个房间。")
                 }
             }
             .navigationTitle("拼合房间")

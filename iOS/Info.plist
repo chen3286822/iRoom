@@ -9,7 +9,7 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>将寻物语音转成文字用于查询您的家。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>连接配对的 Mac，在局域网内保存和查询房屋数据。</string>
+    <string>连接配对的电脑或 NAS，在局域网内保存和查询房屋数据。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

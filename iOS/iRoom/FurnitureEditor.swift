@@ -85,7 +85,7 @@ struct FurnitureEditor: View {
                     Button("补拍识别标签", systemImage: "camera") {
                         target = RecognitionTarget(id: furniture.wrappedValue.id)
                     }.disabled(!house.online)
-                    if !house.online { Text("拍照识别需要连接 Mac 或 NAS，仍可手动编辑。").font(.caption) }
+                    if !house.online { Text("拍照识别需要连接 电脑或 NAS，仍可手动编辑。").font(.caption) }
                 }
                 Section("实物外形") {
                     if modelFile != nil { Text("重建成功，保存到本机后可同步") }
@@ -220,7 +220,7 @@ private struct PhotoReview: View {
                         Button("发送并识别") { consent = true }.disabled(photo == nil)
                     } footer: { Text("只发送当前选中的一张照片给 \(provider)。请避开人脸和证件号码。") }
                 } else {
-                    Text("Mac 未配置 AI，暂不能识别照片。可返回手动填写标签或物品。")
+                    Text("家庭服务未配置 AI，暂不能识别照片。可返回手动填写标签或物品。")
                 }
                 if busy { ProgressView("识别中…") }
                 if !candidates.isEmpty {
@@ -249,7 +249,7 @@ private struct PhotoReview: View {
                     if !Task.isCancelled { setPhoto(image) }
                 } else { error = "照片加载失败" }
             }
-            .confirmationDialog("将这张照片存入 Mac 并发送给 \(house.state?.provider ?? "") 识别？",
+            .confirmationDialog("将这张照片存入家庭服务 并发送给 \(house.state?.provider ?? "") 识别？",
                                 isPresented: $consent, titleVisibility: .visible) {
                 Button("仅同意本次发送") { identify() }
             }
