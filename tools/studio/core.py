@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools.studio.scan import unpack
-from tools.splat.ply_to_splat import convert_ply_to_splat
+from tools.splat.ply_to_splat import convert_ply_to_splat, pack_irgs_v3
 from tools.splat.prepare_from_zip import check_training_input, convert_zip
 from tools.splat.worker import Client, publish_model, target, validate_model
 
@@ -118,10 +118,14 @@ class Cancelled(Exception):
 
 
 class Job:
-    def __init__(self, source, root, brush, steps=30000, notify=lambda event: None):
+    def __init__(self, source, root, brush=None, steps=None, notify=lambda event: None):
+        if steps is None:
+            steps = 1500 if sys.platform == "darwin" else 30000
         if not 100 <= steps <= 100000:
             raise ValueError("训练步数应在 100 到 100000 之间")
-        self.source, self.brush, self.steps = source, brush.resolve(), steps
+        self.source = source
+        self.brush = (brush if brush is not None else bundled_brush()).resolve()
+        self.steps = steps
         self.notify = notify
         self.stop = threading.Event()
         self.running = threading.Lock()
@@ -190,10 +194,10 @@ class Job:
 
     def _train(self):
         self.check()
-        if not self.brush.is_file():
-            raise FileNotFoundError(f"找不到 Brush · {self.brush}")
         if shutil.disk_usage(self.folder).free < 5 * 1024**3:
             raise OSError("请为训练预留至少 5 GiB 可用空间")
+        if sys.platform != "darwin" and not self.brush.is_file():
+            raise FileNotFoundError(f"找不到 Brush · {self.brush}")
         src = self.source
         archive = self.folder / "capture.zip"
         if src.client:
@@ -219,7 +223,50 @@ class Job:
         check_training_input(data)
         frames = data["frames"]
         self.check()
-        self.event("train", frames=len(frames), checkpoint=0)
+        if sys.platform == "darwin":
+            self._train_metal(dataset, len(frames))
+            return
+        self._train_brush(dataset, len(frames))
+
+    def _train_metal(self, dataset, frame_count):
+        from tools.splat.metal_trainer import run_metal_training
+
+        def on_train_start():
+            self.event("train", frames=frame_count, checkpoint=0, engine="metal_surfel")
+
+        def on_progress(step, count):
+            self.event("train", iteration=step, splats=count, checkpoint=0, engine="metal_surfel")
+
+        ply, itex, stats = run_metal_training(
+            dataset,
+            self.folder,
+            steps=self.steps,
+            seed=self.info["seed"],
+            check_cancel=self.check,
+            on_train_start=on_train_start,
+            on_progress=on_progress,
+            stop_event=self.stop,
+        )
+        self.check()
+        self.event("convert", checkpoint=self.steps, ply=str(ply.relative_to(self.folder)))
+        temp = self.model.with_suffix(".tmp")
+        info = pack_irgs_v3(ply, temp, itex_path=itex, has_sh3=True)
+        count = info["count"]
+        self.check()
+        digest = validate_model(temp, count, "irgs3")
+        temp.replace(self.model)
+        self.event(
+            "complete",
+            mode="irgs3",
+            count=count,
+            tex_res=info["tex_res"],
+            sha256=digest,
+            engine="metal_surfel",
+            elapsed_sec=stats.get("elapsed_sec"),
+        )
+
+    def _train_brush(self, dataset, frame_count):
+        self.event("train", frames=frame_count, checkpoint=0)
         output = self.folder / "exports"
         output.mkdir()
         every = 15000 if self.steps % 15000 == 0 else self.steps

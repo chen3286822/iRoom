@@ -1687,13 +1687,15 @@ func runTrain(_ cfg: TrainConfig) throws {
 
         if step >= cfg.refineStart && step <= cfg.refineStop && (step % cfg.refineEvery == 0) {
             let dp = trainer.densifyAndPrune(cfg: cfg, rng: &rng)
-            if step % 300 == 0 || step == cfg.refineStart {
+            if step % 50 == 0 || step == cfg.refineStart || step == cfg.steps {
                 print(String(format: "step %4d | splats=%6d (prune=%d clone=%d split=%d) | rgb=%.4f geom=%.4f",
                              step, trainer.numSplats, dp.pruned, dp.cloned, dp.split, lastRgbLoss, lastGeomLoss))
+                fflush(stdout)
             }
-        } else if step % 300 == 0 || step == cfg.steps {
+        } else if step % 50 == 0 || step == cfg.steps {
             print(String(format: "step %4d | splats=%6d | rgb=%.4f geom=%.4f",
                          step, trainer.numSplats, lastRgbLoss, lastGeomLoss))
+            fflush(stdout)
         }
         if cfg.resetOpacStep > 0 && step == cfg.resetOpacStep && step < cfg.steps - 300 {
             trainer.resetOpacities(maxAlpha: 0.25)

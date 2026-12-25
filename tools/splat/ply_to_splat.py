@@ -14,11 +14,16 @@ Usage:
 """
 
 import argparse
+import hashlib
 import math
 import struct
+import tempfile
 from pathlib import Path
 
 SH_C0 = 0.28209479177387814
+IRGS_V3_HEADER = struct.Struct("<4sIIII12x")
+FLAG_HAS_SH3 = 1
+VALID_V3_TEX_RES = (0, 4, 8, 16)
 
 
 def _sigmoid(x: float) -> float:
@@ -162,6 +167,93 @@ def convert_ply_to_splat(ply_path: Path, out_path: Path, max_splats: int = 0, fo
             out.write(blob)
 
     return vertex_count, len(entries)
+
+
+def expected_v3_size(count: int, tex_res: int, has_sh3: bool) -> int:
+    stride = 128 if has_sh3 else 32
+    raw = 32 + count * stride + count * tex_res * tex_res * 3
+    rem = raw % 32
+    return raw if rem == 0 else raw + (32 - rem)
+
+
+def validate_irgs_v3(path: Path) -> dict:
+    """Validate single-file IRGS v3 header, exact 32B-aligned byte length, and SHA-256."""
+    size = path.stat().st_size
+    if size < 64 or size > 256 * 1024**2 or (size % 32) != 0:
+        raise ValueError(f"Invalid IRGS v3 file size: {size}")
+    with path.open("rb") as f:
+        hdr = f.read(32)
+        magic, version, count, tex_res, flags = IRGS_V3_HEADER.unpack(hdr)
+        if magic != b"IRGS" or version != 3 or count <= 0:
+            raise ValueError(f"Invalid IRGS v3 header: magic={magic} ver={version} count={count}")
+        if tex_res not in VALID_V3_TEX_RES:
+            raise ValueError(f"Unsupported IRGS v3 tex_res: {tex_res}")
+        if (flags & ~FLAG_HAS_SH3) != 0:
+            raise ValueError(f"Unsupported IRGS v3 flags: {flags}")
+        has_sh3 = bool(flags & FLAG_HAS_SH3)
+        exp = expected_v3_size(count, tex_res, has_sh3)
+        if size != exp:
+            raise ValueError(f"IRGS v3 length mismatch: got {size}, expected {exp}")
+        h = hashlib.sha256(hdr)
+        for blk in iter(lambda: f.read(1024**2), b""):
+            h.update(blk)
+    return dict(
+        version=3,
+        count=int(count),
+        tex_res=int(tex_res),
+        has_sh3=has_sh3,
+        size_bytes=size,
+        size_mib=size / (1024.0 * 1024.0),
+        sha256=h.hexdigest(),
+    )
+
+
+def pack_irgs_v3(ply_path: Path, out_path: Path, itex_path: Path | None = None, has_sh3: bool = True) -> dict:
+    """Pack a 3DGS PLY + optional IRGT v1 .itex into a single atomic IRGS v3 file."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as td:
+        tmp_splat = Path(td) / "geom.splat"
+        # Convert via irgs2 so the visibility threshold (alpha >= 1/255) matches Metal trainer .itex 1-to-1.
+        _, count = convert_ply_to_splat(ply_path, tmp_splat, max_splats=0, format_mode="irgs2")
+        geom_raw = tmp_splat.read_bytes()[32:]
+        if len(geom_raw) != count * 128:
+            raise ValueError("Unexpected IRGS2 geometry payload length")
+        if has_sh3:
+            geom_payload = geom_raw
+        else:
+            geom_payload = b"".join(geom_raw[i * 128 : i * 128 + 32] for i in range(count))
+
+        tex_res = 0
+        tex_payload = b""
+        if itex_path is not None:
+            t_raw = itex_path.read_bytes()
+            if len(t_raw) < 16 or t_raw[:4] != b"IRGT":
+                raise ValueError(f"Invalid IRGT magic in {itex_path}")
+            t_ver, t_cnt, t_res = struct.unpack_from("<III", t_raw, 4)
+            if t_ver != 1 or t_cnt != count:
+                raise ValueError(f"IRGT count mismatch: itex={t_cnt} vs splats={count}")
+            tex_res = int(t_res)
+            if tex_res not in VALID_V3_TEX_RES:
+                raise ValueError(f"Unsupported IRGT tex_res: {tex_res}")
+            tex_payload = t_raw[16:]
+            if len(tex_payload) != count * tex_res * tex_res * 3:
+                raise ValueError("Truncated IRGT texture payload")
+
+        flags = FLAG_HAS_SH3 if has_sh3 else 0
+        header = IRGS_V3_HEADER.pack(b"IRGS", 3, count, tex_res, flags)
+        raw_len = len(header) + len(geom_payload) + len(tex_payload)
+        pad = b"\x00" * ((32 - (raw_len % 32)) % 32)
+
+        tmp_out = out_path.with_suffix(out_path.suffix + ".tmp")
+        with tmp_out.open("wb") as f:
+            f.write(header)
+            f.write(geom_payload)
+            f.write(tex_payload)
+            if pad:
+                f.write(pad)
+        tmp_out.replace(out_path)
+
+    return validate_irgs_v3(out_path)
 
 
 def main():

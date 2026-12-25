@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -221,15 +222,17 @@ class Studio(unittest.TestCase):
     @unittest.skipUnless(os.getenv("IROOM_GPU_TEST"), "Opt-in real GPU")
     def test_cancel_active_brush(self):
         def notify(event):
-            if event["stage"] == "train":
+            if event["stage"] == "train" and not job.stop.is_set():
                 timer = threading.Timer(1, job.stop.set)
                 timer.start()
                 self.addCleanup(timer.cancel)
 
-        job = Job(Source(archive=self.scan), self.root, bundled_brush(), 30000, notify)
+        steps = 3000 if sys.platform == "darwin" else 30000
+        job = Job(Source(archive=self.scan), self.root, bundled_brush(), steps, notify)
         with self.assertRaises(Cancelled):
             job.run()
-        self.assertTrue((job.folder / "brush.log").exists())
+        expected_log = "metal_trainer.log" if sys.platform == "darwin" else "brush.log"
+        self.assertTrue((job.folder / expected_log).exists())
         self.assertEqual(job.info["stage"], "cancelled")
         self.assertFalse(job.model.exists())
 
@@ -255,7 +258,7 @@ class Studio(unittest.TestCase):
         source = Source.selected(client, client.state(), "study")
         job = Job(source, self.root, bundled_brush(), 100)
         job.run()
-        self.assertEqual(job.info["mode"], "irgs2")
+        self.assertEqual(job.info["mode"], "irgs3" if sys.platform == "darwin" else "irgs2")
         self.assertNotIn(server.code, (job.folder / "job.json").read_text())
         self.assertIsNone(client.state()["rooms"][0].get("splat"))
         reopened = Job.reopen(job.folder, source)

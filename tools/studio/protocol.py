@@ -65,7 +65,8 @@ def execute(request, emit, watch=False):
     else:
         source = Source(archive=Path(request["archive"]))
     if action == "train":
-        job = Job(source, data_dir() / "runs", bundled_brush(), request.get("steps", 30000), emit)
+        default_steps = 1500 if sys.platform == "darwin" else 30000
+        job = Job(source, data_dir() / "runs", bundled_brush(), request.get("steps", default_steps), emit)
         emit({"stage": "folder", "path": str(job.folder)})
         if watch:
             # The UI sends a byte to cancel. Closing its pipe also stops Brush.

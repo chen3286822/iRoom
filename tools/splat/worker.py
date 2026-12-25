@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 
 from server.ai import NoRedirect
-from .ply_to_splat import convert_ply_to_splat
+from .ply_to_splat import convert_ply_to_splat, validate_irgs_v3
 from .prepare_from_zip import convert_zip, check_training_input
 
 
@@ -108,6 +108,11 @@ def target(state, room_id):
 
 
 def validate_model(path, count, mode):
+    if mode == "irgs3":
+        info = validate_irgs_v3(Path(path))
+        if info["count"] != count:
+            raise ValueError("Invalid IRGS v3 splat count")
+        return info["sha256"]
     size = path.stat().st_size
     if size > 256 * 1024**2:
         raise ValueError("Model exceeds 256 MiB. Set --max-splats or use --format irgs")

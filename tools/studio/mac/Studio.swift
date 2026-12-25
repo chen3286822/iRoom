@@ -29,7 +29,7 @@ struct ResultItem: Identifiable {
 @MainActor final class Studio: ObservableObject {
     @Published var tab = SourceTab.local
     @Published var archive: URL?
-    @Published var steps = 30000
+    @Published var steps = 1500
     @Published var address = ""
     @Published var code = ""
     @Published var rooms: [RoomChoice] = []
@@ -89,7 +89,7 @@ struct ResultItem: Identifiable {
         reset()
         tab = .local
         archive = url
-        steps = demo ? 100 : 30000
+        steps = demo ? 100 : 1500
     }
 
     func choose() {

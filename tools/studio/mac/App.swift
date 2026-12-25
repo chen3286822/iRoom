@@ -206,7 +206,7 @@ struct MainView: View {
                     .textFieldStyle(.roundedBorder).frame(width: 104).multilineTextAlignment(.trailing)
                 Stepper("步数", value: $studio.steps, in: 100...100000, step: 100).labelsHidden()
             }
-            Text("常规重建默认 30,000 步。100 步适合快速检查能否导入和渲染。")
+            Text("常规重建默认 1,500 步（约 3 分钟）。100 步适合快速检查能否导入和渲染。")
                 .foregroundStyle(.secondary).font(.callout)
         }
     }

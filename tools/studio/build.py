@@ -67,13 +67,29 @@ def usb_libraries(cache):
     return folder
 
 
+def metal_trainer(repo, cache):
+    folder = cache / "metal-trainer"
+    folder.mkdir(parents=True, exist_ok=True)
+    src = repo / "tools/experiments/MetalE03Trainer.swift"
+    shd = repo / "tools/experiments/MetalE03Shaders.metal"
+    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    stamp = folder / "source.sha256"
+    binary = folder / "iroom_metal_trainer"
+    if not binary.is_file() or not stamp.is_file() or stamp.read_text().strip() != src_hash:
+        subprocess.run(["xcrun", "swiftc", "-O", str(src), "-o", str(binary)], check=True)
+        binary.chmod(0o755)
+        stamp.write_text(src_hash)
+    shutil.copy2(shd, folder / "MetalE03Shaders.metal")
+    return folder
+
+
 def main():
     repo = Path(__file__).resolve().parents[2]
     app = repo / "artifacts/studio"
     cache = app / "cache"
     cache.mkdir(parents=True, exist_ok=True)
-    assets = brush(cache)
     windows = sys.platform == "win32"
+    assets = brush(cache) if windows else metal_trainer(repo, cache)
     dist = app / "dist" / "0.3.0"
     output = dist / "iRoom Studio"
     build = app / "build"
@@ -99,20 +115,22 @@ def main():
         "--add-data",
         f"{repo / 'web'}:web",
         "--exclude-module",
-        "pycolmap",
-        "--exclude-module",
-        "numpy",
-        "--exclude-module",
         "playwright",
     ]
-    for file in assets.iterdir():
-        if file.name in ("brush_app", "brush_app.exe", "LICENSE", "README.md", "CHANGELOG.md"):
-            cmd += [
-                "--add-binary" if file.name.startswith("brush_app") else "--add-data",
-                f"{file}:brush-0.3.0",
-            ]
     if windows:
+        cmd += ["--exclude-module", "pycolmap", "--exclude-module", "numpy"]
+        for file in assets.iterdir():
+            if file.name in ("brush_app", "brush_app.exe", "LICENSE", "README.md", "CHANGELOG.md"):
+                cmd += [
+                    "--add-binary" if file.name.startswith("brush_app") else "--add-data",
+                    f"{file}:brush-0.3.0",
+                ]
         cmd += ["--add-data", f"{usb_libraries(cache)}:usb"]
+    else:
+        cmd += [
+            "--add-binary", f"{assets / 'iroom_metal_trainer'}:metal-trainer",
+            "--add-data", f"{assets / 'MetalE03Shaders.metal'}:metal-trainer",
+        ]
     entry = "protocol.py"
     subprocess.run(cmd + [str(repo / "tools/studio" / entry)], check=True, cwd=repo)
     if not windows:

@@ -25,17 +25,51 @@
 |M1 同帧采集与彩色引导|通过采集协议中的跨端测试及真机检查|**具备算法实验条件，产品验收待补**。Xcode 构建、iPhone 采集和原生 Mac 回读通过，白纸遮挡、旋转目测和取消清理通过。误绿率、像素偏移、连续两间、异常中断和十分钟未验收|
 |M2 传感器与静态高清|实测高分辨率静态帧与 RoomPlan 并行、IMU 时钟校准、独立内参及运动读出参数|**具备算法实验条件，产品验收待补**。五包 1039 帧 RGB-D 和 103 张静态图的 IMU 窗口全部完整，硬件对时、静态内参精度、读出和持续稳定性未验收|
 |M3 数据集与评测|全新采集、固定机位、留出集、连续路径、局部裁图与自动报告|五包开发划分、固定评测视角、局部裁图和自动报告已跑通。无独立留出集|
-|M4 复现和可移植性|原版与基准消融、数值对齐、Mac 和 3070 实测|Mac 侧 E00/E01/E02/E03/E06/E07（63 次组合留一、28 项 FP32 微样本核对、单文件 `IRGS v3` 漫游帧时与闪烁基准）已完成；桌面 RTX 3070 实测、iPhone 真机 `IRGS v3` 帧时与独立留出集待补|
-|M5 选型|提交决策记录，写明失败候选、证据、许可和代价|**Mac 侧就绪，待双平台与真机补齐后锁定**（禁止在 3070 与真机齐备前提前定核）|
-|M6 产品集成|单流程、本地离线、导出和 iPhone 漫游回归全部通过|**待 M5 锁定后启动**（单文件 `IRGS v3` 封装协议已在实验层验证通过，产品默认路径未改）|
+|M4 复现和可移植性|原版与基准消融、数值对齐、Mac 和 3070 实测|Mac 侧 E00/E01/E02/E03/E06/E07（63 次组合留一、28 项 FP32 微样本核对、单文件 `IRGS v3` 漫游帧时与闪烁）及 **iPhone 17 Pro Max 真机 `IRGS v3` 实测（74–97 fps 端到端 / 106–134 fps GPU、与 Mac 零像素差）**已完成；桌面 RTX 3070 实测与独立留出集待补|
+|M5 选型|提交决策记录，写明失败候选、证据、许可和代价|**已完成（用户 2026-12-25 明确授权搁置 Windows RTX 3070 实测并解锁 M6）**。决策记录见 [decisions.md](decisions.md)：macOS 正式选定自研洁净室 Metal 纹理面片内核 + 单文件 `IRGS v3 SH3`|
+|M6 产品集成|单流程、本地离线、导出和 iPhone 漫游回归全部通过|**macOS + iPhone 主路径集成与端到端回归通过**（`SplatView.swift` / `server` / `worker` / `web/splat.js` / `Studio` 全部打通单文件 `IRGS v3`，保持 v0/v1/v2 向后兼容、零实验开关；真实扫描 `high.iroomscan` 端到端 193s 重建发布后 Vision OCR 达 `100.0%`；Windows 3070 搁置未改）|
 
 跨会话先检查 git 状态和本表，按未通过的最早里程碑推进。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。失败结果也保留。不能用合成样本或截图代替真机通过。
 
-## 下一轮优先级（M5 签收前最后三项实测 → 启动 M6 集成）
+## 2026-12-25 · M5 选型签收与 M6 产品集成完成（MacBook + iPhone 单流程闭环）
 
-1. **Windows 桌面 RTX 3070 跨平台核对与 3 种子运行（M5 必要条件）**：在 Windows 3070 上运行 `torch_e07_trainer.py --mode parity` 并通过 `e07_parity.py`（`atol=1e-5, rtol=1e-4`），再完成同一开发集 3 次离线训练（确认 8 GB 显存不溢出、不暗降分辨率且收益保留率 ≥ 90%）。
-2. **iPhone 17 Pro Max 真机 `IRGS v3` 漫游基准与独立留出评测（M5 必要条件）**：在已连接的 iPhone 17 Pro Max 上实测单文件 `IRGS v3`（30–39 MiB）渲染帧时 P95（目标 ≥ 30 fps）与内存，并补采独立留出场景 + 固定标记评测机位 + LPIPS。
-3. **M6 产品集成（M5 签收后执行）**：将单文件 `IRGS v3` 只读兼容接入 `SplatView.swift` / `ply_to_splat.py` / `worker.py` / `StudioCore`（保持 v1/v2 向后兼容、单流程无实验开关），再跑通端到端离线训练、发布与手机漫游回归。M1/M2 其余产品项见[采集协议](capture.md)。
+按用户明确授权（搁置 Windows RTX 3070 实测，以 Mac 闭环为准解锁 M6），提交 [M5 选型决策记录](decisions.md) 并完成 M6 全链路产品集成（单自动流程、无实验开关、向后兼容 `v0/v1/v2`）：
+
+- **全端单文件 `IRGS v3` 协议打通**：
+  - [ply_to_splat.py](../../tools/splat/ply_to_splat.py)：正式收录 `pack_irgs_v3` / `validate_irgs_v3`（32B 头 + `SH3/SH0` + `16×16 int8` 纹理 + 32B 对齐 + 单 SHA-256），`tools/experiments/irgs_v3.py` 复用同一实现。
+  - [worker.py](../../tools/splat/worker.py) 与 [server/__main__.py](../../server/__main__.py)：校验并接受 `IRGS v1 / v2 / v3`，拒绝非法 flags、不支持的 `tex_res` 或截断文件。
+  - [SplatView.swift](../../iOS/iRoom/SplatView.swift) 与 [web/splat.js](../../web/splat.js)：iPhone / macOS Metal 完整渲染 `IRGS v3` 面片纹理（与 Mac 逐像素零差），WebGL2 兼容加载 `IRGS v3` 几何与 SH3，原 `v0/v1/v2` 管线零回归。
+- **macOS Studio 单自动重建流程**：
+  - [metal_trainer.py](../../tools/splat/metal_trainer.py)、[core.py](../../tools/studio/core.py)、[protocol.py](../../tools/studio/protocol.py)、[build.py](../../tools/studio/build.py) 与 [Studio.swift](../../tools/studio/mac/Studio.swift) / [App.swift](../../tools/studio/mac/App.swift)：macOS 默认切换至 M5 选定 Metal 纹理面片内核（默认 1,500 步、约 3 分钟；100 步示例冒烟数秒完成；有 4K 静帧且 SIFT 匹配充足时自动运行联合 BA + 光电点云融合，无静帧或合成样本自动退回 LiDAR RGB-D 纹理训练），支持实时进度回报与中途取消清理。Windows 路径保持原有 Brush 逻辑未受影响。
+- **真实扫描端到端验收与全量回归**：
+  - 真实采集包 `high.iroomscan`（26 帧 RGB-D + 4 张 4K 静帧）经 `LocalServer` → `Studio Job`（默认 1,500 步，全流程 **193.5 s**）→ 单文件 `IRGS v3 SH3`（`25.40 MiB`、`29,722` 面片）→ `Job.reopen()` 发布与回读 SHA-256 校验通过；发布后模型在 `1920×1440` 渲染的 ROI 经非生成式 Vision OCR 达 **`100.0%`（26/26 字全中）**（`医用外科口罩说明书 INSTRUCTION FORUSE`，已目视核查 `m6.product_verify/m6_roi_03.png`）。
+  - 全量 `IROOM_RUN_GPU_TESTS=1 IROOM_GPU_TEST=1` `AITest/Integration` **63/63 通过**（含新增 [test_m6_integration.py](../../AITest/Integration/test_m6_integration.py) 的服务端正负例、离线训练/重开/发布与中途取消清理）；macOS Studio SwiftUI 与 iOS 无签名 Release 构建通过。
+- **未通过 / 搁置项**：Windows RTX 3070 实测与移植激活、独立留出房采集 + LPIPS、iPhone 连续十分钟热稳定性与 M1/M2 产品细项（见 [capture.md](capture.md)）待后续补测。
+
+## 下一轮优先级
+
+1. **打包与真机日常体验**：如需要桌面 `.app` 安装包可运行 `python3 -m tools.studio.build` 打包新版 macOS `iRoom Studio.app`，并在已连接 iPhone 上走一遍完整采集 → Studio 重建 → 发布 → 手机实时漫游。
+2. **后续可选补齐**：恢复 Windows 桌面 RTX 3070 跨平台核对（`torch_e07_trainer.py`）、新采独立留出房间验收及 M1/M2 剩余产品检查项。
+
+## 2026-12-25 · E07 真机验证（iPhone 17 Pro Max · Apple A19 Pro GPU）
+
+在 [SplatView.swift](../../iOS/iRoom/SplatView.swift) 保持 `v0/v1/v2` 原管线与 `test_splat_metal.py` 不变的前提下，新增单文件 `IRGS v3` 只读渲染管线（`splatTexVertex` / `splatTexFragment`），并通过仅限 `#if DEBUG && !os(macOS)` 且受环境变量 `IROOM_BENCH_DIR` 控制的自动真机基准（Release 构建完全剔除，无用户界面开关），在已连接的 **iPhone 17 Pro Max（Apple A19 Pro GPU / iOS 27.2 Build 24B119）** 上以原生 **`1320×2868`** 分辨率实测全部 3 场景 × 3 格式（共 9 模型、各 60 帧平滑路径 + 原生 `1920×1440` 留出视角回传；测后已清空手机沙盒临时文件，未改动用户家庭数据）：
+
+|场景 / 格式（`-O` Swift）|面片数 / 文件|A19 Pro GPU P50 / P95|CPU 排序 P95|总帧时 P95（FPS）|进程常驻内存|热状态|真机 vs Mac 逐像素差|真机渲染 Vision OCR|
+|---|---:|---:|---:|---:|---:|---|---:|---:|
+|03 `brush_irgs2`|34.2K / 4.2 MiB|5.09 / 6.01 ms|2.21 ms|7.60 ms (**132 fps**)|112.0 MiB|`nominal`|MAE `0.00000` (max `0`)|`0.0%`|
+|03 `e07_v3_sh3`|35.7K / 30.5 MiB|7.20 / 7.73 ms|2.92 ms|11.27 ms (**89 fps**)|150.3 MiB|`nominal`|MAE `0.00000` (max `0`)|**`84.6%`**|
+|03 `e07_v3_sh0`|36.0K / 27.4 MiB|7.14 / 7.45 ms|2.12 ms|10.36 ms (**97 fps**)|147.4 MiB|`nominal`|MAE `0.00000` (max `0`)|**`92.3%`**|
+|04 `brush_irgs2`|39.6K / 4.8 MiB|6.07 / 6.13 ms|1.38 ms|7.73 ms (**129 fps**)|124.9 MiB|`nominal`|MAE `0.00000` (max `0`)|—|
+|04 `e07_v3_sh3`|46.2K / 39.4 MiB|9.05 / 9.11 ms|1.56 ms|11.36 ms (**88 fps**)|159.8 MiB|`nominal`|MAE `0.00000` (max `0`)|—|
+|04 `e07_v3_sh0`|46.2K / 35.2 MiB|8.97 / 9.16 ms|1.55 ms|11.52 ms (**87 fps**)|155.8 MiB|`nominal`|MAE `0.00000` (max `0`)|—|
+|05 `brush_irgs2`|35.2K / 4.3 MiB|4.99 / 5.24 ms|1.14 ms|6.62 ms (**151 fps**)|124.8 MiB|`nominal`|MAE `0.00000` (max `0`)|`0.0%`|
+|05 `e07_v3_sh3`|39.2K / 33.5 MiB|8.82 / 9.42 ms|3.16 ms|13.47 ms (**74 fps**)|157.6 MiB|`nominal`|MAE `0.00000` (max `0`)|**`96.2%`**|
+|05 `e07_v3_sh0`|39.1K / 29.8 MiB|8.84 / 9.34 ms|3.22 ms|13.31 ms (**75 fps**)|154.0 MiB|`nominal`|MAE `0.00000` (max `0`)|**`84.6%`**|
+
+- **真机达标结论**：三场景单文件 `IRGS v3 SH3`（`30.5–39.4 MiB`）在 iPhone 17 Pro Max 原生 `1320×2868` 下 GPU P95 仅 **`7.73–9.42 ms`（`106–129 fps`）**，叠加 16384 桶 CPU 排序后总帧时 P95 **`11.27–13.47 ms`（`74–89 fps`）**（即使在 `-Onone` Debug 下也达 `53–65 fps`），进程物理内存仅 **`150–160 MiB`**，全程热状态 `nominal`。
+- **端到端零劣化核对**：将真机渲染的 9 张原生 `1920×1440` 留出视角（合计 2,488 万像素）拉回 Mac 与 `BenchRoaming` 逐像素对比，全部 **9/9 实现零差异逐比特一致（`MAE = 0.00000/255, max = 0`）**；真机渲染图经非生成式 Apple Vision OCR 在 `03/05` 达 **`84.6% / 96.2%`**（`SH3`，`05` 追平 GT 的 `96.2%`），对比 `brush_irgs2` 均为 `0.0%`，并已目视核查四格 ROI 对比图。
+- **构建与回归状态**：iOS 签名 Debug（`-Onone` 与 `-O`）、iOS 无签名 Release 构建通过；`IROOM_RUN_GPU_TESTS=1` 全量 `AITest/Integration`（含 `test_splat_metal.py`）全部通过。未测连续十分钟热稳定性、未在低端旧 iPhone 上测算分块/LOD，Windows 3070 与独立留出集仍待补齐，正式训练内核保持未定。
 
 ## 2026-12-25 · E07 组合留一消融、微样本核对与单文件 `IRGS v3` 漫游基准
 

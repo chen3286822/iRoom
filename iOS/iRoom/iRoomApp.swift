@@ -7,6 +7,20 @@ struct IRoomApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
+                #if DEBUG && !os(macOS)
+                if let benchDir = ProcessInfo.processInfo.environment["IROOM_BENCH_DIR"], !benchDir.isEmpty {
+                    DeviceIRGSBenchView(dirName: benchDir)
+                } else if let home = house.state {
+                    HomeView(home: home)
+                } else if house.isTest {
+                    PairView()
+                } else {
+                    VStack {
+                        Text(house.status)
+                        Button("重试读取") { house.restore() }
+                    }.padding()
+                }
+                #else
                 if let home = house.state {
                     HomeView(home: home)
                 } else if house.isTest {
@@ -17,6 +31,7 @@ struct IRoomApp: App {
                         Button("重试读取") { house.restore() }
                     }.padding()
                 }
+                #endif
             }
             .environmentObject(house)
             .tint(Color(red: 0.05, green: 0.48, blue: 0.43))

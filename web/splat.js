@@ -243,10 +243,24 @@ export function createSplatRenderer(canvas, mediaLoader) {
     const header = isIRGS ? 32 : 0;
     const dv = new DataView(buf);
     const version = isIRGS ? dv.getUint32(4, true) : 0;
-    hasSH = version === 2;
-    const stride = hasSH ? 128 : 32;
-    const n = (buf.byteLength - header) / stride;
-    if (isIRGS && (![1, 2].includes(version) || dv.getUint32(8, true) !== n)) return;
+    let n = 0;
+    let stride = 32;
+    if (isIRGS && version === 3) {
+      n = dv.getUint32(8, true);
+      const texRes = dv.getUint32(12, true);
+      const flags = dv.getUint32(16, true);
+      if (n <= 0 || ![0, 4, 8, 16].includes(texRes) || (flags & ~1) !== 0) return;
+      hasSH = (flags & 1) !== 0;
+      stride = hasSH ? 128 : 32;
+      const rawLen = 32 + n * stride + n * texRes * texRes * 3;
+      const expected = rawLen + ((32 - (rawLen % 32)) % 32);
+      if (buf.byteLength !== expected) return;
+    } else {
+      hasSH = version === 2;
+      stride = hasSH ? 128 : 32;
+      n = (buf.byteLength - header) / stride;
+      if (isIRGS && (![1, 2].includes(version) || dv.getUint32(8, true) !== n)) return;
+    }
     const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     const width = hasSH ? Math.min(limit, 8192, 16*n) : 1;
     const height = hasSH ? Math.ceil(n*16 / width) : 1;
