@@ -24,7 +24,11 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>将寻物语音转成文字用于查询您的家。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>连接配对的电脑或 NAS，在局域网内保存和查询房屋数据。</string>
+    <string>自动发现同局域网内的 iRoom Studio 或 NAS，同步房间与高清实景。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_iroom._tcp</string>
+    </array>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

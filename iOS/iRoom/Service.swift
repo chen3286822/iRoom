@@ -108,6 +108,93 @@ extension Encodable {
     }
 }
 
+struct DiscoveredStudio: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let address: String
+}
+
+@MainActor
+final class StudioDiscovery: NSObject, ObservableObject {
+    @Published private(set) var studios: [DiscoveredStudio] = []
+    private let browser = NetServiceBrowser()
+    private var resolving: [NetService] = []
+    private var started = false
+
+    override init() {
+        super.init()
+        browser.delegate = self
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        browser.searchForServices(ofType: "_iroom._tcp.", inDomain: "local.")
+    }
+
+    func stop() {
+        guard started else { return }
+        started = false
+        browser.stop()
+        for svc in resolving { svc.stop() }
+        resolving.removeAll()
+    }
+
+    private static func ipv4Address(from addresses: [Data]?) -> String? {
+        guard let addresses else { return nil }
+        for data in addresses {
+            var addr = sockaddr_storage()
+            guard data.count >= MemoryLayout<sockaddr_in>.size else { continue }
+            _ = withUnsafeMutableBytes(of: &addr) { data.copyBytes(to: $0, count: min($0.count, data.count)) }
+            guard Int32(addr.ss_family) == AF_INET else { continue }
+            var sin = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let ip = String(cString: buf)
+            if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
+                return ip
+            }
+        }
+        return nil
+    }
+}
+
+extension StudioDiscovery: NetServiceBrowserDelegate, NetServiceDelegate {
+    nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        Task { @MainActor in
+            if !self.resolving.contains(where: { $0.name == service.name }) {
+                self.resolving.append(service)
+            }
+            service.delegate = self
+            service.resolve(withTimeout: 5.0)
+        }
+    }
+
+    nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+        Task { @MainActor in
+            self.resolving.removeAll { $0.name == service.name }
+            self.studios.removeAll { $0.id == service.name }
+        }
+    }
+
+    nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        let name = sender.name
+        let port = sender.port
+        let addrs = sender.addresses
+        Task { @MainActor in
+            guard port > 0, let ip = Self.ipv4Address(from: addrs) else { return }
+            let item = DiscoveredStudio(id: name, name: name, address: "http://\(ip):\(port)")
+            if let i = self.studios.firstIndex(where: { $0.id == name }) {
+                self.studios[i] = item
+            } else {
+                self.studios.append(item)
+            }
+        }
+    }
+}
+
 @MainActor
 final class Household: ObservableObject {
     @Published private(set) var state: HomeState?
@@ -116,6 +203,7 @@ final class Household: ObservableObject {
     @Published private(set) var floorAOs: [String: URL] = [:]
     @Published private(set) var textures: [String: URL] = [:]
     @Published private(set) var splats: [String: URL] = [:]
+    @Published var readySplatRoomID: String?
     @Published private(set) var legacyServer = false
     @Published private(set) var fallbackRooms = Set<String>()
     @Published var pending: [ScannedRoom] = []
@@ -506,6 +594,7 @@ final class Household: ObservableObject {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        let prevSplats = Dictionary(uniqueKeysWithValues: disk.home.rooms.map { ($0.id, $0.splat) })
         status = paired ? "正在同步家庭数据…" : "正在校验本地文件…"
         do {
             if let service {
@@ -517,6 +606,11 @@ final class Household: ObservableObject {
                 var next = disk
                 next.lastSync = Date()
                 try commit(next)
+                for r in disk.home.rooms {
+                    if let sid = r.splat, prevSplats[r.id] != sid, splats[sid] != nil {
+                        readySplatRoomID = r.id
+                    }
+                }
             }
             status = paired ? "同步完成" : "本机数据已就绪"
         } catch {
@@ -533,6 +627,35 @@ final class Household: ObservableObject {
     func reconnect() async {
         guard paired, !busy, pending.isEmpty else { return }
         try? await refresh()
+    }
+
+    func handleDiscoveredStudios(_ studios: [DiscoveredStudio]) async {
+        guard !isTest, paired, !online, !busy, pending.isEmpty, !studios.isEmpty else { return }
+        await reconnect()
+        guard !online, let saved = try? Pairing.read() else { return }
+        for studio in studios where studio.address != saved.address {
+            guard let api = try? Service(address: studio.address, code: saved.code),
+                  (try? await api.state()) != nil else { continue }
+            try? Pairing(address: studio.address, code: saved.code).save()
+            resetMedia()
+            service = api
+            address = studio.address
+            folder = LocalHome.folder(studio.address)
+            online = true
+            try? await refresh()
+            return
+        }
+    }
+
+    func pollForUpdates() async {
+        guard !isTest, paired, online, !busy, pending.isEmpty, let service else { return }
+        guard let remote = try? await service.state() else {
+            online = false
+            return
+        }
+        if remote.revision != disk.home.revision {
+            try? await refresh()
+        }
     }
 
     func update(_ action: String, _ fields: [String: Any], revision: Int) async throws {

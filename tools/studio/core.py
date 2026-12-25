@@ -74,13 +74,30 @@ def gpu_slot(root):
         yield
 
 
+def persistent_pair_code(folder, reset=False):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / ".pair_code"
+    if not reset and path.is_file():
+        code = path.read_text(encoding="utf8").strip()
+        if len(code) >= 6 and code.isalnum():
+            return code
+    code = f"{secrets.randbelow(900000) + 100000}"
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf8") as handle:
+        handle.write(code + "\n")
+    tmp.replace(path)
+    return code
+
+
 class LocalServer:
     """Only expose on the network after an explicit request."""
 
-    def __init__(self, folder, share=False, port=8765):
+    def __init__(self, folder, share=False, port=8765, code=None):
         from server.__main__ import create_server
 
-        self.code = secrets.token_hex(8)
+        self.code = code or secrets.token_hex(8)
         self.http = create_server(("0.0.0.0" if share else "127.0.0.1", port), folder, self.code)
         self.client = Client(f"http://127.0.0.1:{self.http.server_port}", self.code)
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
@@ -105,6 +122,16 @@ class Source:
         baseline = target(state, room)
         if not baseline[1]:
             raise ValueError("该房间没有高清采集包")
+        return cls(
+            client=client,
+            room=room,
+            baseline=baseline,
+            name=next(r["name"] for r in state["rooms"] if r["id"] == room),
+        )
+
+    @classmethod
+    def for_publish(cls, client, state, room):
+        baseline = target(state, room)
         return cls(
             client=client,
             room=room,
@@ -231,11 +258,13 @@ class Job:
     def _train_metal(self, dataset, frame_count):
         from tools.splat.metal_trainer import run_metal_training
 
-        def on_train_start():
-            self.event("train", frames=frame_count, checkpoint=0, engine="metal_surfel")
+        def on_train_start(total_steps=None):
+            if total_steps and total_steps != self.steps:
+                self.steps = total_steps
+            self.event("train", frames=frame_count, steps=self.steps, checkpoint=0, engine="metal_surfel")
 
         def on_progress(step, count):
-            self.event("train", iteration=step, splats=count, checkpoint=0, engine="metal_surfel")
+            self.event("train", iteration=step, steps=self.steps, splats=count, checkpoint=0, engine="metal_surfel")
 
         ply, itex, stats = run_metal_training(
             dataset,
@@ -345,6 +374,28 @@ class Job:
         return {
             int(m[1]): p for p in output.glob("*.ply") if (m := re.fullmatch(r"model_(\d+)\.ply", p.name))
         }
+
+    @classmethod
+    def publish_local(cls, folder, source, notify=lambda event: None, replace=False):
+        """Publish any completed local run's verified room.splat to a selected server room."""
+        folder = Path(folder)
+        info = json.loads((folder / "job.json").read_text(encoding="utf8"))
+        if info.get("stage") not in ("complete", "published") or not source.client:
+            raise ValueError("只有已完成的本地重建结果可推送到房间")
+        if source.baseline[2] and not replace:
+            raise ValueError("替换现有模型需要再次确认")
+        model = folder / "room.splat"
+        digest = validate_model(model, info["count"], info["mode"])
+        if digest != info["sha256"]:
+            raise ValueError("本机模型校验失败，请重新训练")
+        notify(dict(info, stage="publishing"))
+        media = publish_model(source.client, source.room, source.baseline, model, digest)
+        info.update(stage="published", media=media, published_room=source.room)
+        tmp = folder / "job.tmp"
+        tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf8")
+        tmp.replace(folder / "job.json")
+        notify(dict(info))
+        return media
 
     def publish(self, replace=False):
         src = self.source

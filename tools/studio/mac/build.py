@@ -34,6 +34,7 @@ def package(repo, build, dist):
         "LSMinimumSystemVersion": "14.0",
         "NSHighResolutionCapable": True,
         "NSLocalNetworkUsageDescription": "连接你选择的家庭服务，或在开启共享时接收 iPhone 扫描。",
+        "NSBonjourServices": ["_iroom._tcp"],
         "CFBundleDocumentTypes": [{
             "CFBundleTypeName": "iRoom Scan", "CFBundleTypeExtensions": ["iroomscan"],
             "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Owner",

@@ -1,8 +1,9 @@
 import Foundation
 
-struct RoomChoice: Decodable, Identifiable {
+struct RoomChoice: Decodable, Identifiable, Equatable {
     let id: String
     let name: String
+    let frames: String?
     let splat: String?
 }
 
@@ -11,6 +12,7 @@ struct StudioEvent: Decodable {
     var message: String?
     var name: String?
     var rooms: [RoomChoice]?
+    var all_rooms: [RoomChoice]?
     var revision: Int?
     var path: String?
     var frames: Int?
@@ -20,6 +22,7 @@ struct StudioEvent: Decodable {
     var received: Int?
     var total: Int?
     var code: String?
+    var port: Int?
     var addresses: [String]?
 }
 

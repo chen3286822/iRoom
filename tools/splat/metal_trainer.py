@@ -235,14 +235,20 @@ def _read_ply_xyz_rgb(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return xyz, rgb
 
 
-def _backproject_cloud(dataset_dir: Path, rows: list[dict], indices: list[int], out_ply: Path, vox: float = 0.025) -> int:
+def _backproject_cloud(dataset_dir: Path, rows: list[dict], indices: list[int], out_ply: Path, base_ply: Path | None = None, vox: float = 0.020, max_pts: int = 55000) -> int:
     pts_all, cols_all = [], []
+    if base_ply is not None and base_ply.is_file():
+        b_xyz, b_rgb = _read_ply_xyz_rgb(base_ply)
+        if len(b_xyz) > 0:
+            pts_all.append(b_xyz)
+            cols_all.append(b_rgb)
+    per_frame_cap = max(800, (max_pts * 2) // max(1, len(indices)))
     for idx in indices:
         row = rows[idx]
         stem = row["photo"]
         z, conf = _load_depth_buffer((dataset_dir / f"depth/{stem}.bin").read_bytes(), row["depthWidth"], row["depthHeight"])
         safe = _depth_discontinuity_mask(z, conf, min_conf=2)
-        if not safe.any():
+        if safe.sum() < 200:
             safe = np.isfinite(z) & (z > 0.15) & (z < 8.0) & (conf >= 1)
         if not safe.any():
             continue
@@ -251,7 +257,7 @@ def _backproject_cloud(dataset_dir: Path, rows: list[dict], indices: list[int], 
         with Image.open(dataset_dir / f"images/{stem}.jpg") as im:
             rgb = np.asarray(im.convert("RGB").resize((dw, dh), Image.Resampling.BILINEAR), dtype=np.uint8)
         ys, xs = np.nonzero(safe)
-        step = max(1, len(ys) // 2500)
+        step = max(1, len(ys) // per_frame_cap)
         ys, xs = ys[::step], xs[::step]
         zv = z[ys, xs]
         pc = np.stack([(xs - cx) / fx * zv, (cy - ys) / fy * zv, -zv], axis=-1)
@@ -266,8 +272,8 @@ def _backproject_cloud(dataset_dir: Path, rows: list[dict], indices: list[int], 
     keys = np.floor(xyz / vox).astype(np.int64)
     _, keep = np.unique(keys, axis=0, return_index=True)
     xyz, rgb = xyz[keep], rgb[keep]
-    if len(xyz) > 40000:
-        pick = np.linspace(0, len(xyz) - 1, 40000, dtype=np.int64)
+    if len(xyz) > max_pts:
+        pick = np.linspace(0, len(xyz) - 1, max_pts, dtype=np.int64)
         xyz, rgb = xyz[pick], rgb[pick]
     _write_ply(out_ply, xyz, rgb)
     return int(len(xyz))
@@ -298,9 +304,13 @@ def _fuse_optical_lidar_cloud(lid_ply: Path, opt_xyz: np.ndarray, opt_rgb: np.nd
 
 
 def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int], still_indices: list[int]) -> tuple[dict, np.ndarray, np.ndarray, dict]:
-    """Optional training-only Joint PyCOLMAP BA (video frames + 4K stills); degrades cleanly if unavailable."""
-    if not still_indices or len(train_indices) < 6:
-        return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "no_stills_or_few_frames"}
+    """Optional training-only Joint PyCOLMAP BA (video frames + 4K stills).
+
+    Strict all-or-nothing gate: rejects partial or drifted BA (<80% video frames registered
+    or Sim3 center error med >= 25mm / max >= 80mm) to prevent mixed-coordinate room tearing.
+    """
+    if not still_indices or len(train_indices) < 6 or len(train_indices) > 56:
+        return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "skipped_for_room_scale_or_no_stills"}
     try:
         import pycolmap
     except Exception:
@@ -379,8 +389,10 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int],
                     continue
                 src_c.append(np.asarray(img.projection_center(), dtype=np.float64))
                 dst_c.append(orig_poses_gl[img.name][:3, 3])
-            if len(src_c) < 6:
-                return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "too_few_registered"}
+            if len(src_c) < max(6, int(round(len(train_indices) * 0.80))):
+                return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {
+                    "enabled": False, "reason": f"partial_registration_{len(src_c)}_of_{len(train_indices)}"
+                }
 
             src_arr, dst_arr = np.asarray(src_c), np.asarray(dst_c)
             mu_s, mu_d = src_arr.mean(0), dst_arr.mean(0)
@@ -395,6 +407,14 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int],
             R_sim = Vt.T @ D @ U.T
             s_sim = float(np.trace(np.diag(S) @ D) / var_s)
             t_sim = mu_d - s_sim * (R_sim @ mu_s)
+            aligned_c = (s_sim * (src_arr @ R_sim.T)) + t_sim
+            err_mm = np.linalg.norm(aligned_c - dst_arr, axis=1) * 1000.0
+            med_mm = float(np.median(err_mm))
+            max_mm = float(np.max(err_mm))
+            if med_mm >= 25.0 or max_mm >= 80.0:
+                return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {
+                    "enabled": False, "reason": f"sim3_drift_med_{med_mm:.1f}mm_max_{max_mm:.1f}mm"
+                }
 
             ba_poses = {}
             for img in rec.images.values():
@@ -427,40 +447,47 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int],
         return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": str(exc)}
 
 
-def _select_training_indices(rows: list[dict], max_frames: int = 48) -> list[int]:
+def _select_training_indices(rows: list[dict], max_frames: int = 96) -> list[int]:
+    """Uniformly cover the entire capture trajectory (never front-loaded)."""
     n = len(rows)
     if n <= max_frames:
         return list(range(n))
-    still_idx = [i for i, r in enumerate(rows) if "still" in r]
-    chosen = set(still_idx[: max_frames // 2])
-    need = max_frames - len(chosen)
-    if need > 0:
-        for i in np.linspace(0, n - 1, need, dtype=int):
-            chosen.add(int(i))
-    return sorted(chosen)[:max_frames]
+    return sorted({int(i) for i in np.linspace(0, n - 1, max_frames)})
 
 
-def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 48, check_cancel=None) -> dict:
+def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 96, check_cancel=None) -> dict:
     """Convert unpacked RGB-D v2 `dataset_dir` into MetalE03Trainer binary dataset."""
     metal_ds.mkdir(parents=True, exist_ok=True)
     cap = json.loads((dataset_dir / "capture.json").read_text(encoding="utf8"))
     rows = cap["frames"]
-    train_indices = _select_training_indices(rows, max_frames=max_frames)
+    is_large_room = len(rows) > 56
+    train_indices = _select_training_indices(rows, max_frames=max_frames if is_large_room else 48)
     still_indices = [i for i in train_indices if "still" in rows[i] and (dataset_dir / f"stills/{rows[i]['photo']}.jpg").is_file()]
     if check_cancel:
         check_cancel()
 
-    # Initial LiDAR point cloud
-    lid_ply = dataset_dir / "points3d.ply"
-    if not lid_ply.is_file():
+    # Build hole-free initial LiDAR cloud covering all walls/ceilings/appliances across the full trajectory
+    raw_ply = dataset_dir / "points3d.ply"
+    if is_large_room or not raw_ply.is_file():
         lid_ply = metal_ds / "lidar_init.ply"
-        _backproject_cloud(dataset_dir, rows, train_indices, lid_ply)
+        _backproject_cloud(
+            dataset_dir, rows, train_indices, lid_ply,
+            base_ply=raw_ply if raw_ply.is_file() else None,
+            vox=0.020 if is_large_room else 0.015,
+            max_pts=55000 if is_large_room else 40000,
+        )
+    else:
+        lid_ply = raw_ply
 
-    # Automatic Joint BA + optical-LiDAR fusion when 4K stills + pycolmap succeed
+    # Automatic Joint BA + optical-LiDAR fusion when all-or-nothing registration gate passes
     ba_poses, opt_xyz, opt_rgb, ba_info = _try_joint_ba(dataset_dir, rows, train_indices, still_indices)
     if check_cancel:
         check_cancel()
     fusion = _fuse_optical_lidar_cloud(lid_ply, opt_xyz, opt_rgb, metal_ds / "points3d.ply")
+
+    # Target RGB-D resolution: 1280x960 for large 360-degree rooms (96 frames in ~4.3 GiB RAM, 2.25x faster/step);
+    # native 1920x1440 for focused <=56-frame scans.
+    target_long = 1280 if is_large_room else 1920
 
     views = []
     for k, idx in enumerate(train_indices):
@@ -476,12 +503,19 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 4
 
         c2w_raw = np.array(row["pose"], dtype=np.float64).reshape(4, 4).T
         c2w_raw[3, :] = [0, 0, 0, 1]
-        c2w = ba_poses.get(f"vid_{idx:04d}.jpg", c2w_raw)
+        c2w = ba_poses.get(f"vid_{idx:04d}.jpg", c2w_raw) if ba_info.get("enabled") else c2w_raw
         w2c = [float(x) for x in np.linalg.inv(c2w).astype(np.float32).T.ravel()]
 
         with Image.open(dataset_dir / f"images/{stem}.jpg") as im:
             rgb_im = im.convert("RGB")
-            rw, rh = rgb_im.size
+            ow, oh = rgb_im.size
+            if max(ow, oh) > target_long:
+                scale = target_long / float(max(ow, oh))
+                rw = max(16, (int(round(ow * scale)) // 16) * 16)
+                rh = max(16, (int(round(oh * scale)) // 16) * 16)
+                rgb_im = rgb_im.resize((rw, rh), Image.Resampling.LANCZOS)
+            else:
+                rw, rh = ow, oh
             rgb_f32 = np.asarray(rgb_im, dtype=np.float32) / 255.0
 
         edge_w = _image_edge_weight(rgb_f32)
@@ -498,57 +532,60 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 4
         (metal_ds / m_name).write_bytes(m_hi.tobytes())
         (metal_ds / n_name).write_bytes(norm_plan.tobytes())
 
-        ks = row["intrinsics"]
+        fx_r, fy_r, cx_r, cy_r = _scale_intrinsics(row["intrinsics"], row["width"], row["height"], rw, rh)
         views.append(dict(
-            w=rw, h=rh, fx=float(ks[0]), fy=float(ks[4]), cx=float(ks[6]), cy=float(ks[7]),
+            w=rw, h=rh, fx=fx_r, fy=fy_r, cx=cx_r, cy=cy_r,
             rgb_edge_file=re_name, depth_file=z_name, mask_file=m_name, normal_file=n_name,
             is_still=False, view_col_major=w2c,
         ))
 
-    # Add 4K still crops (only when BA registered the still, or when raw poses are used without BA)
+    # Only mix 4K still crops when Joint-BA aligned stills to the video frame coordinate system
+    # (unaligned still-to-video pose jitter causes double-vision ghosting on large rooms).
     still_crops_added = 0
     zero_written = {}
-    for idx in still_indices:
-        if check_cancel:
-            check_cancel()
-        sfname = f"still_{idx:04d}.jpg"
-        if ba_info.get("enabled") and sfname not in ba_poses:
-            continue
-        row = rows[idx]
-        stem = row["photo"]
-        st = row["still"]
-        c2w_raw = np.array(st["pose"], dtype=np.float64).reshape(4, 4).T
-        c2w_raw[3, :] = [0, 0, 0, 1]
-        c2w = ba_poses.get(sfname, c2w_raw)
-        w2c = [float(x) for x in np.linalg.inv(c2w).astype(np.float32).T.ravel()]
-        with Image.open(dataset_dir / f"stills/{stem}.jpg") as sim:
-            st_rgb = np.asarray(sim.convert("RGB"))
-        crops = _select_high_detail_still_crops(st_rgb, crop_w=960, crop_h=720, max_crops=4)
-        ks_s = st["intrinsics"]
-        for ci, (x0, y0, cw, ch) in enumerate(crops):
-            zkey = (cw, ch)
-            if zkey not in zero_written:
-                zz, zm, zn = f"zero_z_{cw}x{ch}.bin", f"zero_m_{cw}x{ch}.bin", f"zero_n_{cw}x{ch}.bin"
-                (metal_ds / zz).write_bytes(np.zeros((ch, cw), dtype="<f4").tobytes())
-                (metal_ds / zm).write_bytes(np.zeros((ch, cw), dtype=np.uint8).tobytes())
-                (metal_ds / zn).write_bytes(np.zeros((ch, cw, 4), dtype="<f4").tobytes())
-                zero_written[zkey] = (zz, zm, zn)
-            zz, zm, zn = zero_written[zkey]
-            crop_rgb = st_rgb[y0 : y0 + ch, x0 : x0 + cw].astype(np.float32) / 255.0
-            edge_w = _image_edge_weight(crop_rgb)
-            re_name = f"still_{idx:04d}_c{ci}.bin"
-            (metal_ds / re_name).write_bytes(np.concatenate([crop_rgb, edge_w[..., None]], axis=-1).astype("<f4").tobytes())
-            views.append(dict(
-                w=cw, h=ch, fx=float(ks_s[0]), fy=float(ks_s[4]),
-                cx=float(ks_s[6] - x0), cy=float(ks_s[7] - y0),
-                rgb_edge_file=re_name, depth_file=zz, mask_file=zm, normal_file=zn,
-                is_still=True, view_col_major=w2c,
-            ))
-            still_crops_added += 1
+    if ba_info.get("enabled"):
+        for idx in still_indices:
+            if check_cancel:
+                check_cancel()
+            sfname = f"still_{idx:04d}.jpg"
+            if sfname not in ba_poses:
+                continue
+            row = rows[idx]
+            stem = row["photo"]
+            st = row["still"]
+            c2w = ba_poses[sfname]
+            w2c = [float(x) for x in np.linalg.inv(c2w).astype(np.float32).T.ravel()]
+            with Image.open(dataset_dir / f"stills/{stem}.jpg") as sim:
+                st_rgb = np.asarray(sim.convert("RGB"))
+            crops = _select_high_detail_still_crops(st_rgb, crop_w=960, crop_h=720, max_crops=4)
+            ks_s = st["intrinsics"]
+            for ci, (x0, y0, cw, ch) in enumerate(crops):
+                zkey = (cw, ch)
+                if zkey not in zero_written:
+                    zz, zm, zn = f"zero_z_{cw}x{ch}.bin", f"zero_m_{cw}x{ch}.bin", f"zero_n_{cw}x{ch}.bin"
+                    (metal_ds / zz).write_bytes(np.zeros((ch, cw), dtype="<f4").tobytes())
+                    (metal_ds / zm).write_bytes(np.zeros((ch, cw), dtype=np.uint8).tobytes())
+                    (metal_ds / zn).write_bytes(np.zeros((ch, cw, 4), dtype="<f4").tobytes())
+                    zero_written[zkey] = (zz, zm, zn)
+                zz, zm, zn = zero_written[zkey]
+                crop_rgb = st_rgb[y0 : y0 + ch, x0 : x0 + cw].astype(np.float32) / 255.0
+                edge_w = _image_edge_weight(crop_rgb)
+                re_name = f"still_{idx:04d}_c{ci}.bin"
+                (metal_ds / re_name).write_bytes(np.concatenate([crop_rgb, edge_w[..., None]], axis=-1).astype("<f4").tobytes())
+                views.append(dict(
+                    w=cw, h=ch, fx=float(ks_s[0]), fy=float(ks_s[4]),
+                    cx=float(ks_s[6] - x0), cy=float(ks_s[7] - y0),
+                    rgb_edge_file=re_name, depth_file=zz, mask_file=zm, normal_file=zn,
+                    is_still=True, view_col_major=w2c,
+                ))
+                still_crops_added += 1
 
     (metal_ds / "views.json").write_text(json.dumps(views, indent=2), encoding="utf8")
     return {
         "frames": len(train_indices),
+        "raw_frames": len(rows),
+        "is_large_room": is_large_room,
+        "init_pts": int(fusion["total_pts"]),
         "still_crops": still_crops_added,
         "joint_ba": ba_info,
         "fusion": fusion,
@@ -578,20 +615,36 @@ def run_metal_training(
 
     exports = work_dir / "exports"
     exports.mkdir(parents=True, exist_ok=True)
-    ply_out = exports / f"model_{steps}.ply"
-    tex_out = exports / f"model_{steps}.itex"
+    # Automatically ensure full-room scans get enough passes per view (never under-train 96-frame rooms at 1500 steps)
+    is_large = bool(prep_info.get("is_large_room", False))
+    n_vid = int(prep_info.get("frames", 1))
+    effective_steps = max(steps, min(5000, n_vid * 48)) if (is_large and steps >= 500) else steps
+    ply_out = exports / f"model_{effective_steps}.ply"
+    tex_out = exports / f"model_{effective_steps}.itex"
     stats_out = exports / "stats.json"
 
-    # Proven E06/E07 schedule: exact parameters at 1500 steps, proportionally scaled for fast smoke tests
+    # Proven schedule: adaptive max_splats so densification is never starved by initial LiDAR cloud size
     has_stills = prep_info["still_crops"] > 0
-    if steps >= 600:
-        tex_start = int(round(steps * 0.30))
-        refine_stop = int(round(steps * 0.27))
-        depth_decay = int(round(steps * 0.10))
+    init_pts = int(prep_info.get("init_pts", 20000))
+    max_splats = min(115000, max(75000, init_pts + 30000)) if is_large else max(50000, init_pts + 15000)
+
+    if effective_steps >= 600:
+        if is_large:
+            # Give full 360-degree rooms a deep Stage-1 geometry & SH3 warmup (~55%) before Stage-2 texture baking
+            tex_start = int(round(effective_steps * 0.55))
+            refine_stop = int(round(effective_steps * 0.48))
+            depth_decay = int(round(effective_steps * 0.25))
+            lr_tex = "0.015"
+        else:
+            tex_start = int(round(effective_steps * 0.30))
+            refine_stop = int(round(effective_steps * 0.27))
+            depth_decay = int(round(effective_steps * 0.10))
+            lr_tex = "0.022"
     else:
-        tex_start = max(20, steps // 2)
-        refine_stop = max(10, int(round(steps * 0.40)))
-        depth_decay = max(10, int(round(steps * 0.20)))
+        tex_start = max(20, effective_steps // 2)
+        refine_stop = max(10, int(round(effective_steps * 0.40)))
+        depth_decay = max(10, int(round(effective_steps * 0.20)))
+        lr_tex = "0.022"
 
     cmd = [
         str(trainer_bin),
@@ -601,24 +654,24 @@ def run_metal_training(
         "--out", str(ply_out),
         "--out-tex", str(tex_out),
         "--stats", str(stats_out),
-        "--steps", str(steps),
+        "--steps", str(effective_steps),
         "--seed", str(seed),
         "--sh-degree", "3",
-        "--max-splats", "50000",
-        "--init-scale", "0.0045",
+        "--max-splats", str(max_splats),
+        "--init-scale", "0.008" if is_large else "0.0045",
         "--surfel-init",
-        "--surfel-flat-ratio", "0.08",
-        "--split-scale-thresh", "0.0065",
-        "--max-per-refine", "5000",
-        "--depth-lambda", "0.12",
-        "--free-lambda", "0.60",
+        "--surfel-flat-ratio", "0.12" if is_large else "0.08",
+        "--split-scale-thresh", "0.012" if is_large else "0.0065",
+        "--max-per-refine", "6000" if is_large else "5000",
+        "--depth-lambda", "0.15" if is_large else "0.12",
+        "--free-lambda", "0.50" if is_large else "0.60",
         "--tight-lambda", "0.0",
-        "--normal-lambda", "0.15",
+        "--normal-lambda", "0.12" if is_large else "0.15",
         "--surf-normal-lambda", "0.025",
         "--normal-edge-min", "0.0",
-        "--scale-flat-lambda", "0.15",
+        "--scale-flat-lambda", "0.12" if is_large else "0.15",
         "--scale-max-lambda", "0.25",
-        "--scale-max-thresh", "0.065",
+        "--scale-max-thresh", "0.085" if is_large else "0.065",
         "--use-edge-weight", "1",
         "--depth-decay-start", str(depth_decay),
         "--refine-stop", str(refine_stop),
@@ -626,7 +679,7 @@ def run_metal_training(
         "--still-prob", "0.60" if has_stills else "0.0",
         "--tex-res", "16",
         "--tex-start", str(tex_start),
-        "--lr-tex", "0.022",
+        "--lr-tex", lr_tex,
         "--tex-freeze-geom",
     ]
 
@@ -643,7 +696,7 @@ def run_metal_training(
         ) as proc,
     ):
         if on_train_start:
-            on_train_start()
+            on_train_start(effective_steps)
         try:
             while proc.poll() is None:
                 if stop_event is not None:

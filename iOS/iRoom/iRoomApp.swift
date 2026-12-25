@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct IRoomApp: App {
     @StateObject private var house = Household()
+    @StateObject private var discovery = StudioDiscovery()
 
     var body: some Scene {
         WindowGroup {
@@ -34,16 +35,19 @@ struct IRoomApp: App {
                 #endif
             }
             .environmentObject(house)
+            .environmentObject(discovery)
             .tint(Color(red: 0.05, green: 0.48, blue: 0.43))
         }
     }
 }
 
 struct PairView: View {
+    var suggestedAddress: String? = nil
     @EnvironmentObject private var house: Household
+    @EnvironmentObject private var discovery: StudioDiscovery
     @Environment(\.dismiss) private var dismiss
     @State private var address = "http://"
-    @State private var includeLocal = false
+    @State private var includeLocal = true
     @State private var code = ""
     @State private var error = ""
     @State private var busy = false
@@ -55,21 +59,42 @@ struct PairView: View {
                     Image(systemName: "house.and.flag.fill")
                         .font(.system(size: 42)).foregroundStyle(.tint)
                     Text("连接你的家").font(.title.bold())
-                    Text("在 Windows 或 Mac 的 iRoom Studio 开启局域网共享，或使用已有 NAS。请连接同一可信局域网。")
+                    Text("在同一 Wi-Fi 下打开 Mac 版 iRoom Studio，自动发现后输入左侧 6 位配对码即可永久记住。")
                         .foregroundStyle(.secondary)
                 }.listRowBackground(Color.clear).listRowSeparator(.hidden)
+                if !discovery.studios.isEmpty {
+                    Section("局域网中发现的 Mac Studio") {
+                        ForEach(discovery.studios) { mac in
+                            Button {
+                                address = mac.address
+                            } label: {
+                                HStack {
+                                    Image(systemName: "desktopcomputer").foregroundStyle(.tint)
+                                    VStack(alignment: .leading) {
+                                        Text(mac.name).foregroundStyle(.primary)
+                                        Text(mac.address).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if address == mac.address {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Section("电脑或 NAS 服务") {
                     TextField("http://主机地址:8765", text: $address)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("配对码", text: $code).textContentType(.oneTimeCode)
+                    SecureField("配对码（Studio 左侧 6 位数字）", text: $code).textContentType(.oneTimeCode)
                     if house.paired, house.waiting > 0 {
                         Text("切换服务时，待同步内容将留在原地址的本机副本中。")
                     }
                     if !house.paired, house.waiting > 0 {
                         Toggle("将本机扫描和附件同步到此家庭", isOn: $includeLocal)
-                        Text("本机保留独立副本。关闭时不会上传已有扫描。").font(.footnote)
+                        Text("本机保留独立副本。开启后会立即把本机房间发送到 Mac Studio。").font(.footnote)
                     }
-                    Button(busy ? "连接中…" : "连接") { connect() }
+                    Button(busy ? "连接中…" : "连接并同步") { connect() }
                         .disabled(code.isEmpty || busy)
                 }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
@@ -77,7 +102,22 @@ struct PairView: View {
                     .font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear)
             }
             .navigationTitle("iRoom")
-            .onAppear { if !house.isTest { address = house.address ?? "http://" } }
+            .onAppear {
+                discovery.start()
+                if let suggested = suggestedAddress, !suggested.isEmpty {
+                    address = suggested
+                } else if !house.isTest, let existing = house.address {
+                    address = existing
+                } else if let first = discovery.studios.first {
+                    address = first.address
+                }
+                includeLocal = !house.paired && house.waiting > 0
+            }
+            .onChange(of: discovery.studios) { _, list in
+                if address == "http://", let first = list.first {
+                    address = first.address
+                }
+            }
             #if DEBUG && targetEnvironment(simulator)
             .task {
                 let env = ProcessInfo.processInfo.environment
@@ -123,6 +163,7 @@ struct HomeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("keepHomeAwake") private var keepHomeAwake = false
     @EnvironmentObject private var house: Household
+    @EnvironmentObject private var discovery: StudioDiscovery
     let home: HomeState
     @State private var roomID: String?
     @State private var selected: String?
@@ -130,6 +171,7 @@ struct HomeView: View {
     @AppStorage("showExampleWhenHasHome") private var showExampleWhenHasHome = false
     @State private var hideExampleWhenEmpty = true
     @State private var pairing = false
+    @State private var pairSuggestedAddress: String?
     @State private var disconnecting = false
     @State private var settings = false
     @State private var exportingScan = false
@@ -191,10 +233,77 @@ struct HomeView: View {
         return keys
     }
 
+    @ViewBuilder
+    private var studioStatusCards: some View {
+        if !house.paired, let mac = discovery.studios.first {
+            Button {
+                pairSuggestedAddress = mac.address
+                pairing = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "desktopcomputer").foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("发现局域网内的「\(mac.name)」").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        Text("点此输入配对码连接，一键互传房间与实景").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+        if house.paired, let readyID = house.readySplatRoomID,
+           let readyRoom = home.rooms.first(where: { $0.id == readyID }),
+           let sid = readyRoom.splat, house.splats[sid] != nil {
+            Button {
+                roomID = readyRoom.id
+                house.readySplatRoomID = nil
+                walking = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("「\(readyRoom.name)」高清实景已就绪").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        Text("已自动同步到本机，点此立即进入漫游").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("去漫游").font(.caption.weight(.bold)).foregroundStyle(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Color.green, in: Capsule())
+                }
+                .padding(14)
+                .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+        if house.paired && house.waiting > 0 && !house.busy {
+            Button { Task { await refresh() } } label: {
+                Label("发送到 Mac 重建实景（\(house.waiting) 项待同步）", systemImage: "paperplane.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        } else if house.paired && house.online && house.waiting == 0,
+                  let current = room, !isShowingExample,
+                  current.frames != nil, current.splat == nil {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("「\(current.name)」已发送到 Mac Studio").font(.footnote.weight(.semibold))
+                    Text("在 Mac 上重建完成或推送后，手机会自动拉取实景").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(12)
+            .background(.background, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
     private var homeContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SyncSummary()
+                studioStatusCards
                 Button { searching = true } label: {
                     HStack {
                         Image(systemName: "magnifyingglass")
@@ -329,11 +438,43 @@ struct HomeView: View {
         } label: { Image(systemName: "ellipsis.circle") }
     }
 
+    private var pollKey: String {
+        "\(house.paired)-\(house.online)-\(scenePhase == .active)"
+    }
+
+    private var syncedContent: some View {
+        homeContent
+            .toolbar { homeMenu }
+            .task {
+                discovery.start()
+                await house.reconnect()
+            }
+            .onChange(of: discovery.studios) { _, studios in
+                Task { await house.handleDiscoveredStudios(studios) }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    discovery.start()
+                    Task { await house.reconnect() }
+                } else {
+                    discovery.stop()
+                }
+            }
+            .task(id: pollKey) {
+                guard house.paired && house.online && scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(4))
+                    guard !Task.isCancelled else { break }
+                    await house.pollForUpdates()
+                }
+            }
+            .refreshable { await refresh() }
+    }
+
     var body: some View {
         NavigationStack {
-            homeContent
-                .toolbar { homeMenu }
-                .sheet(isPresented: $pairing) { PairView() }
+            syncedContent
+                .sheet(isPresented: $pairing) { PairView(suggestedAddress: pairSuggestedAddress) }
                 .confirmationDialog("断开配对？", isPresented: $disconnecting, titleVisibility: .visible) {
                     Button("清除配对并返回本机家庭", role: .destructive) {
                         do { try house.unpair() } catch { self.error = error.localizedDescription }
@@ -341,11 +482,6 @@ struct HomeView: View {
                 } message: {
                     Text("服务器数据不变。本机保留缓存和 \(house.waiting) 项待同步内容，重新连接同一地址后可继续。")
                 }
-                .task { await house.reconnect() }
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { Task { await house.reconnect() } }
-                }
-                .refreshable { await refresh() }
                 .task(id: isShowingExample) {
                     guard isShowingExample else { return }
                     do {

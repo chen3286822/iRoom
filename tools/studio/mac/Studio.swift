@@ -2,11 +2,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum SourceTab: String, CaseIterable {
-    case local = "本地文件", remote = "家庭服务", history = "重建记录"
+    case remote = "局域网手机", local = "本地文件", history = "重建记录"
     var icon: String {
         switch self {
+        case .remote: "iphone.radiowaves.left.and.right"
         case .local: "folder"
-        case .remote: "network"
         case .history: "clock.arrow.circlepath"
         }
     }
@@ -27,12 +27,13 @@ struct ResultItem: Identifiable {
 }
 
 @MainActor final class Studio: ObservableObject {
-    @Published var tab = SourceTab.local
+    @Published var tab = SourceTab.remote
     @Published var archive: URL?
     @Published var steps = 1500
     @Published var address = ""
     @Published var code = ""
     @Published var rooms: [RoomChoice] = []
+    @Published var allRooms: [RoomChoice] = []
     @Published var roomID = ""
     @Published var revision: Int?
     @Published var stage = ""
@@ -45,8 +46,13 @@ struct ResultItem: Identifiable {
     @Published var history: [ResultItem] = []
     @Published var sharing: StudioEvent?
     @Published var sharingStarted = false
+    @Published var autoPublish = true
+    @Published var localSyncRooms: [RoomChoice] = []
+    @Published var localSyncRevision: Int?
     private var task: Engine?
     private var server: Engine?
+    private var bonjour: NetService?
+    private var poller: Task<Void, Never>?
     private var publication: [String: Any]?
     private var connected: [String: Any] = [:]
     let runs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -57,6 +63,14 @@ struct ResultItem: Identifiable {
     var room: RoomChoice? { rooms.first { $0.id == roomID } }
     var ready: Bool { tab == .local ? archive != nil : room != nil }
     var publishTarget: String { "\(room?.name ?? "") · \(address)" }
+    var localServerAddress: String? {
+        guard let port = sharing?.port else { return nil }
+        return "http://127.0.0.1:\(port)"
+    }
+    var publishableRooms: [RoomChoice] {
+        if !allRooms.isEmpty { return allRooms }
+        return localSyncRooms
+    }
 
     func refreshHistory() {
         let folders = (try? FileManager.default.contentsOfDirectory(at: runs, includingPropertiesForKeys: nil,
@@ -76,6 +90,7 @@ struct ResultItem: Identifiable {
         connected = [:]
         revision = nil
         rooms = []
+        allRooms = []
         roomID = ""
         reset()
     }
@@ -114,6 +129,9 @@ struct ResultItem: Identifiable {
             request = connected
             request["room"] = room.id
             request["revision"] = revision
+            if reopen == nil && autoPublish {
+                request["auto_publish"] = true
+            }
         } else { return }
         reset()
         request["steps"] = steps
@@ -141,24 +159,137 @@ struct ResultItem: Identifiable {
         run("publish", request)
     }
 
-    func toggleShare() {
-        if sharingStarted {
+    func publishLocalResult(_ item: ResultItem, to targetRoom: RoomChoice) {
+        guard !busy else { return }
+        let targetAddr: String
+        let targetCode: String
+        let targetRev: Int
+        if let rev = revision, !connected.isEmpty,
+           let a = connected["address"] as? String, let c = connected["code"] as? String {
+            targetAddr = a; targetCode = c; targetRev = rev
+        } else if let a = localServerAddress, let c = sharing?.code, let rev = localSyncRevision {
+            targetAddr = a; targetCode = c; targetRev = rev
+        } else {
+            failure = "请先开启局域网共享并连接手机同步房间。"
+            return
+        }
+        let req: [String: Any] = [
+            "address": targetAddr,
+            "code": targetCode,
+            "room": targetRoom.id,
+            "revision": targetRev,
+            "folder": item.id.path,
+            "confirm": true,
+            "replace": targetRoom.splat != nil,
+        ]
+        run("publish-local", req)
+    }
+
+    func startSharingIfNeeded() {
+        guard !sharingStarted else { return }
+        toggleShare()
+    }
+
+    func toggleShare(resetCode: Bool = false) {
+        if sharingStarted && !resetCode {
+            stopBonjourAndPoll()
             server?.stop()
             return
         }
+        if resetCode {
+            stopBonjourAndPoll()
+            server?.stop()
+            sharingStarted = false
+            sharing = nil
+            server = nil
+        }
         do {
             sharingStarted = true
-            server = try Engine(["action": "share"], event: { [weak self] item in
-                if item.stage == "sharing" { self?.sharing = item }
+            var req: [String: Any] = ["action": "share"]
+            if resetCode { req["reset_code"] = true }
+            server = try Engine(req, event: { [weak self] item in
+                guard let self else { return }
+                if item.stage == "sharing" {
+                    self.sharing = item
+                    self.startBonjour(port: item.port ?? 8765)
+                    self.connectLocalShare(item)
+                    self.startLocalPoller()
+                }
             }, finished: { [weak self] error in
-                self?.sharingStarted = false
-                self?.sharing = nil
-                self?.server = nil
-                if let error { self?.failure = error }
+                guard let self else { return }
+                self.stopBonjourAndPoll()
+                self.sharingStarted = false
+                self.sharing = nil
+                self.server = nil
+                if let error { self.failure = error }
             })
         } catch {
             sharingStarted = false
             failure = error.localizedDescription
+        }
+    }
+
+    private func startBonjour(port: Int) {
+        bonjour?.stop()
+        let hostName = Host.current().localizedName ?? "iRoom Studio"
+        let svc = NetService(domain: "local.", type: "_iroom._tcp.", name: hostName, port: Int32(port))
+        svc.publish()
+        bonjour = svc
+    }
+
+    private func stopBonjourAndPoll() {
+        bonjour?.stop()
+        bonjour = nil
+        poller?.cancel()
+        poller = nil
+    }
+
+    private func connectLocalShare(_ item: StudioEvent) {
+        guard let code = item.code, let port = item.port else { return }
+        let localAddr = "http://127.0.0.1:\(port)"
+        if address.isEmpty || address.hasPrefix("http://127.0.0.1:") {
+            address = localAddr
+            self.code = code
+            connected = ["address": localAddr, "code": code]
+        }
+    }
+
+    private func startLocalPoller() {
+        poller?.cancel()
+        poller = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.pollLocalServer()
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    private func pollLocalServer() async {
+        guard let addr = localServerAddress, let code = sharing?.code,
+              let url = URL(string: "\(addr)/api/state") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 2)
+        req.setValue("Bearer \(code)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+        struct StateResp: Decodable {
+            let revision: Int
+            let rooms: [RoomChoice]
+        }
+        guard let st = try? JSONDecoder().decode(StateResp.self, from: data) else { return }
+        localSyncRevision = st.revision
+        localSyncRooms = st.rooms
+        if address == addr && self.code == code {
+            let trainable = st.rooms.filter { $0.frames != nil }
+            let changed = (revision != st.revision) || (rooms != trainable) || (allRooms != st.rooms)
+            if changed {
+                revision = st.revision
+                allRooms = st.rooms
+                rooms = trainable
+                if !rooms.contains(where: { $0.id == roomID }) {
+                    roomID = rooms.first?.id ?? ""
+                }
+                connected = ["address": addr, "code": code]
+            }
         }
     }
 
@@ -168,6 +299,7 @@ struct ResultItem: Identifiable {
     }
 
     func shutdown() {
+        stopBonjourAndPoll()
         task?.stop()
         server?.stop()
     }
@@ -204,9 +336,10 @@ struct ResultItem: Identifiable {
         switch event.stage {
         case "rooms":
             rooms = event.rooms ?? []
+            allRooms = event.all_rooms ?? rooms
             roomID = rooms.first?.id ?? ""
             revision = event.revision
-            stage = rooms.isEmpty ? "没有可重建的扫描" : ""
+            stage = rooms.isEmpty ? "还没有收到手机同步的扫描" : ""
         case "folder":
             folder = event.path.map { URL(fileURLWithPath: $0) }
         case "copy": stage = "正在校验扫描文件"

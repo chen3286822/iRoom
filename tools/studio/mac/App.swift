@@ -29,6 +29,9 @@ struct MainView: View {
     @State private var confirmShare = false
     @State private var walk: ResultItem?
     @State private var showPicker = false
+    @State private var pushItem: ResultItem?
+    @State private var pushRoomID = ""
+    @State private var showManualServer = false
 
     var body: some View {
         NavigationSplitView {
@@ -77,6 +80,8 @@ struct MainView: View {
                 studio.pick(URL(fileURLWithPath: CommandLine.arguments[2]), demo: true)
                 guard studio.archive != nil else { exit(1) }
                 studio.reconstruct()
+            } else {
+                studio.startSharingIfNeeded()
             }
         }
         .onChange(of: studio.busy) { _, busy in
@@ -99,6 +104,38 @@ struct MainView: View {
         .confirmationDialog("发布到 \(studio.publishTarget)？", isPresented: $confirmPublish, titleVisibility: .visible) {
             Button(studio.room?.splat == nil ? "确认发布" : "替换已有实景", role: .destructive) { studio.publish() }
         } message: { Text("将上传当前模型，回读校验并更新房间的实景关联。") }
+        .sheet(item: $pushItem) { item in
+            VStack(alignment: .leading, spacing: 16) {
+                Text("推送实景到手机房间").font(.title3.bold())
+                Text("模型：\(item.job.name ?? item.id.lastPathComponent)（\(item.job.count ?? 0) 个高斯点）")
+                    .foregroundStyle(.secondary)
+                if studio.publishableRooms.isEmpty {
+                    Text("尚未收到手机同步的房间。请在同一局域网打开 iPhone 版 iRoom，点击顶部发现的本机卡片完成配对，房间会自动出现在这里。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Picker("目标房间", selection: $pushRoomID) {
+                        ForEach(studio.publishableRooms) { r in
+                            Text(r.name + (r.splat == nil ? "" : " · 已有实景（将更新）")).tag(r.id)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+                }
+                HStack {
+                    Spacer()
+                    Button("取消") { pushItem = nil }
+                    Button("确认推送") {
+                        if let r = studio.publishableRooms.first(where: { $0.id == pushRoomID }) {
+                            studio.publishLocalResult(item, to: r)
+                        }
+                        pushItem = nil
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(studio.publishableRooms.first(where: { $0.id == pushRoomID }) == nil || studio.busy)
+                }
+            }
+            .padding(24)
+            .frame(minWidth: 420)
+        }
         .sheet(item: $walk) { item in
             VStack(spacing: 0) {
                 WalkView(model: item.model, exitWalk: { walk = nil }).id(item.id)
@@ -114,20 +151,19 @@ struct MainView: View {
     private var sidebarFooter: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let share = studio.sharing {
-                Label("共享中", systemImage: "wifi").foregroundStyle(.green)
-                Text((share.addresses ?? []).joined(separator: "\n")).font(.caption).textSelection(.enabled)
-                Text(share.code ?? "").font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                Button("读取本机家庭") {
-                    studio.disconnect()
-                    studio.tab = .remote
-                    studio.address = "http://127.0.0.1:8765"
-                    studio.code = share.code ?? ""
-                    studio.connect()
-                }.disabled(studio.busy)
+                Label("局域网已在线", systemImage: "dot.radiowaves.left.and.right").foregroundStyle(.green).font(.subheadline.weight(.semibold))
+                Text("手机自动发现 · 配对码：").font(.caption).foregroundStyle(.secondary)
+                Text(share.code ?? "").font(.system(.title3, design: .monospaced).bold()).textSelection(.enabled)
+                if let firstAddr = share.addresses?.first {
+                    Text(firstAddr).font(.caption2).foregroundStyle(.tertiary).textSelection(.enabled)
+                }
+                HStack(spacing: 8) {
+                    Button("换新码") { studio.toggleShare(resetCode: true) }.controlSize(.small).disabled(studio.busy)
+                    Button("关闭") { studio.toggleShare() }.controlSize(.small).disabled(studio.busy)
+                }
+            } else {
+                Button("开启局域网共享") { confirmShare = true }.disabled(studio.busy)
             }
-            Button(studio.sharingStarted ? "关闭共享" : "开启局域网共享") {
-                if studio.sharingStarted { studio.toggleShare() } else { confirmShare = true }
-            }.disabled(studio.busy)
             Divider()
             Label(MTLCreateSystemDefaultDevice()?.name ?? "无 Metal 设备", systemImage: "cpu")
                 .font(.caption).foregroundStyle(.secondary)
@@ -176,24 +212,54 @@ struct MainView: View {
 
     private var remoteSource: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("连接电脑或 NAS").font(.title2.bold())
-            TextField("服务地址，例如 http://主机名.local:8765", text: Binding(
-                get: { studio.address }, set: { studio.disconnect(); studio.address = $0 }))
-            HStack {
-                SecureField("配对码", text: Binding(
-                    get: { studio.code }, set: { studio.disconnect(); studio.code = $0 }))
-                Button("连接并读取房间") { studio.connect() }
-                    .disabled(studio.code.isEmpty || studio.address.isEmpty)
+            Text("局域网手机与房间").font(.title2.bold())
+            if let share = studio.sharing {
+                HStack(spacing: 10) {
+                    Image(systemName: "iphone.radiowaves.left.and.right").foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已开启自动发现，iPhone 打开 iRoom 即可发现本机").font(.subheadline.weight(.medium))
+                        Text("首次配对码：\(share.code ?? "")（配对后永久记住）").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
             }
-            if !studio.rooms.isEmpty {
+            if studio.rooms.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("等待手机同步房间…").font(.headline)
+                    Text("在 iPhone 上点击顶部发现的本机卡片完成配对，或点击「发送到 Mac 重建」后，房间会自动出现在这里。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+            } else {
                 Picker("房间", selection: $studio.roomID) {
                     ForEach(studio.rooms) { room in
-                        Text(room.name + (room.splat == nil ? "" : " · 已有实景")).tag(room.id)
+                        Text(room.name + (room.splat == nil ? " · 待重建" : " · 已有实景")).tag(room.id)
                     }
                 }.onChange(of: studio.roomID) { _, _ in studio.reset() }
-                Button("载入已有任务…") { studio.loadJob() }
+                Toggle("重建完成后自动推送回手机", isOn: $studio.autoPublish)
+                HStack {
+                    Button("刷新房间") { studio.connect() }
+                    Button("载入已有任务…") { studio.loadJob() }
+                }
             }
-            Text("只在明确确认发布后更新房间。配对码仅保留在本次会话中。").font(.callout).foregroundStyle(.secondary)
+            DisclosureGroup("连接其他电脑或 NAS", isExpanded: $showManualServer) {
+                VStack(alignment: .leading, spacing: 10) {
+                    TextField("服务地址，例如 http://主机名.local:8765", text: Binding(
+                        get: { studio.address }, set: { studio.disconnect(); studio.address = $0 }))
+                    HStack {
+                        SecureField("配对码", text: Binding(
+                            get: { studio.code }, set: { studio.disconnect(); studio.code = $0 }))
+                        Button("连接并读取房间") { studio.connect() }
+                            .disabled(studio.code.isEmpty || studio.address.isEmpty)
+                    }
+                }.padding(.top, 8)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
         }.textFieldStyle(.roundedBorder).controlSize(.large)
     }
 
@@ -229,6 +295,9 @@ struct MainView: View {
                 }
                 if let result = studio.result, !studio.busy {
                     Button("进入漫游") { walk = result }
+                    if !studio.canPublish {
+                        Button("推送到手机…") { openPushPicker(for: result) }
+                    }
                 }
                 if studio.canPublish { Button("发布到房间…") { confirmPublish = true } }
                 Spacer()
@@ -255,11 +324,22 @@ struct MainView: View {
                 }
                 Spacer()
                 Button("显示文件") { NSWorkspace.shared.open(item.id) }
+                Button("推送到手机…") { openPushPicker(for: item) }.disabled(studio.busy)
                 Button("进入漫游") { walk = item }.buttonStyle(.borderedProminent)
             }.padding(.vertical, 10).buttonStyle(.bordered)
         }
         .overlay {
             if studio.history.isEmpty { ContentUnavailableView("还没有完成的重建", systemImage: "cube.transparent") }
         }
+    }
+
+    private func openPushPicker(for item: ResultItem) {
+        let modelName = item.job.name ?? ""
+        if let matched = studio.publishableRooms.first(where: { !($0.name.isEmpty) && modelName.contains($0.name) }) {
+            pushRoomID = matched.id
+        } else {
+            pushRoomID = studio.publishableRooms.first?.id ?? ""
+        }
+        pushItem = item
     }
 }

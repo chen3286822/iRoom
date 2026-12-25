@@ -9,7 +9,7 @@ import zipfile
 from urllib.error import HTTPError, URLError
 from pathlib import Path
 
-from tools.studio.core import Cancelled, Client, Job, LocalServer, Source, bundled_brush, data_dir
+from tools.studio.core import Cancelled, Client, Job, LocalServer, Source, bundled_brush, data_dir, persistent_pair_code
 
 
 def execute(request, emit, watch=False):
@@ -24,7 +24,12 @@ def execute(request, emit, watch=False):
                 emit({"stage": "imported", "path": str(path)})
         return
     if action == "share" and watch:
-        server = LocalServer(data_dir() / "home", share=True)
+        home = data_dir() / "home"
+        code = persistent_pair_code(home, reset=request.get("reset_code") is True)
+        try:
+            server = LocalServer(home, share=True, port=8765, code=code)
+        except OSError:
+            server = LocalServer(home, share=True, port=0, code=code)
         try:
             ips = [
                 ip
@@ -35,6 +40,7 @@ def execute(request, emit, watch=False):
                 {
                     "stage": "sharing",
                     "code": server.code,
+                    "port": server.http.server_port,
                     "addresses": [f"http://{ip}:{server.http.server_port}" for ip in ips],
                 }
             )
@@ -56,10 +62,18 @@ def execute(request, emit, watch=False):
                         for r in state["rooms"]
                         if r.get("frames")
                     ],
+                    "all_rooms": [
+                        {k: r.get(k) for k in ("name", "id", "frames", "splat")}
+                        for r in state["rooms"]
+                    ],
                 }
             )
             return
-        source = Source.selected(client, state, request["room"])
+        source = (
+            Source.for_publish(client, state, request["room"])
+            if action == "publish-local"
+            else Source.selected(client, state, request["room"])
+        )
         if request["revision"] != state["revision"]:
             raise ValueError("家庭已变更，请刷新")
     else:
@@ -78,11 +92,15 @@ def execute(request, emit, watch=False):
 
             threading.Thread(target=listen, daemon=True).start()
         job.run()
+        if client and request.get("auto_publish") is True:
+            job.publish(replace=True)
     elif action == "reopen" and client:
         Job.reopen(Path(request["folder"]), source, emit)
     elif action == "publish" and client and request.get("confirm") is True:
         job = Job.reopen(Path(request["folder"]), source, emit)
         job.publish(replace=request.get("replace") is True)
+    elif action == "publish-local" and client and request.get("confirm") is True:
+        Job.publish_local(Path(request["folder"]), source, emit, replace=request.get("replace") is True)
     else:
         raise ValueError("不支持的命令或未确认发布")
 

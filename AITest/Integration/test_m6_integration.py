@@ -16,7 +16,8 @@ from AITest.Integration.test_splat_quality import fixture
 from AITest.Integration.test_workflow import sample
 from tools.splat.ply_to_splat import pack_irgs_v3, validate_irgs_v3
 from tools.splat.worker import publish_model, target, validate_model
-from tools.studio.core import Cancelled, Job, LocalServer, Source
+from tools.studio.core import Cancelled, Job, LocalServer, Source, persistent_pair_code
+from tools.studio.protocol import execute
 from tools.studio.scan import pack
 
 
@@ -69,6 +70,53 @@ class M6IntegrationTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as ctx:
                     client.upload(bad_file, "splat")
                 self.assertEqual(ctx.exception.code, 400)
+
+    def test_persistent_pair_code_and_publish_local_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            c1 = persistent_pair_code(home)
+            self.assertEqual(len(c1), 6)
+            self.assertTrue(c1.isdigit())
+            self.assertEqual(persistent_pair_code(home), c1)
+            c2 = persistent_pair_code(home, reset=True)
+            self.assertEqual(len(c2), 6)
+
+            # Simulate an already-completed local-file run (room="", server=None)
+            run_dir = root / "runs/20261225-local"
+            run_dir.mkdir(parents=True)
+            splat_path, info = make_irgs_v3_sample(root, tex_res=16, has_sh3=True)
+            (run_dir / "room.splat").write_bytes(splat_path.read_bytes())
+            import json
+            (run_dir / "job.json").write_text(json.dumps({
+                "stage": "complete",
+                "room": "",
+                "server": None,
+                "name": "厨房.iroomscan",
+                "mode": "irgs3",
+                "count": info["count"],
+                "sha256": info["sha256"],
+            }), encoding="utf8")
+
+            server = LocalServer(home, port=0, code=c1)
+            self.addCleanup(server.close)
+            server.http.store.update("rooms", {"revision": 0, "rooms": [sample()]})
+            rev = server.client.state()["revision"]
+            events = []
+            execute({
+                "action": "publish-local",
+                "address": f"http://127.0.0.1:{server.http.server_port}",
+                "code": c1,
+                "room": "study",
+                "revision": rev,
+                "folder": str(run_dir),
+                "confirm": True,
+                "replace": False,
+            }, events.append)
+            self.assertEqual(events[-1]["stage"], "published")
+            media = server.client.state()["rooms"][0]["splat"]
+            self.assertEqual(server.client.download(media, root / "got.splat"), info["sha256"])
+            self.assertEqual((run_dir / "room.splat").read_bytes(), splat_path.read_bytes())
 
     def test_webgl_renders_irgs_v3(self):
         try:
