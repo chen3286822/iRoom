@@ -62,3 +62,21 @@ python -m tools.experiments.run_coverage "$SCAN1" "$FROZEN" "$E01_OUT"
 - 选图不看评测图、评测深度和渲染分数。事后诊断才检查评测点在训练图中的支持度。重投影深度差容许 5 cm 和 5% 中的较大者，两侧均需高置信度。支持度分母为可靠深度点，空洞率分母为整张渲染图，二者不能混用。
 - 在测试用 Metal 渲染器中清除背景透明度并累计不透明度。以不透明度低于 10% 为主要空洞指标，另记 RGB 最大通道值小于 3 的比例。每个种子取三视角中位数，再取三个种子中位数，另报九次最大值。开发目标为九次均低于 5%，且整图 PSNR 和分块 SSIM 中位均不低于 E00。此项不验收真实几何、小字、独立场景或漫游。
 - 本轮为独立实现的覆盖选图对照。[Splatify-Anything](https://github.com/KuoFengYuan/splatify-anything/tree/d8b59848daa64672ca1e4c0ec004e19a7e63119d) 仅在私有目录运行上游覆盖及训练质量检查。未引入其源码或声称复现完整选择器。
+
+## E03 LiDAR 深度与法线约束消融
+
+在安装 NumPy、Pillow 和 Xcode 的 Apple Silicon Mac 上运行，输出目录 `E03_OUT` 必须是未使用的私有路径。保留原始 ARKit 位姿与冻结训练划分（`01_cover` 使用 E01 补缺划分，`02`/`04`/`05` 使用 M3 冻结划分），校验原包与初始点云 SHA-256，留出照片与留出深度绝不进入训练目录。
+
+```sh
+umask 077
+python -m tools.experiments.run_depth_e03 "$E03_OUT" \
+  --case "01_cover:$SCAN1:$E01_01/cover.json:$E01_01/cover:$M3_01/reference" \
+  --case "02:$SCAN2:$M3_02/split.json:$M3_02/raw:$M3_02/reference" \
+  --case "04:$SCAN4:$M3_04/split.json:$M3_04/raw:$M3_04/reference" \
+  --case "05:$SCAN5:$M3_05/split.json:$M3_05/raw:$M3_05/reference" \
+  --steps 1000 --seeds 42,43,44 --include-brush
+```
+
+- 上游参考 [DN-Splatter / AGS-Mesh](https://github.com/maturk/dn-splatter)（提交 `4fa5410a49906ae08034cbea78c2cbf953d89f35`，Apache-2.0）依赖 Linux/CUDA，无法在 Mac 原生运行。本轮在 `tools/experiments/MetalE03Shaders.metal` 与 `MetalE03Trainer.swift` 实现独立 Apple Silicon Metal 可微 3DGS 训练器，并在 `AITest/Integration/test_depth_e03.py` 中对 58 项参数执行 FP32 中心有限差分梯度检验（`atol=1e-5, rtol=1e-4`）。
+- 严格区分光轴深度（ARKit `sceneDepth` 沿 `-Z_cam`）与射线距离，256×192 深度图用最近邻像素中心上采样至 640×480，避免在深度断边产生插值伪影。五组对照固定相同 640×480 图像、原始位姿、30000 初始点云、SH3 与 1000 步预算：`brush`（Brush 0.3.0 外部对照）、`rgb`（Metal 纯 RGB 内部对照，L1 + 0.2 DSSIM）、`depth_naive`（`conf >= 1` 无断边屏蔽与去漂浮的 `LogL1` 深度）、`depth_edge`（`conf == 2` + 3×3 跳变超过 `max(3 cm, 3%)` 并膨胀 1 格的断边屏蔽 + `EdgeAwareLogL1` 深度 + 自由空间前景去漂浮）、`depth_normal`（在 `depth_edge` 上叠加边缘加权 LiDAR 平面法线约束与扁平/防膨胀尺度正则）。
+- 所有导出模型统一转为 `IRGS2`，通过与 `iOS/iRoom/SplatView.swift` 一致的 Metal 着色器（`RenderDepthViews.swift`）在留出视角回读 RGB、FP32 期望光轴深度、深度标准差与前景空域不透明度，按置信度与断边分组统计测距误差、局部平面垂直 RMS、平面起伏、法线角误差、漂浮率、边缘 PSNR、梯度锐度比及 10%–90% 边宽。打开 `E03_OUT/compare.html` 目视核查，私有数据不入库。

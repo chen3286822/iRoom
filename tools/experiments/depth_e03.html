@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iRoom · E03 LiDAR 深度与法线约束对照</title>
+<style>
+body{margin:3vw;background:#0f1d22;color:#f1f5f4;font:15px/1.5 system-ui,-apple-system,sans-serif}
+h1{font-size:26px;margin:0 0 8px}p,small{color:#b4c6c8}
+.controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:14px 0}
+select,button{font:inherit;padding:6px 10px;background:#d3f9ed;color:#0f1d22;border:none;border-radius:6px;cursor:pointer}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin:14px 0;font-size:13px}
+th,td{padding:7px 8px;border-bottom:1px solid #304950;text-align:right}
+th:first-child,td:first-child{text-align:left}
+.best{color:#7ef5b4;font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:12px}
+figure{margin:0;background:#16282e;border-radius:8px;overflow:hidden;border:1px solid #294148}
+.imgbox{overflow:hidden;position:relative}
+img{display:block;width:100%;height:auto}
+body.crop img{transform:scale(2);transform-origin:center}
+figcaption{padding:8px 10px;font-size:12px;color:#cde0e2}
+.tag{display:inline-block;padding:1px 6px;border-radius:4px;background:#233e47;margin-right:6px;font-weight:600}
+</style>
+</head>
+<body>
+<small>iRoom / Mac Apple Silicon Metal · E03 LiDAR 深度与法线约束消融 · 私有开发数据</small>
+<h1>E03：LiDAR 深度约束能否消除漂浮点、墙体变形与边缘发虚？</h1>
+<p>同一扫描包、原始 ARKit 位姿、相同训练帧与初始点云、相同步数与种子。表中为每种子 3 视角中位数再取跨种子中位数。漂浮率、深度误差、墙面残差、法线误差、边缘宽度越低越好；PSNR、SSIM、边缘锐度比越高越好。</p>
+
+<div class="controls">
+  <label>场景 <select id="scene"></select></label>
+  <label>帧 <select id="frame"></select></label>
+  <label>种子 <select id="seed"></select></label>
+  <label>视图模式 <select id="mode">
+    <option value="view">RGB 渲染对照</option>
+    <option value="floater">漂浮点热图 (洋红=空域前景透明)</option>
+    <option value="derr">深度误差热图 (绿0→黄40→红80mm)</option>
+    <option value="depth">期望光轴深度图</option>
+  </select></label>
+  <button id="zoom">切换 2× 放大</button>
+</div>
+
+<table>
+  <thead>
+    <tr>
+      <th>方案</th>
+      <th>PSNR dB</th>
+      <th>SSIM</th>
+      <th>漂浮率 %</th>
+      <th>深度中位 mm</th>
+      <th>深度 P95 mm</th>
+      <th>墙面残差 mm</th>
+      <th>墙面起伏 mm</th>
+      <th>法线误差 °</th>
+      <th>边缘 PSNR</th>
+      <th>边缘锐度比</th>
+      <th>10-90% 边宽 px</th>
+      <th>耗时 s</th>
+    </tr>
+  </thead>
+  <tbody id="tbody"></tbody>
+</table>
+
+<div class="grid" id="grid"></div>
+
+<script>
+const DATA = __DATA__;
+const q = s => document.querySelector(s);
+const fmt = (v, n=2) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : v.toFixed(n);
+const fillSel = (sel, items, idx=0) => {
+  q(sel).replaceChildren(...items.map((t, i) => new Option(t, i)));
+  q(sel).selectedIndex = idx;
+};
+
+function renderTable(c) {
+  const tb = q('#tbody');
+  tb.replaceChildren();
+  const cols = [
+    ['psnr_db', 2, true], ['ssim', 3, true], ['floater_pct', 2, false],
+    ['depth_med_mm', 1, false], ['depth_p95_mm', 1, false],
+    ['plane_gt_rms_mm', 1, false], ['plane_wave_rms_mm', 1, false],
+    ['normal_med_deg', 1, false], ['edge_psnr_db', 2, true],
+    ['edge_sharpness', 2, true], ['edge_width_px', 2, false]
+  ];
+  const best = {};
+  for (const [k, , hi] of cols) {
+    const vals = c.arms.map(a => c.summary[a].metrics[k].median).filter(v => v !== null);
+    best[k] = vals.length ? (hi ? Math.max(...vals) : Math.min(...vals)) : null;
+  }
+  for (const a of c.arms) {
+    const s = c.summary[a];
+    const tr = tb.insertRow();
+    tr.insertCell().textContent = `${a} · ${s.label}`;
+    for (const [k, d] of cols) {
+      const v = s.metrics[k].median;
+      const td = tr.insertCell();
+      td.textContent = fmt(v, d);
+      if (v !== null && best[k] !== null && Math.abs(v - best[k]) < 1e-6) td.className = 'best';
+    }
+    tr.insertCell().textContent = fmt(s.median_sec, 1);
+  }
+}
+
+function renderGrid(c) {
+  const fi = Number(q('#frame').value);
+  const si = Number(q('#seed').value);
+  const mode = q('#mode').value;
+  const grid = q('#grid');
+  grid.replaceChildren();
+
+  // Reference tile
+  const refFig = document.createElement('figure');
+  const refSrc = mode === 'depth' ? `${c.case}/reference/gt_depth${fi}.png` : `${c.case}/reference/${c.images[fi]}`;
+  refFig.innerHTML = `<div class="imgbox"><img src="${refSrc}"></div><figcaption><span class="tag">GT</span>${mode === 'depth' ? '留出 LiDAR 真实光轴深度 (conf=2 非断边)' : '留出参考原图 (640×480)'}</figcaption>`;
+  grid.append(refFig);
+
+  for (const a of c.arms) {
+    const s = c.summary[a];
+    const v = s.runs[si][fi];
+    const fig = document.createElement('figure');
+    const src = `${c.case}/${a}_${c.seeds[si]}/${mode}${fi}.png`;
+    fig.innerHTML = `<div class="imgbox"><img src="${src}"></div><figcaption><span class="tag">${a}</span>PSNR ${fmt(v.full.psnr_db,2)} dB · 漂浮 ${fmt(v.floater_pct,2)}% · 深度 ${fmt(v.depth_c2_safe.med_mm,1)}mm · 墙面 ${fmt(v.plane.plane_to_gt_rms_mm,1)}mm · 边宽 ${fmt(v.edge_width.pred_width_px,2)}px</figcaption>`;
+    grid.append(fig);
+  }
+}
+
+function onSceneChange() {
+  const c = DATA[Number(q('#scene').value)];
+  fillSel('#frame', c.ids.map((id, i) => `view${i} (frame ${id})`), 1);
+  fillSel('#seed', c.seeds.map(s => `seed ${s}`), 0);
+  renderTable(c);
+  renderGrid(c);
+}
+
+fillSel('#scene', DATA.map(c => `${c.case} (${c.steps} 步)`), 0);
+onSceneChange();
+q('#scene').onchange = onSceneChange;
+q('#frame').onchange = q('#seed').onchange = q('#mode').onchange = () => renderGrid(DATA[Number(q('#scene').value)]);
+q('#zoom').onclick = () => document.body.classList.toggle('crop');
+</script>
+</body>
+</html>
