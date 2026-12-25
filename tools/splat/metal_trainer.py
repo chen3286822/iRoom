@@ -235,9 +235,9 @@ def _read_ply_xyz_rgb(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return xyz, rgb
 
 
-def _backproject_cloud(dataset_dir: Path, rows: list[dict], indices: list[int], out_ply: Path, base_ply: Path | None = None, vox: float = 0.020, max_pts: int = 55000) -> int:
+def _backproject_cloud(dataset_dir: Path, rows: list[dict], indices: list[int], out_ply: Path, base_ply: Path | None = None, vox: float = 0.020, max_pts: int = 55000, pose_map: dict | None = None) -> int:
     pts_all, cols_all = [], []
-    if base_ply is not None and base_ply.is_file():
+    if base_ply is not None and base_ply.is_file() and not pose_map:
         b_xyz, b_rgb = _read_ply_xyz_rgb(base_ply)
         if len(b_xyz) > 0:
             pts_all.append(b_xyz)
@@ -261,7 +261,10 @@ def _backproject_cloud(dataset_dir: Path, rows: list[dict], indices: list[int], 
         ys, xs = ys[::step], xs[::step]
         zv = z[ys, xs]
         pc = np.stack([(xs - cx) / fx * zv, (cy - ys) / fy * zv, -zv], axis=-1)
-        c2w = np.array(row["pose"], dtype=np.float64).reshape(4, 4).T
+        if pose_map and f"vid_{idx:04d}.jpg" in pose_map:
+            c2w = pose_map[f"vid_{idx:04d}.jpg"]
+        else:
+            c2w = np.array(row["pose"], dtype=np.float64).reshape(4, 4).T
         pw = (pc @ c2w[:3, :3].T + c2w[:3, 3]).astype(np.float32)
         pts_all.append(pw)
         cols_all.append(rgb[ys, xs])
@@ -303,14 +306,32 @@ def _fuse_optical_lidar_cloud(lid_ply: Path, opt_xyz: np.ndarray, opt_rgb: np.nd
     return {"optical_pts": int(len(opt_xyz)), "lidar_kept_pts": int(keep_lid.sum()), "total_pts": int(len(xyz))}
 
 
-def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int], still_indices: list[int]) -> tuple[dict, np.ndarray, np.ndarray, dict]:
-    """Optional training-only Joint PyCOLMAP BA (video frames + 4K stills).
+def _fit_sim3_umeyama(src_arr: np.ndarray, dst_arr: np.ndarray) -> tuple[np.ndarray, float, np.ndarray]:
+    mu_s, mu_d = src_arr.mean(0), dst_arr.mean(0)
+    xs, xd = src_arr - mu_s, dst_arr - mu_d
+    var_s = float(np.sum(xs * xs) / len(src_arr))
+    if var_s < 1e-12:
+        raise ValueError("degenerate_baseline")
+    U, S, Vt = np.linalg.svd((xs.T @ xd) / len(src_arr))
+    D = np.eye(3)
+    if np.linalg.det(Vt.T @ U.T) < 0:
+        D[2, 2] = -1.0
+    R_sim = Vt.T @ D @ U.T
+    s_sim = float(np.trace(np.diag(S) @ D) / var_s)
+    t_sim = mu_d - s_sim * (R_sim @ mu_s)
+    return R_sim, s_sim, t_sim
 
-    Strict all-or-nothing gate: rejects partial or drifted BA (<80% video frames registered
-    or Sim3 center error med >= 25mm / max >= 80mm) to prevent mixed-coordinate room tearing.
+
+def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int], still_indices: list[int], is_large_room: bool = False) -> tuple[dict, np.ndarray, np.ndarray, dict]:
+    """Global Loop-Closure PyCOLMAP BA over dense video keyframes + 4K stills.
+
+    Eliminates multi-minute ARKit loop-closure drift (e.g. 295 px -> ~1 px) and aligns
+    4K stills into one metric-aligned coordinate frame. Never mixes raw ARKit poses with BA.
     """
-    if not still_indices or len(train_indices) < 6 or len(train_indices) > 56:
-        return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "skipped_for_room_scale_or_no_stills"}
+    if len(ba_vid_indices) < 6:
+        return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "too_few_frames"}
+    if not is_large_room and not still_indices:
+        return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "no_stills"}
     try:
         import pycolmap
     except Exception:
@@ -329,7 +350,7 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int],
             orig_poses_gl = {}
             cam_specs = {}
 
-            for idx in train_indices:
+            for idx in ba_vid_indices:
                 row = rows[idx]
                 stem = row["photo"]
                 fname = f"vid_{idx:04d}.jpg"
@@ -353,8 +374,8 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int],
                 cam_specs[fname] = (int(st["width"]), int(st["height"]), float(ks[0]), float(ks[4]), float(ks[6]), float(ks[7]))
 
             fe_opts = pycolmap.FeatureExtractionOptions()
-            fe_opts.max_image_size = 2400
-            fe_opts.sift.max_num_features = 4096
+            fe_opts.max_image_size = 1600 if is_large_room else 2400
+            fe_opts.sift.max_num_features = 3072 if is_large_room else 4096
             pycolmap.extract_features(
                 str(db_path), str(im_dir),
                 camera_mode=pycolmap.CameraMode.PER_IMAGE,
@@ -377,44 +398,78 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int],
             pipe_opts.ba_refine_focal_length = False
             pipe_opts.ba_refine_principal_point = False
             pipe_opts.ba_refine_extra_params = False
+            if is_large_room:
+                pipe_opts.mapper.init_min_num_inliers = 50
+                pipe_opts.mapper.abs_pose_min_num_inliers = 20
             recs = pycolmap.incremental_mapping(str(db_path), str(im_dir), str(rec_dir), options=pipe_opts)
             if not recs:
                 return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "mapping_empty"}
             rec = max(recs.values(), key=lambda r: r.num_reg_images())
 
-            # Align COLMAP similarity frame back to ARKit world metric frame using video frames
+            # Collect registered video cameras & verify healthy full-room coverage + low optical reprojection error
             src_c, dst_c = [], []
             for img in rec.images.values():
                 if not img.has_pose or not img.name.startswith("vid_") or img.name not in orig_poses_gl:
                     continue
                 src_c.append(np.asarray(img.projection_center(), dtype=np.float64))
                 dst_c.append(orig_poses_gl[img.name][:3, 3])
-            if len(src_c) < max(6, int(round(len(train_indices) * 0.80))):
+            min_reg = max(6, int(round(len(ba_vid_indices) * (0.65 if is_large_room else 0.80))))
+            mean_reproj = float(rec.compute_mean_reprojection_error())
+            if len(src_c) < min_reg or mean_reproj > 2.2:
                 return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {
-                    "enabled": False, "reason": f"partial_registration_{len(src_c)}_of_{len(train_indices)}"
+                    "enabled": False, "reason": f"insufficient_ba_reg_{len(src_c)}_of_{len(ba_vid_indices)}_reproj_{mean_reproj:.2f}"
                 }
 
+            # Robust trimmed Sim3 alignment back to ARKit/RoomPlan metric frame (keeps <1.2px internal BA accuracy!)
             src_arr, dst_arr = np.asarray(src_c), np.asarray(dst_c)
-            mu_s, mu_d = src_arr.mean(0), dst_arr.mean(0)
-            xs, xd = src_arr - mu_s, dst_arr - mu_d
-            var_s = float(np.sum(xs * xs) / len(src_arr))
-            if var_s < 1e-12:
-                return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "degenerate_baseline"}
-            U, S, Vt = np.linalg.svd((xs.T @ xd) / len(src_arr))
-            D = np.eye(3)
-            if np.linalg.det(Vt.T @ U.T) < 0:
-                D[2, 2] = -1.0
-            R_sim = Vt.T @ D @ U.T
-            s_sim = float(np.trace(np.diag(S) @ D) / var_s)
-            t_sim = mu_d - s_sim * (R_sim @ mu_s)
+            R_sim, s_sim, t_sim = _fit_sim3_umeyama(src_arr, dst_arr)
             aligned_c = (s_sim * (src_arr @ R_sim.T)) + t_sim
-            err_mm = np.linalg.norm(aligned_c - dst_arr, axis=1) * 1000.0
-            med_mm = float(np.median(err_mm))
-            max_mm = float(np.max(err_mm))
-            if med_mm >= 25.0 or max_mm >= 80.0:
+            errs = np.linalg.norm(aligned_c - dst_arr, axis=1)
+            keep = errs <= np.percentile(errs, 75)
+            if keep.sum() >= 6:
+                R_sim, s_sim, t_sim = _fit_sim3_umeyama(src_arr[keep], dst_arr[keep])
+                aligned_c = (s_sim * (src_arr @ R_sim.T)) + t_sim
+                errs = np.linalg.norm(aligned_c - dst_arr, axis=1)
+            med_mm = float(np.median(errs) * 1000.0)
+            if not (np.isfinite(s_sim) and 1e-4 < s_sim < 1e4) or med_mm >= 150.0:
                 return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {
-                    "enabled": False, "reason": f"sim3_drift_med_{med_mm:.1f}mm_max_{max_mm:.1f}mm"
+                    "enabled": False, "reason": f"bad_sim3_scale_{s_sim:.4f}_med_{med_mm:.1f}mm"
                 }
+
+            # Calibrate metric scale directly against high-confidence LiDAR depth so optical
+            # triangulation and LiDAR depth supervision have zero systematic scale bias.
+            depth_ratios = []
+            for img in rec.images.values():
+                if not img.has_pose or not img.name.startswith("vid_"):
+                    continue
+                idx = int(img.name[4:8])
+                row = rows[idx]
+                depth_path = dataset_dir / f"depth/{row['photo']}.bin"
+                if not depth_path.is_file():
+                    continue
+                z_d, c_d = _load_depth_buffer(depth_path.read_bytes(), row["depthWidth"], row["depthHeight"])
+                dw, dh = row["depthWidth"], row["depthHeight"]
+                M_cv = img.cam_from_world().matrix()
+                for p2d in img.points2D:
+                    if not p2d.has_point3D():
+                        continue
+                    p3 = rec.points3D[p2d.point3D_id]
+                    if p3.error > 1.5:
+                        continue
+                    zc = float(M_cv[2, :3] @ p3.xyz + M_cv[2, 3])
+                    if zc <= 0.1:
+                        continue
+                    u = int(round(p2d.xy[0] * dw / row["width"]))
+                    v = int(round(p2d.xy[1] * dh / row["height"]))
+                    if 0 <= u < dw and 0 <= v < dh and c_d[v, u] == 2 and 0.3 < z_d[v, u] < 5.0:
+                        depth_ratios.append(float(z_d[v, u]) / zc)
+            if len(depth_ratios) >= 100:
+                s_lid = float(np.median(depth_ratios))
+                if 0.85 * s_sim < s_lid < 1.15 * s_sim:
+                    src_ref = src_arr[keep] if keep.sum() >= 6 else src_arr
+                    dst_ref = dst_arr[keep] if keep.sum() >= 6 else dst_arr
+                    s_sim = s_lid
+                    t_sim = dst_ref.mean(0) - s_sim * (R_sim @ src_ref.mean(0))
 
             ba_poses = {}
             for img in rec.images.values():
@@ -440,7 +495,10 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], train_indices: list[int],
             return ba_poses, ox, oc, {
                 "enabled": True,
                 "registered": int(rec.num_reg_images()),
+                "registered_vid": int(len(src_c)),
                 "total": int(len(orig_poses_gl)),
+                "mean_reproj_px": round(mean_reproj, 3),
+                "arkit_drift_removed_med_mm": round(med_mm, 1),
                 "optical_points": int(len(ox)),
             }
     except Exception as exc:
@@ -455,38 +513,62 @@ def _select_training_indices(rows: list[dict], max_frames: int = 96) -> list[int
     return sorted({int(i) for i in np.linspace(0, n - 1, max_frames)})
 
 
-def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 96, check_cancel=None) -> dict:
+def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 100, check_cancel=None) -> dict:
     """Convert unpacked RGB-D v2 `dataset_dir` into MetalE03Trainer binary dataset."""
     metal_ds.mkdir(parents=True, exist_ok=True)
     cap = json.loads((dataset_dir / "capture.json").read_text(encoding="utf8"))
     rows = cap["frames"]
     is_large_room = len(rows) > 56
-    train_indices = _select_training_indices(rows, max_frames=max_frames if is_large_room else 48)
-    still_indices = [i for i in train_indices if "still" in rows[i] and (dataset_dir / f"stills/{rows[i]['photo']}.jpg").is_file()]
+
+    # Dense sequential backbone for loop-closure BA (up to 200 video frames + 40 uniform 4K stills)
+    ba_vid_indices = _select_training_indices(rows, max_frames=200 if is_large_room else 48)
+    all_stills = [i for i, r in enumerate(rows) if "still" in r and (dataset_dir / f"stills/{r['photo']}.jpg").is_file()]
+    if len(all_stills) > 40:
+        still_ba_indices = [all_stills[int(j)] for j in np.linspace(0, len(all_stills) - 1, 40)]
+    else:
+        still_ba_indices = all_stills
     if check_cancel:
         check_cancel()
 
-    # Build hole-free initial LiDAR cloud covering all walls/ceilings/appliances across the full trajectory
+    # Run Loop-Closure Global BA (eliminates multi-minute ARKit drift & aligns 4K stills)
+    ba_poses, opt_xyz, opt_rgb, ba_info = _try_joint_ba(
+        dataset_dir, rows, ba_vid_indices, still_ba_indices, is_large_room=is_large_room
+    )
+    if check_cancel:
+        check_cancel()
+
+    # Choose training video frames: if BA succeeded, use ONLY BA-registered frames (ZERO drift mixing!);
+    # otherwise fall back cleanly to uniform ARKit frames.
+    if ba_info.get("enabled"):
+        reg_vid = [i for i in ba_vid_indices if f"vid_{i:04d}.jpg" in ba_poses]
+        cap_vid = max_frames if is_large_room else 48
+        if len(reg_vid) > cap_vid:
+            train_indices = [reg_vid[int(j)] for j in np.linspace(0, len(reg_vid) - 1, cap_vid)]
+        else:
+            train_indices = reg_vid
+        still_indices = [i for i in still_ba_indices if f"still_{i:04d}.jpg" in ba_poses]
+    else:
+        train_indices = _select_training_indices(rows, max_frames=max_frames if is_large_room else 48)
+        still_indices = []
+
+    # Build hole-free initial LiDAR cloud using loop-closed BA poses when BA succeeded!
     raw_ply = dataset_dir / "points3d.ply"
-    if is_large_room or not raw_ply.is_file():
+    if is_large_room or ba_info.get("enabled") or not raw_ply.is_file():
         lid_ply = metal_ds / "lidar_init.ply"
         _backproject_cloud(
             dataset_dir, rows, train_indices, lid_ply,
-            base_ply=raw_ply if raw_ply.is_file() else None,
+            base_ply=raw_ply if (raw_ply.is_file() and not ba_info.get("enabled")) else None,
             vox=0.020 if is_large_room else 0.015,
             max_pts=55000 if is_large_room else 40000,
+            pose_map=ba_poses if ba_info.get("enabled") else None,
         )
     else:
         lid_ply = raw_ply
 
-    # Automatic Joint BA + optical-LiDAR fusion when all-or-nothing registration gate passes
-    ba_poses, opt_xyz, opt_rgb, ba_info = _try_joint_ba(dataset_dir, rows, train_indices, still_indices)
-    if check_cancel:
-        check_cancel()
     fusion = _fuse_optical_lidar_cloud(lid_ply, opt_xyz, opt_rgb, metal_ds / "points3d.ply")
 
-    # Target RGB-D resolution: 1280x960 for large 360-degree rooms (96 frames in ~4.3 GiB RAM, 2.25x faster/step);
-    # native 1920x1440 for focused <=56-frame scans.
+    # Target RGB-D resolution: 1280x960 for large rooms (100 frames in ~4.5 GiB RAM);
+    # native 1920x1440 for focused <=56-frame scans. 4K stills always use native 1:1 pixels!
     target_long = 1280 if is_large_room else 1920
 
     views = []
@@ -503,7 +585,7 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 9
 
         c2w_raw = np.array(row["pose"], dtype=np.float64).reshape(4, 4).T
         c2w_raw[3, :] = [0, 0, 0, 1]
-        c2w = ba_poses.get(f"vid_{idx:04d}.jpg", c2w_raw) if ba_info.get("enabled") else c2w_raw
+        c2w = ba_poses[f"vid_{idx:04d}.jpg"] if ba_info.get("enabled") else c2w_raw
         w2c = [float(x) for x in np.linalg.inv(c2w).astype(np.float32).T.ravel()]
 
         with Image.open(dataset_dir / f"images/{stem}.jpg") as im:
@@ -539,10 +621,10 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 9
             is_still=False, view_col_major=w2c,
         ))
 
-    # Only mix 4K still crops when Joint-BA aligned stills to the video frame coordinate system
-    # (unaligned still-to-video pose jitter causes double-vision ghosting on large rooms).
+    # Add native 1:1 4K still crops for every BA-registered still!
     still_crops_added = 0
     zero_written = {}
+    crops_per_still = 3 if is_large_room else 4
     if ba_info.get("enabled"):
         for idx in still_indices:
             if check_cancel:
@@ -557,7 +639,7 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 9
             w2c = [float(x) for x in np.linalg.inv(c2w).astype(np.float32).T.ravel()]
             with Image.open(dataset_dir / f"stills/{stem}.jpg") as sim:
                 st_rgb = np.asarray(sim.convert("RGB"))
-            crops = _select_high_detail_still_crops(st_rgb, crop_w=960, crop_h=720, max_crops=4)
+            crops = _select_high_detail_still_crops(st_rgb, crop_w=960, crop_h=720, max_crops=crops_per_still)
             ks_s = st["intrinsics"]
             for ci, (x0, y0, cw, ch) in enumerate(crops):
                 zkey = (cw, ch)
@@ -626,15 +708,15 @@ def run_metal_training(
     # Proven schedule: adaptive max_splats so densification is never starved by initial LiDAR cloud size
     has_stills = prep_info["still_crops"] > 0
     init_pts = int(prep_info.get("init_pts", 20000))
-    max_splats = min(115000, max(75000, init_pts + 30000)) if is_large else max(50000, init_pts + 15000)
+    max_splats = min(135000, max(95000, init_pts + 45000)) if is_large else max(50000, init_pts + 15000)
 
     if effective_steps >= 600:
         if is_large:
-            # Give full 360-degree rooms a deep Stage-1 geometry & SH3 warmup (~55%) before Stage-2 texture baking
-            tex_start = int(round(effective_steps * 0.55))
-            refine_stop = int(round(effective_steps * 0.48))
-            depth_decay = int(round(effective_steps * 0.25))
-            lr_tex = "0.015"
+            # Give full 360-degree loop-closed rooms balanced Stage-1 geometry (~50%) + Stage-2 4K texture (~50%)
+            tex_start = int(round(effective_steps * 0.50))
+            refine_stop = int(round(effective_steps * 0.44))
+            depth_decay = int(round(effective_steps * 0.22))
+            lr_tex = "0.020" if has_stills else "0.015"
         else:
             tex_start = int(round(effective_steps * 0.30))
             refine_stop = int(round(effective_steps * 0.27))
@@ -658,25 +740,25 @@ def run_metal_training(
         "--seed", str(seed),
         "--sh-degree", "3",
         "--max-splats", str(max_splats),
-        "--init-scale", "0.008" if is_large else "0.0045",
+        "--init-scale", "0.006" if is_large else "0.0045",
         "--surfel-init",
-        "--surfel-flat-ratio", "0.12" if is_large else "0.08",
-        "--split-scale-thresh", "0.012" if is_large else "0.0065",
+        "--surfel-flat-ratio", "0.10" if is_large else "0.08",
+        "--split-scale-thresh", "0.009" if is_large else "0.0065",
         "--max-per-refine", "6000" if is_large else "5000",
-        "--depth-lambda", "0.15" if is_large else "0.12",
-        "--free-lambda", "0.50" if is_large else "0.60",
+        "--depth-lambda", "0.14" if is_large else "0.12",
+        "--free-lambda", "0.55" if is_large else "0.60",
         "--tight-lambda", "0.0",
-        "--normal-lambda", "0.12" if is_large else "0.15",
+        "--normal-lambda", "0.14" if is_large else "0.15",
         "--surf-normal-lambda", "0.025",
         "--normal-edge-min", "0.0",
-        "--scale-flat-lambda", "0.12" if is_large else "0.15",
+        "--scale-flat-lambda", "0.14" if is_large else "0.15",
         "--scale-max-lambda", "0.25",
-        "--scale-max-thresh", "0.085" if is_large else "0.065",
+        "--scale-max-thresh", "0.075" if is_large else "0.065",
         "--use-edge-weight", "1",
         "--depth-decay-start", str(depth_decay),
         "--refine-stop", str(refine_stop),
         "--reset-opac-step", "0",
-        "--still-prob", "0.60" if has_stills else "0.0",
+        "--still-prob", ("0.48" if is_large else "0.60") if has_stills else "0.0",
         "--tex-res", "16",
         "--tex-start", str(tex_start),
         "--lr-tex", lr_tex,

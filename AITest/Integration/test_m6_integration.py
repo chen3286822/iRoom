@@ -218,6 +218,33 @@ class M6IntegrationTests(unittest.TestCase):
             self.assertEqual(job.info["stage"], "cancelled")
             self.assertFalse(job.model.exists())
 
+    def test_sim3_umeyama_arbitrary_scale_and_outlier_trim(self):
+        import numpy as np
+        from tools.splat.metal_trainer import _fit_sim3_umeyama
+
+        rng = np.random.default_rng(7)
+        src = rng.uniform(-5.0, 5.0, size=(80, 3))
+        angle = 0.65
+        R_true = np.array([
+            [np.cos(angle), 0.0, np.sin(angle)],
+            [0.0, 1.0, 0.0],
+            [-np.sin(angle), 0.0, np.cos(angle)],
+        ])
+        s_true = 0.1689  # Arbitrary COLMAP scale (<0.25 must be supported)
+        t_true = np.array([1.25, -0.40, 2.10])
+        dst = s_true * (src @ R_true.T) + t_true
+        # Inject 45cm ARKit-like drift outliers on 15% of frames
+        dst_noisy = dst.copy()
+        dst_noisy[-12:] += np.array([0.35, -0.25, 0.15])
+
+        R1, s1, t1 = _fit_sim3_umeyama(src, dst_noisy)
+        errs = np.linalg.norm((s1 * (src @ R1.T) + t1) - dst_noisy, axis=1)
+        keep = errs <= np.percentile(errs, 75)
+        R2, s2, t2 = _fit_sim3_umeyama(src[keep], dst_noisy[keep])
+        self.assertAlmostEqual(s2, s_true, places=5)
+        self.assertLess(float(np.max(np.abs(R2 - R_true))), 1e-5)
+        self.assertLess(float(np.linalg.norm(t2 - t_true)), 1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()
