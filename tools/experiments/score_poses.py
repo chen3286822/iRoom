@@ -38,12 +38,12 @@ def score(a, b):
     return dict(psnr_db=float(10*np.log10(255**2/mse)) if mse else None, ssim=float(np.mean(l*s)))
 
 
-def evaluate(case, arm, seed, tmp):
-    plan = json.loads((case/"split.json").read_text())
+def evaluate(case, arm, seed, tmp, *, frozen=None):
+    plan = json.loads((case/"split.json" if frozen is None else case/f"{arm}.json").read_text())
     source = case/arm
     if hashlib.sha256((source/"points3d.ply").read_bytes()).hexdigest() != plan["cloud_sha256"]:
         raise ValueError("Training cloud changed")
-    ref = case/"reference"
+    ref = (frozen or case)/"reference"
     frames = json.loads((ref/"transforms.json").read_text())["frames"]
     dest = case/f"{arm}{seed}"
     model = dest/"model_300.ply"
@@ -70,7 +70,11 @@ def evaluate(case, arm, seed, tmp):
             actual = np.asarray(photo.convert("RGB"))
         Image.fromarray(rgb).save(dest/f"view{i}.png")
         x, y, right, bottom = plan["crop"]
-        results.append(dict(frame=plan["evaluation"][i], full=score(actual, rgb),
+        alpha = pixels[:, :, 3]
+        holes = alpha < 25.5
+        Image.fromarray(alpha).save(dest/f"alpha{i}.png")
+        results.append(dict(hole_fraction=float(holes.mean()), black_fraction=float((rgb.max(2)<3).mean()),
+                            frame=plan["evaluation"][i], full=score(actual, rgb),
                             crop=score(actual[y:bottom, x:right], rgb[y:bottom, x:right])))
     row = dict(arm=arm, seed=seed, splats=len(xyz), bytes=splat.stat().st_size, views=results)
     (dest/"scores.json").write_text(json.dumps(row, indent=2, allow_nan=False))

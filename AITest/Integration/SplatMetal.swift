@@ -13,6 +13,9 @@ color.pixelFormat = .bgra8Unorm
 color.isBlendingEnabled = true
 color.sourceRGBBlendFactor = .one
 color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+// Track transmittance for development coverage measurements.
+color.sourceAlphaBlendFactor = .one
+color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
 let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
 let queue = device.makeCommandQueue()!
 let target = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: color.pixelFormat, width: 128, height: 128, mipmapped: false)
@@ -22,6 +25,7 @@ let texture = device.makeTexture(descriptor: target)!
 let pass = MTLRenderPassDescriptor()
 pass.colorAttachments[0].texture = texture
 pass.colorAttachments[0].loadAction = .clear
+pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
 pass.colorAttachments[0].storeAction = .store
 
 for (version, path) in CommandLine.arguments.dropFirst(2).enumerated() {

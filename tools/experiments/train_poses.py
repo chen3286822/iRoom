@@ -15,17 +15,21 @@ def run(case, brush):
     refine(case/"raw", case/"ba", anchored=True)
     for seed in plan["seeds"]:
         for arm in ("raw", "ba"):
-            out = case/f"{arm}{seed}"
-            out.mkdir(mode=0o700)
-            cmd = [str(brush), str(case/arm), "--total-steps", str(plan["steps"]), "--sh-degree", "3",
-                   "--seed", str(seed), "--max-resolution", str(plan["width"]),
-                   "--export-every", str(plan["steps"]), "--export-path", str(out),
-                   "--export-name", "model_{iter}.ply"]
-            start = time.monotonic()
-            with (out/"log").open("wb") as log:
-                subprocess.run(cmd, cwd=out, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                               check=True, env=dict(os.environ, RUST_LOG="brush_cli=info,brush_process=info,wgpu_hal=info"))
-            (out/"elapsed.txt").write_text(str(time.monotonic()-start))
+            train(case, brush, plan, arm, seed)
+
+
+def train(case, brush, plan, arm, seed):
+    out = case/f"{arm}{seed}"
+    out.mkdir(mode=0o700)
+    cmd = [str(brush), str(case/arm), "--total-steps", str(plan["steps"]), "--sh-degree", "3",
+           "--seed", str(seed), "--max-resolution", str(plan["width"]),
+           "--export-every", str(plan["steps"]), "--export-path", str(out),
+           "--export-name", "model_{iter}.ply"]
+    start = time.monotonic()
+    with (out/"log").open("wb") as log:
+        subprocess.run(cmd, cwd=out, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                       check=True, env=dict(os.environ, RUST_LOG="brush_cli=info,brush_process=info,wgpu_hal=info"))
+    (out/"elapsed.txt").write_text(str(time.monotonic()-start))
 
 
 if __name__ == "__main__":

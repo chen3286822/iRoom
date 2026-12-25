@@ -59,6 +59,33 @@ def write_cloud(path, points):
     path.write_bytes(header.encode()+rows.tobytes())
 
 
+def materialize(root, data, rows, plan, group, folder, width):
+    frames = data["frames"]
+    (folder/"images").mkdir(parents=True)
+    selected = []
+    for i in plan[group]:
+        f = frames[i].copy()
+        if f["w"]*3 != f["h"]*4:
+            raise ValueError("This experiment fixes a 4:3 sensor aspect ratio")
+        with Image.open(root/f["file_path"]) as im:
+            im = im.convert("RGB").resize((width, width*3//4), Image.Resampling.LANCZOS)
+        f["file_path"] = str(Path(f["file_path"]).with_suffix(".png"))
+        im.save(folder/f["file_path"], compress_level=1)
+        for key in ("fl_x", "fl_y", "cx", "cy"):
+            f[key] *= width/f["w"]
+        f.update(w=width, h=width*3//4)
+        selected.append(f)
+    meta = dict(camera_model="OPENCV", k1=0, k2=0, p1=0, p2=0, frames=selected)
+    for key in ("w", "h", "fl_x", "fl_y", "cx", "cy"):
+        meta[key] = selected[0][key]
+    if group == "train":
+        ply = folder/"points3d.ply"
+        write_cloud(ply, np.concatenate([cloud(root, rows[i]) for i in plan[group]]))
+        meta["ply_file_path"] = ply.name
+        plan["cloud_sha256"] = hashlib.sha256(ply.read_bytes()).hexdigest()
+    (folder/"transforms.json").write_text(json.dumps(meta, indent=2))
+
+
 def prepare(source, out):
     out.mkdir(mode=0o700, parents=True)
     with source.open("rb") as stream:
@@ -74,30 +101,7 @@ def prepare(source, out):
         plan.update(sha256=digest, role="development", frames=len(frames), crop=[160,120,480,360],
                     seeds=[42,43,44], steps=300, width=640, height=480)
         for group, name, width in [("train", "raw", 960), ("evaluation", "reference", 640)]:
-            folder = out/name
-            (folder/"images").mkdir(parents=True)
-            selected = []
-            for i in plan[group]:
-                f = frames[i].copy()
-                if f["w"]*3 != f["h"]*4:
-                    raise ValueError("This experiment fixes a 4:3 sensor aspect ratio")
-                with Image.open(root/f["file_path"]) as im:
-                    im = im.convert("RGB").resize((width, width*3//4), Image.Resampling.LANCZOS)
-                f["file_path"] = str(Path(f["file_path"]).with_suffix(".png"))
-                im.save(folder/f["file_path"], compress_level=1)
-                for key in ("fl_x", "fl_y", "cx", "cy"):
-                    f[key] *= width/f["w"]
-                f.update(w=width, h=width*3//4)
-                selected.append(f)
-            meta = dict(camera_model="OPENCV", k1=0, k2=0, p1=0, p2=0, frames=selected)
-            for key in ("w", "h", "fl_x", "fl_y", "cx", "cy"):
-                meta[key] = selected[0][key]
-            if group == "train":
-                ply = folder/"points3d.ply"
-                write_cloud(ply, np.concatenate([cloud(root, rows[i]) for i in plan[group]]))
-                meta["ply_file_path"] = ply.name
-                plan["cloud_sha256"] = hashlib.sha256(ply.read_bytes()).hexdigest()
-            (folder/"transforms.json").write_text(json.dumps(meta, indent=2))
+            materialize(root, data, rows, plan, group, out/name, width)
         (out/"split.json").write_text(json.dumps(plan, indent=2))
     return plan
 

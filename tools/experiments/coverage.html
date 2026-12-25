@@ -1,0 +1,45 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>iRoom · E01 视角筛选</title>
+<style>
+body{background:#112127;color:#ecf7f6;font:16px system-ui;margin:3vw auto;padding:0 3vw;max-width:1510px}
+p,small{color:#b3c8ce;line-height:1.65}h1{font-size:clamp(23px,3vw,36px);margin:8px 0}
+section{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}canvas{width:100%;display:block;border-radius:6px;background:#08151a}
+figure{margin:0}figcaption{margin:8px 0;font-weight:600}select,button{background:#d6f6e9;color:#142e32;border:none;border-radius:6px;padding:7px;font:inherit;margin:5px}
+table{border-collapse:collapse;font-variant-numeric:tabular-nums;width:100%}th,td{text-align:right;padding:9px;border-bottom:1px solid #33515a}th:first-child,td:first-child{text-align:left}
+tr.active{color:#76f4cb;background:#17353a}#stats{overflow:auto}header{margin:16px 0}
+@media(max-width:760px){section{grid-template-columns:1fr}table{font-size:13px}td,th{white-space:nowrap}}
+</style>
+<small>iRoom　/　Mac 开发实验　/　E01</small>
+<h1>相同照片预算下的视角筛选</h1>
+<header>评测帧<select id="frame"></select> 种子<select id="seed"></select>
+选图方式<select id="method"></select> <button id="mask">标出空洞</button></header>
+<section></section>
+<p>原图和模型都以 640 × 480 显示。红色标记表示渲染不透明度低于 10% 的像素。指标始终按原始渲染计算，画面越完整，空洞占比越低。</p>
+<div id="stats"><table><thead><tr><th>选图方式</th><th>空洞中位</th><th>最差空洞</th><th>PSNR ↑</th><th>分块 SSIM ↑</th></tr></thead><tbody></tbody></table></div>
+<p>每个种子取三个评测帧的中位数，再取三个种子的中位数。最差空洞为九次渲染中的最大占比。低空洞率不保证表面真实或小字清晰。开发包内预留视角，300 步短训练。</p>
+<script>
+const results=__RESULTS__,names={raw:'原时间窗口',uniform:'全程均匀',cover:'优先补缺',hybrid:'混合取帧'};
+const q=s=>document.querySelector(s),seeds=[42,43,44],frames=results.raw.runs[0].map(v=>v.frame);
+for(const [id,items,idx] of [['frame',frames,1],['seed',seeds,0],['method',Object.keys(names).slice(1),1]]){
+ const box=q('#'+id);items.forEach((v,i)=>box.add(new Option(names[v]||v,i)));box.selectedIndex=idx;box.onchange=draw}
+let mask=false,epoch=0;
+function image(src){const im=new Image();im.src=src;return im.decode().then(()=>im)}
+async function draw(){
+ const now=++epoch,i=+q('#frame').value,j=+q('#seed').value,arm=Object.keys(names)[1+(+q('#method').value)];
+ q('tbody').replaceChildren();
+ for(const [key,result] of Object.entries(results)){
+ const m=result.metrics,r=q('tbody').insertRow();if(key===arm)r.className='active';
+ for(const v of [names[key],m.holes_pct.median.toFixed(2)+'%',m.holes_pct.high.toFixed(2)+'%',m.psnr_db.median.toFixed(2)+' dB',m.ssim.median.toFixed(4)])r.insertCell().textContent=v}
+ const figures=await Promise.all(['reference','raw',arm].map(async key=>{
+ const f=document.createElement('figure'),c=document.createElement('canvas'),title=document.createElement('figcaption');
+ c.width=640;c.height=480;const ctx=c.getContext('2d'),folder=key+seeds[j]+'/';
+ const ref=key==='reference',im=await image(ref?'reference/images/frame_'+String(frames[i]).padStart(4,'0')+'.png':folder+'view'+i+'.png');
+ ctx.drawImage(im,0,0);title.textContent='预留原图';
+ if(!ref){
+ const v=results[key].runs[j][i];title.textContent=names[key]+' · 空洞 '+(v.hole_fraction*100).toFixed(2)+'% · '+v.full.psnr_db.toFixed(2)+' dB';
+ if(mask){const red=await image(folder+'holes'+i+'.png');ctx.drawImage(red,0,0)}}
+ f.append(c,title);return f}));
+ if(now===epoch)q('section').replaceChildren(...figures)}
+q('#mask').onclick=()=>{mask=!mask;q('#mask').textContent=mask?'隐藏标记':'标出空洞';draw()};draw();
+</script></html>
