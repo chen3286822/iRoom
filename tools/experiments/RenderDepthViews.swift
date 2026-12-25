@@ -2,14 +2,9 @@ import Foundation
 import Metal
 import simd
 
-// Evaluate an IRGS2 .splat at 3 fixed 640x480 views using iRoom's exact Metal shader
-// plus exact FP32 expected optical-axis depth and free-space floater opacity.
-// Args: <splat_shader.metal> <model.splat> <view_count>
-// For each view i in 0..<view_count:
-//   Input:  <model.splat><i>           (128B view+proj + order uint32[])
-//   Input:  <model.splat><i>.gtz       (640*480 float32 GT optical-axis depth, <=0 invalid)
-//   Output: <model.splat><i>.bgra      (640*480*4 uint8 RGB+alpha, exact SplatView shader)
-//   Output: <model.splat><i>.geom      (640*480*4 float32: expected_depth, depth_std, alpha_f32, front_alpha)
+// Evaluate an IRGS2 .splat (plus optional quantized IRGT v1 per-splat texture) at fixed views
+// using iRoom's exact Metal shader + exact FP32 expected optical-axis depth & free-space floater opacity.
+// Args: <splat_shader.metal> <model.splat> [view_count=3] [width=640] [height=480] [model.itex=""]
 
 let depthShaderSrc = """
 #include <metal_stdlib>
@@ -31,12 +26,58 @@ struct SplatUniforms {
     int formatVersion;
 };
 
+struct TexExtraUniforms {
+    float cx;
+    float cy;
+    uint texRes;
+    uint pad;
+};
+
 struct DepthOut {
     float4 position [[position]];
     float2 local;
     float alpha;
     float zCam;
 };
+
+struct TexSplatOut {
+    float4 position [[position]];
+    float4 color;
+    float2 local;
+    float3 camPos [[flat]];
+    float3 uCam [[flat]];
+    float3 vCam [[flat]];
+    float3 nCam [[flat]];
+    float dPlane [[flat]];
+    uint splatIdx [[flat]];
+};
+
+float3 evalSH3(const device half* sh, float3 dir) {
+    float x = dir.x, y = dir.y, z = dir.z;
+    float xx = x*x, yy = y*y, zz = z*z;
+    float b[16];
+    b[0] = 0.2820947918;
+    b[1] = -0.4886025119*y;
+    b[2] = 0.4886025119*z;
+    b[3] = -0.4886025119*x;
+    b[4] = 1.0925484306*x*y;
+    b[5] = -1.0925484306*y*z;
+    b[6] = 0.3153915653*(2.0*zz-xx-yy);
+    b[7] = -1.0925484306*x*z;
+    b[8] = 0.5462742153*(xx-yy);
+    b[9] = -0.5900435899*y*(3.0*xx-yy);
+    b[10] = 2.8906114426*x*y*z;
+    b[11] = -0.4570457995*y*(4.0*zz-xx-yy);
+    b[12] = 0.3731763326*z*(2.0*zz-3.0*xx-3.0*yy);
+    b[13] = -0.4570457995*x*(4.0*zz-xx-yy);
+    b[14] = 1.4453057213*z*(xx-yy);
+    b[15] = -0.5900435899*x*(xx-3.0*yy);
+    float3 rgb = float3(0.5);
+    for (int i = 0; i < 16; ++i) {
+        rgb += b[i] * float3(sh[3*i], sh[3*i+1], sh[3*i+2]);
+    }
+    return max(rgb, float3(0.0));
+}
 
 constant float2 kQuad[4] = {
     float2(-1.0, -1.0),
@@ -119,8 +160,162 @@ vertex DepthOut depthVertex(
     out.position = float4(ndc, clip.z / clip.w, 1.0);
     out.local = qCorner * 2.6;
     out.alpha = alpha;
-    out.zCam = -camPos.z; // Optical-axis depth > 0
+    out.zCam = -camPos.z;
     return out;
+}
+
+vertex TexSplatOut texSplatVertex(
+    uint vertexID [[vertex_id]],
+    uint instanceID [[instance_id]],
+    const device uchar* rawBuf [[buffer(0)]],
+    const device uint* order [[buffer(1)]],
+    constant SplatUniforms& u [[buffer(2)]]
+) {
+    TexSplatOut out;
+    out.position = float4(2.0, 2.0, 2.0, 1.0);
+    out.color = float4(0.0);
+    out.local = float2(0.0);
+    out.camPos = float3(0.0);
+    out.uCam = float3(0.0);
+    out.vCam = float3(0.0);
+    out.nCam = float3(0.0, 0.0, 1.0);
+    out.dPlane = 0.0;
+    out.splatIdx = 0;
+
+    uint idx = order[instanceID];
+    if (idx == 0xFFFFFFFFu) return out;
+    const device uchar* record = rawBuf + uint64_t(idx) * 128ull;
+    const device IRGSSplat* s = (const device IRGSSplat*)record;
+    float3 pos = float3(s->pos);
+    float3 sc = float3(float(s->sx), float(s->sy), float(s->sz));
+    float4 q = float4(float(s->rw), float(s->rx), float(s->ry), float(s->rz));
+    float alpha = float(s->sa);
+    if (alpha < 1.0 / 255.0) return out;
+
+    float4 camPos4 = u.view * float4(pos, 1.0);
+    float3 camPos = camPos4.xyz;
+    if (camPos.z >= -0.15) return out;
+    float4 clip = u.projection * camPos4;
+    if (clip.w <= 0.0) return out;
+    float lim = 1.25 * clip.w;
+    if (fabs(clip.x) > lim || fabs(clip.y) > lim) return out;
+
+    q /= max(1e-6, length(q));
+    float w = q.x, x = q.y, y = q.z, z = q.w;
+    float3x3 R = float3x3(
+        float3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z),       2.0 * (x * z - w * y)),
+        float3(2.0 * (x * y - w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
+        float3(2.0 * (x * z + w * y),       2.0 * (y * z - w * x),       1.0 - 2.0 * (x * x + y * y))
+    );
+    float3x3 M = float3x3(R[0] * sc.x, R[1] * sc.y, R[2] * sc.z);
+    float3x3 cov3D = M * transpose(M);
+
+    float tz = camPos.z;
+    float limX = 1.3 * (u.viewport.x * 0.5 / max(1.0, u.focalX));
+    float limY = 1.3 * (u.viewport.y * 0.5 / max(1.0, u.focalY));
+    float tx = clamp(camPos.x / tz, -limX, limX) * tz;
+    float ty = clamp(camPos.y / tz, -limY, limY) * tz;
+    float3x3 W = float3x3(u.view[0].xyz, u.view[1].xyz, u.view[2].xyz);
+    const device half* sh = (const device half*)(record + 32ull);
+    float3 rgb = evalSH3(sh, normalize(transpose(W) * camPos));
+
+    float3 j0 = float3(u.focalX / tz, 0.0, -u.focalX * tx / (tz * tz));
+    float3 j1 = float3(0.0, u.focalY / tz, -u.focalY * ty / (tz * tz));
+    float3 t0 = transpose(W) * j0;
+    float3 t1 = transpose(W) * j1;
+
+    float a = dot(t0, cov3D * t0) + 0.3;
+    float b = dot(t0, cov3D * t1);
+    float d = dot(t1, cov3D * t1) + 0.3;
+    float mid = 0.5 * (a + d);
+    float disc = sqrt(max(0.0, mid * mid - (a * d - b * b)));
+    float lam1 = mid + disc;
+    float lam2 = max(0.05, mid - disc);
+    float2 evRaw = float2(b, lam1 - a);
+    float evLen = length(evRaw);
+    float2 v1 = (evLen > 1e-6) ? (evRaw / evLen) : float2(1.0, 0.0);
+    float2 v2 = float2(-v1.y, v1.x);
+
+    float r1 = min(220.0, sqrt(lam1) * 2.6);
+    float r2 = min(220.0, sqrt(lam2) * 2.6);
+    if (r1 < 0.35 && r2 < 0.35) return out;
+    float2 qCorner = kQuad[vertexID];
+    float2 offsetPx = qCorner.x * v1 * r1 + qCorner.y * v2 * r2;
+    float2 ndc = clip.xy / clip.w + offsetPx * float2(2.0 / u.viewport.x, 2.0 / u.viewport.y);
+
+    int minAxis = 0;
+    if (sc.y < sc.x && sc.y <= sc.z) minAxis = 1;
+    else if (sc.z < sc.x && sc.z < sc.y) minAxis = 2;
+    float3 nCam = W * R[minAxis];
+    if (dot(nCam, -camPos) < 0.0) nCam = -nCam;
+    int axU = (minAxis + 1) % 3;
+    int axV = (minAxis + 2) % 3;
+    float su = max(1e-4, 1.8 * ((axU == 0) ? sc.x : ((axU == 1) ? sc.y : sc.z)));
+    float sv = max(1e-4, 1.8 * ((axV == 0) ? sc.x : ((axV == 1) ? sc.y : sc.z)));
+
+    out.position = float4(ndc, clip.z / clip.w, 1.0);
+    out.color = float4(rgb, alpha);
+    out.local = qCorner * 2.6;
+    out.camPos = camPos;
+    out.uCam = (W * R[axU]) / su;
+    out.vCam = (W * R[axV]) / sv;
+    out.nCam = nCam;
+    out.dPlane = dot(camPos, nCam);
+    out.splatIdx = idx;
+    return out;
+}
+
+fragment float4 texSplatFragment(
+    TexSplatOut in [[stage_in]],
+    const device char* texBuf [[buffer(0)]],
+    constant SplatUniforms& u [[buffer(1)]],
+    constant TexExtraUniforms& ex [[buffer(2)]]
+) {
+    float r2 = dot(in.local, in.local);
+    if (r2 > 6.76) discard_fragment();
+    float alpha = min(0.99, in.color.a * exp(-0.5 * r2));
+    if (alpha < (1.0 / 255.0)) discard_fragment();
+
+    float3 rgb = in.color.rgb;
+    if (ex.texRes > 0) {
+        float2 pxf = in.position.xy;
+        float3 ray = float3((pxf.x - ex.cx) / u.focalX, (ex.cy - pxf.y) / u.focalY, -1.0);
+        float3 rayUnit = normalize(ray);
+        float denom = dot(ray, in.nCam);
+        float cosInc = fabs(dot(rayUnit, in.nCam));
+        float wTex = smoothstep(0.12, 0.30, cosInc);
+        if (wTex > 0.0 && fabs(denom) > 1e-4) {
+            float tHit = in.dPlane / denom;
+            if (tHit > 0.0) {
+                float3 delta = tHit * ray - in.camPos;
+                float xi = dot(delta, in.uCam);
+                float eta = dot(delta, in.vCam);
+                uint T = ex.texRes;
+                float gx = clamp(xi * 0.5 + 0.5, 0.0, 1.0) * float(T - 1);
+                float gy = clamp(eta * 0.5 + 0.5, 0.0, 1.0) * float(T - 1);
+                uint x0 = uint(floor(gx));
+                uint y0 = uint(floor(gy));
+                uint x1 = min(x0 + 1, T - 1);
+                uint y1 = min(y0 + 1, T - 1);
+                float fx = gx - float(x0);
+                float fy = gy - float(y0);
+                const device char* tb = texBuf + uint64_t(in.splatIdx) * uint64_t(T * T * 3);
+                const float sc = 0.75 / 127.0;
+                uint i00 = (y0 * T + x0) * 3;
+                uint i10 = (y0 * T + x1) * 3;
+                uint i01 = (y1 * T + x0) * 3;
+                uint i11 = (y1 * T + x1) * 3;
+                float3 c00 = float3(tb[i00], tb[i00+1], tb[i00+2]) * sc;
+                float3 c10 = float3(tb[i10], tb[i10+1], tb[i10+2]) * sc;
+                float3 c01 = float3(tb[i01], tb[i01+1], tb[i01+2]) * sc;
+                float3 c11 = float3(tb[i11], tb[i11+1], tb[i11+2]) * sc;
+                float3 dTex = (1.0 - fx) * (1.0 - fy) * c00 + fx * (1.0 - fy) * c10
+                            + (1.0 - fx) * fy * c01 + fx * fy * c11;
+                rgb = clamp(rgb + wTex * dTex, float3(0.0), float3(1.0));
+            }
+        }
+    }
+    return float4(rgb * alpha, alpha);
 }
 
 fragment float4 depthMomentsFragment(DepthOut in [[stage_in]]) {
@@ -149,6 +344,13 @@ fragment float4 frontFloaterFragment(
 }
 """
 
+struct TexExtraUniforms {
+    var cx: Float
+    var cy: Float
+    var texRes: UInt32
+    var pad: UInt32
+}
+
 let depthLib = try device.makeLibrary(source: depthShaderSrc, options: nil)
 func makeFloatPipeline(_ fragName: String) throws -> MTLRenderPipelineState {
     let d = MTLRenderPipelineDescriptor()
@@ -169,13 +371,51 @@ func makeFloatPipeline(_ fragName: String) throws -> MTLRenderPipelineState {
 let depthPipeline = try makeFloatPipeline("depthMomentsFragment")
 let frontPipeline = try makeFloatPipeline("frontFloaterFragment")
 
-let fDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: 640, height: 480, mipmapped: false)
+let texRgbDesc = MTLRenderPipelineDescriptor()
+texRgbDesc.vertexFunction = depthLib.makeFunction(name: "texSplatVertex")
+texRgbDesc.fragmentFunction = depthLib.makeFunction(name: "texSplatFragment")
+let tca = texRgbDesc.colorAttachments[0]!
+tca.pixelFormat = color.pixelFormat
+tca.isBlendingEnabled = true
+tca.rgbBlendOperation = .add
+tca.alphaBlendOperation = .add
+tca.sourceRGBBlendFactor = .one
+tca.destinationRGBBlendFactor = .oneMinusSourceAlpha
+tca.sourceAlphaBlendFactor = .one
+tca.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+let texRgbPipeline = try device.makeRenderPipelineState(descriptor: texRgbDesc)
+
+let splatPath = CommandLine.arguments[2]
+let viewCount = CommandLine.arguments.count > 3 ? Int(CommandLine.arguments[3])! : 3
+let renderW = CommandLine.arguments.count > 4 ? Int(CommandLine.arguments[4])! : 640
+let renderH = CommandLine.arguments.count > 5 ? Int(CommandLine.arguments[5])! : 480
+let itexPath = CommandLine.arguments.count > 6 ? CommandLine.arguments[6] : ""
+
+var itexBuf: MTLBuffer? = nil
+var itexRes: UInt32 = 0
+if !itexPath.isEmpty {
+    let tRaw = try Data(contentsOf: URL(fileURLWithPath: itexPath))
+    itexRes = tRaw.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self) }
+    itexBuf = tRaw.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!.advanced(by: 16), length: tRaw.count - 16)! }
+}
+
+let rgbTargetDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: color.pixelFormat, width: renderW, height: renderH, mipmapped: false)
+rgbTargetDesc.usage = .renderTarget
+rgbTargetDesc.storageMode = .shared
+let rgbTex = device.makeTexture(descriptor: rgbTargetDesc)!
+let rgbPass = MTLRenderPassDescriptor()
+rgbPass.colorAttachments[0].texture = rgbTex
+rgbPass.colorAttachments[0].loadAction = .clear
+rgbPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+rgbPass.colorAttachments[0].storeAction = .store
+
+let fDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: renderW, height: renderH, mipmapped: false)
 fDesc.usage = .renderTarget
 fDesc.storageMode = .shared
 let depthTex = device.makeTexture(descriptor: fDesc)!
 let frontTex = device.makeTexture(descriptor: fDesc)!
 
-let gtzDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 640, height: 480, mipmapped: false)
+let gtzDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: renderW, height: renderH, mipmapped: false)
 gtzDesc.usage = .shaderRead
 gtzDesc.storageMode = .shared
 let gtzTex = device.makeTexture(descriptor: gtzDesc)!
@@ -192,8 +432,6 @@ frontPass.colorAttachments[0].loadAction = .clear
 frontPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
 frontPass.colorAttachments[0].storeAction = .store
 
-let splatPath = CommandLine.arguments[2]
-let viewCount = CommandLine.arguments.count > 3 ? Int(CommandLine.arguments[3])! : 3
 let raw = try Data(contentsOf: URL(fileURLWithPath: splatPath))
 let buf = raw.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!.advanced(by: 32), length: $0.count - 32)! }
 
@@ -202,22 +440,36 @@ for i in 0..<viewCount {
     let order = input.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!.advanced(by: 128), length: $0.count - 128)! }
     let view = input.withUnsafeBytes { $0.loadUnaligned(as: simd_float4x4.self) }
     let proj = input.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 64, as: simd_float4x4.self) }
-    var u = SplatUniforms(view: view, projection: proj, viewport: [640, 480],
-                          focalX: proj.columns.0.x * 320, focalY: proj.columns.1.y * 240, formatVersion: 2)
+    var u = SplatUniforms(view: view, projection: proj, viewport: [Float(renderW), Float(renderH)],
+                          focalX: proj.columns.0.x * Float(renderW) * 0.5, focalY: proj.columns.1.y * Float(renderH) * 0.5, formatVersion: 2)
+    // Recover principal point (cx, cy) from projection column 2: p[0][2] = 1 - 2*cx/W, p[1][2] = 2*cy/H - 1
+    let cx = (1.0 - proj.columns.2.x) * Float(renderW) * 0.5
+    let cy = (proj.columns.2.y + 1.0) * Float(renderH) * 0.5
+    var ex = TexExtraUniforms(cx: cx, cy: cy, texRes: itexRes, pad: 0)
 
     let gtzData = try Data(contentsOf: URL(fileURLWithPath: splatPath + String(i) + ".gtz"))
     gtzData.withUnsafeBytes { ptr in
-        gtzTex.replace(region: MTLRegionMake2D(0, 0, 640, 480), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: 640 * 4)
+        gtzTex.replace(region: MTLRegionMake2D(0, 0, renderW, renderH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: renderW * 4)
     }
 
     let command = queue.makeCommandBuffer()!
 
-    // 1. Exact iRoom RGB+alpha render
-    let e1 = command.makeRenderCommandEncoder(descriptor: pass)!
-    e1.setRenderPipelineState(pipeline)
-    e1.setVertexBuffer(buf, offset: 0, index: 0)
-    e1.setVertexBuffer(order, offset: 0, index: 1)
-    e1.setVertexBytes(&u, length: MemoryLayout<SplatUniforms>.stride, index: 2)
+    // 1. Exact iRoom RGB+alpha render (or quantized IRGT textured surfel render when .itex provided)
+    let e1 = command.makeRenderCommandEncoder(descriptor: rgbPass)!
+    if let tb = itexBuf, itexRes > 0 {
+        e1.setRenderPipelineState(texRgbPipeline)
+        e1.setVertexBuffer(buf, offset: 0, index: 0)
+        e1.setVertexBuffer(order, offset: 0, index: 1)
+        e1.setVertexBytes(&u, length: MemoryLayout<SplatUniforms>.stride, index: 2)
+        e1.setFragmentBuffer(tb, offset: 0, index: 0)
+        e1.setFragmentBytes(&u, length: MemoryLayout<SplatUniforms>.stride, index: 1)
+        e1.setFragmentBytes(&ex, length: MemoryLayout<TexExtraUniforms>.stride, index: 2)
+    } else {
+        e1.setRenderPipelineState(pipeline)
+        e1.setVertexBuffer(buf, offset: 0, index: 0)
+        e1.setVertexBuffer(order, offset: 0, index: 1)
+        e1.setVertexBytes(&u, length: MemoryLayout<SplatUniforms>.stride, index: 2)
+    }
     e1.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: order.length / 4)
     e1.endEncoding()
 
@@ -244,17 +496,17 @@ for i in 0..<viewCount {
     command.waitUntilCompleted()
     if let error = command.error { throw error }
 
-    var pixels = [UInt32](repeating: 0, count: 640 * 480)
-    texture.getBytes(&pixels, bytesPerRow: 640 * 4, from: MTLRegionMake2D(0, 0, 640, 480), mipmapLevel: 0)
+    var pixels = [UInt32](repeating: 0, count: renderW * renderH)
+    rgbTex.getBytes(&pixels, bytesPerRow: renderW * 4, from: MTLRegionMake2D(0, 0, renderW, renderH), mipmapLevel: 0)
     try pixels.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: splatPath + String(i) + ".bgra")) }
 
-    var dBuf = [SIMD4<Float>](repeating: .zero, count: 640 * 480)
-    var fBuf = [SIMD4<Float>](repeating: .zero, count: 640 * 480)
-    depthTex.getBytes(&dBuf, bytesPerRow: 640 * 16, from: MTLRegionMake2D(0, 0, 640, 480), mipmapLevel: 0)
-    frontTex.getBytes(&fBuf, bytesPerRow: 640 * 16, from: MTLRegionMake2D(0, 0, 640, 480), mipmapLevel: 0)
+    var dBuf = [SIMD4<Float>](repeating: .zero, count: renderW * renderH)
+    var fBuf = [SIMD4<Float>](repeating: .zero, count: renderW * renderH)
+    depthTex.getBytes(&dBuf, bytesPerRow: renderW * 16, from: MTLRegionMake2D(0, 0, renderW, renderH), mipmapLevel: 0)
+    frontTex.getBytes(&fBuf, bytesPerRow: renderW * 16, from: MTLRegionMake2D(0, 0, renderW, renderH), mipmapLevel: 0)
 
-    var geom = [SIMD4<Float>](repeating: .zero, count: 640 * 480)
-    for k in 0..<(640 * 480) {
+    var geom = [SIMD4<Float>](repeating: .zero, count: renderW * renderH)
+    for k in 0..<(renderW * renderH) {
         let d1 = dBuf[k].x
         let d2 = dBuf[k].y
         let a = dBuf[k].w

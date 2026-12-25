@@ -25,6 +25,18 @@ struct CameraUniforms {
     float scaleMaxLambda;
     float scaleMaxThresh;
     uint useEdgeWeight; // 1 = EdgeAwareLogL1, 0 = plain LogL1
+    float normalEdgeMin; // apply normal losses only where edgeW >= normalEdgeMin (0 = everywhere)
+    uint texRes;         // 0 = disabled, e.g. 8 = 8x8 per-splat RGB residual texture
+    float texWeight;     // ramp 0..1 for texture residual contribution
+    float tightLambda;   // per-splat depth concentration loss: sum w_i |z_i - z_gt|
+    float padTight;
+};
+
+struct ProjectedTexFrame {
+    float4 camPosAndD;  // xyz = camPos, w = dot(camPos, nCam)
+    float4 uCam;        // xyz = (W * R[axU]) / (2.5 * sc[axU]), w = 0
+    float4 vCam;        // xyz = (W * R[axV]) / (2.5 * sc[axV]), w = 0
+    float4 nCam;        // xyz = unit normal in cam space facing camera, w = 0
 };
 
 struct ProjectedSplat {
@@ -101,6 +113,7 @@ kernel void projectForward(
     device ProjectedSplat* proj           [[buffer(5)]],
     device uint* tileCounts               [[buffer(6)]],
     constant CameraUniforms& u            [[buffer(7)]],
+    device ProjectedTexFrame* texFrames   [[buffer(8)]],
     uint idx [[thread_position_in_grid]]
 ) {
     if (idx >= u.numSplats) return;
@@ -141,11 +154,15 @@ kernel void projectForward(
     float3x3 R = quatToMat(q);
     float3x3 M = float3x3(R[0] * sc.x, R[1] * sc.y, R[2] * sc.z);
 
-    // Jacobian d(u, v)/d(camPos) with clamped tan-fov to match 3DGS / SplatView
-    float limX = 1.3f * (float(u.width) * 0.5f / max(1.0f, u.fx));
-    float limY = 1.3f * (float(u.height) * 0.5f / max(1.0f, u.fy));
-    float tx = clamp(camPos.x / z, -limX, limX) * z;
-    float ty = clamp(camPos.y / z, -limY, limY) * z;
+    // Exact frustum-aware Jacobian clamp (handles both centered frames and off-center 4K sub-window crops!)
+    float xMin = (0.0f - u.cx) / max(1.0f, u.fx);
+    float xMax = (float(u.width) - u.cx) / max(1.0f, u.fx);
+    float padX = 0.15f * (xMax - xMin);
+    float yMin = (u.cy - float(u.height)) / max(1.0f, u.fy);
+    float yMax = u.cy / max(1.0f, u.fy);
+    float padY = 0.15f * (yMax - yMin);
+    float tx = clamp(camPos.x / z, xMin - padX, xMax + padX) * z;
+    float ty = clamp(camPos.y / z, yMin - padY, yMax + padY) * z;
 
     float3 j0 = float3(u.fx / z, 0.0f, u.fx * tx / (z * z));
     float3 j1 = float3(0.0f, -u.fy / z, -u.fy * ty / (z * z));
@@ -207,6 +224,21 @@ kernel void projectForward(
     float nSign = (dot(nCam, -camPos) < 0.0f) ? -1.0f : 1.0f;
     nCam *= nSign;
 
+    if (u.texRes > 0) {
+        int axU = (minAxis + 1) % 3;
+        int axV = (minAxis + 2) % 3;
+        float su = max(1e-4f, 1.8f * ((axU == 0) ? sc.x : ((axU == 1) ? sc.y : sc.z)));
+        float sv = max(1e-4f, 1.8f * ((axV == 0) ? sc.x : ((axV == 1) ? sc.y : sc.z)));
+        float3 uCam = (W * R[axU]) / su;
+        float3 vCam = (W * R[axV]) / sv;
+        ProjectedTexFrame tf;
+        tf.camPosAndD = float4(camPos, dot(camPos, nCam));
+        tf.uCam = float4(uCam, 0.0f);
+        tf.vCam = float4(vCam, 0.0f);
+        tf.nCam = float4(nCam, 0.0f);
+        texFrames[idx] = tf;
+    }
+
     uint count = uint((tx1 - tx0) * (ty1 - ty0));
     out.mean2dRad = float4(uPx, vPx, rad, z);
     out.conicOpac = float4(conic, op);
@@ -248,18 +280,38 @@ kernel void emitPairs(
 }
 
 // ============================================================================
-// 3. Forward tiled rasterization: RGB + expected depth + normal + free-space alpha
+// 3. Forward tiled rasterization: RGB (+ optional per-splat UV texture) + depth + normal + free-space
 // ============================================================================
+static inline bool computeTexUV(
+    float3 ray, float3 rayUnit, ProjectedTexFrame tf, uint T,
+    thread float& gx, thread float& gy, thread float& wTex
+) {
+    float denom = dot(ray, tf.nCam.xyz);
+    float cosInc = fabs(dot(rayUnit, tf.nCam.xyz));
+    wTex = smoothstep(0.12f, 0.30f, cosInc);
+    if (wTex <= 0.0f || fabs(denom) < 1e-4f) return false;
+    float tHit = tf.camPosAndD.w / denom;
+    if (tHit <= 0.0f) return false;
+    float3 delta = tHit * ray - tf.camPosAndD.xyz;
+    float xi  = dot(delta, tf.uCam.xyz);
+    float eta = dot(delta, tf.vCam.xyz);
+    gx = clamp(xi  * 0.5f + 0.5f, 0.0f, 1.0f) * float(T - 1);
+    gy = clamp(eta * 0.5f + 0.5f, 0.0f, 1.0f) * float(T - 1);
+    return true;
+}
+
 kernel void rasterizeForward(
-    const device ProjectedSplat* proj [[buffer(0)]],
-    const device uint* sortedIds      [[buffer(1)]],
-    const device uint2* tileRanges    [[buffer(2)]],
-    const device float* gtDepth       [[buffer(3)]], // H*W optical-axis z (<=0 invalid)
-    const device uchar* gtDepthMask   [[buffer(4)]], // H*W (1 = safe depth supervision)
-    device float4* outColorAlpha      [[buffer(5)]], // rgb, alpha
-    device float4* outDepthFree       [[buffer(6)]], // expected_depth, depth_num, free_alpha, final_T
-    device float4* outNormal          [[buffer(7)]], // acc_nx, acc_ny, acc_nz, n_contrib
-    constant CameraUniforms& u        [[buffer(8)]],
+    const device ProjectedSplat* proj    [[buffer(0)]],
+    const device uint* sortedIds         [[buffer(1)]],
+    const device uint2* tileRanges       [[buffer(2)]],
+    const device float* gtDepth          [[buffer(3)]], // H*W optical-axis z (<=0 invalid)
+    const device uchar* gtDepthMask      [[buffer(4)]], // H*W (1 = safe depth supervision)
+    device float4* outColorAlpha         [[buffer(5)]], // rgb, alpha
+    device float4* outDepthFree          [[buffer(6)]], // expected_depth, depth_num, free_alpha, final_T
+    device float4* outNormal             [[buffer(7)]], // acc_nx, acc_ny, acc_nz, n_contrib
+    constant CameraUniforms& u           [[buffer(8)]],
+    const device ProjectedTexFrame* tfs  [[buffer(9)]],
+    const device float* splatTex         [[buffer(10)]], // N * T * T * 3
     uint2 gid [[thread_position_in_grid]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
@@ -269,6 +321,8 @@ kernel void rasterizeForward(
     uint2 range = tileRanges[tileId];
 
     float2 pxf = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float3 ray = float3((pxf.x - u.cx) / u.fx, (u.cy - pxf.y) / u.fy, -1.0f);
+    float3 rayUnit = normalize(ray);
     float gtz = gtDepth[pix];
     bool checkFree = (gtDepthMask[pix] != 0) && (gtz > 0.0f);
     float zCut = checkFree ? (gtz - max(0.06f, 0.05f * gtz)) : -1.0f;
@@ -276,9 +330,11 @@ kernel void rasterizeForward(
     float3 rgb = float3(0.0f);
     float depthNum = 0.0f;
     float freeAlpha = 0.0f;
+    float tightErr = 0.0f;
     float3 normAcc = float3(0.0f);
     float T = 1.0f;
     uint contrib = 0;
+    uint texStride = u.texRes * u.texRes * 3;
 
     for (uint k = range.x; k < range.y; ++k) {
         uint sid = sortedIds[k];
@@ -293,13 +349,39 @@ kernel void rasterizeForward(
         float nextT = T * (1.0f - alpha);
         if (nextT < 1e-4f) break;
 
+        float3 sCol = s.colorSign.xyz;
+        if (u.texRes > 0 && u.texWeight > 0.0f) {
+            float gx, gy, wTex;
+            if (computeTexUV(ray, rayUnit, tfs[sid], u.texRes, gx, gy, wTex)) {
+                uint x0 = uint(floor(gx));
+                uint y0 = uint(floor(gy));
+                uint x1 = min(x0 + 1, u.texRes - 1);
+                uint y1 = min(y0 + 1, u.texRes - 1);
+                float fx = gx - float(x0);
+                float fy = gy - float(y0);
+                const device float* tb = splatTex + sid * texStride;
+                uint i00 = (y0 * u.texRes + x0) * 3;
+                uint i10 = (y0 * u.texRes + x1) * 3;
+                uint i01 = (y1 * u.texRes + x0) * 3;
+                uint i11 = (y1 * u.texRes + x1) * 3;
+                float3 c00 = float3(tb[i00], tb[i00+1], tb[i00+2]);
+                float3 c10 = float3(tb[i10], tb[i10+1], tb[i10+2]);
+                float3 c01 = float3(tb[i01], tb[i01+1], tb[i01+2]);
+                float3 c11 = float3(tb[i11], tb[i11+1], tb[i11+2]);
+                float3 dTex = (1.0f - fx) * (1.0f - fy) * c00 + fx * (1.0f - fy) * c10
+                            + (1.0f - fx) * fy * c01 + fx * fy * c11;
+                sCol = clamp(sCol + (u.texWeight * wTex) * dTex, float3(0.0f), float3(1.0f));
+            }
+        }
+
         float w = T * alpha;
         float zCam = s.mean2dRad.w;
-        rgb += w * s.colorSign.xyz;
+        rgb += w * sCol;
         depthNum += w * zCam;
         normAcc += w * s.normalPad.xyz;
-        if (checkFree && zCam < zCut) {
-            freeAlpha += w;
+        if (checkFree) {
+            if (zCam < zCut) freeAlpha += w;
+            tightErr += w * fabs(zCam - gtz);
         }
         T = nextT;
         contrib = (k - range.x) + 1;
@@ -309,7 +391,7 @@ kernel void rasterizeForward(
     float expDepth = (alphaSum > 1e-4f) ? (depthNum / (alphaSum + 1e-6f)) : 0.0f;
 
     outColorAlpha[pix] = float4(rgb, alphaSum);
-    outDepthFree[pix]  = float4(expDepth, depthNum, freeAlpha, T);
+    outDepthFree[pix]  = float4(expDepth, tightErr, freeAlpha, T);
     outNormal[pix]     = float4(normAcc, float(contrib));
 }
 
@@ -372,17 +454,21 @@ kernel void computePixelLosses(
         dExpDepth += w * sgn / (1.0f + absDz);
     }
 
-    // 3. Free-space floater suppression
+    // 3. Free-space floater suppression + per-splat surface-tightness concentration loss
     if (hasDepth && u.freeLambda > 0.0f) {
         float w = u.freeLambda * invHW;
         geomLoss += w * df.z;
         dFree = w;
     }
+    if (hasDepth && u.tightLambda > 0.0f) {
+        float w = u.tightLambda * edgeW * invHW;
+        geomLoss += w * df.y; // df.y stores sum w_i |z_i - z_gt|
+    }
 
-    // 4. Rendered Gaussian normal loss on planar non-edge pixels (edge-aware weighted)
+    // 4. Rendered Gaussian normal loss on planar non-edge pixels (edge-aware + interior-gated)
     float3 dNormAcc = float3(0.0f);
     float4 gn = gtNormalPlan[pix];
-    if (u.normalLambda > 0.0f && gn.w > 0.5f && alphaSum > 0.25f) {
+    if (u.normalLambda > 0.0f && gn.w > 0.5f && alphaSum > 0.25f && edgeW >= u.normalEdgeMin) {
         float3 acc = nm.xyz;
         float len = length(acc);
         if (len > 1e-4f) {
@@ -582,6 +668,7 @@ kernel void surfNormalAndDepthChain(
     float3 nHat = nRaw / nLen;
     float3 nGt = gn.xyz;
     float edgeW = (u.useEdgeWeight != 0) ? gtRgbEdge[pix].a : 1.0f;
+    if (edgeW < u.normalEdgeMin) return;
     float w = u.surfNormalLambda * edgeW / float(u.width * u.height);
     surfLossOut[pix] = w * (1.0f - dot(nHat, nGt));
 
@@ -635,18 +722,22 @@ kernel void finalizeDepthGrads(
 // 5. Backward tiled rasterization (exact reverse-order alpha compositing)
 // ============================================================================
 kernel void rasterizeBackward(
-    const device ProjectedSplat* proj  [[buffer(0)]],
-    const device uint* sortedIds       [[buffer(1)]],
-    const device uint2* tileRanges     [[buffer(2)]],
-    const device float* gtDepth        [[buffer(3)]],
-    const device uchar* gtDepthMask    [[buffer(4)]],
-    const device float4* outDepthFree  [[buffer(5)]],
-    const device float4* outNormal     [[buffer(6)]],
-    const device float4* dRgbAndFree   [[buffer(7)]],
-    const device float4* dDepthAndAlpha[[buffer(8)]],
-    const device float4* dNormAndAux   [[buffer(9)]],
-    device SplatGrad2D* grads2d        [[buffer(10)]],
-    constant CameraUniforms& u         [[buffer(11)]],
+    const device ProjectedSplat* proj    [[buffer(0)]],
+    const device uint* sortedIds         [[buffer(1)]],
+    const device uint2* tileRanges       [[buffer(2)]],
+    const device float* gtDepth          [[buffer(3)]],
+    const device uchar* gtDepthMask      [[buffer(4)]],
+    const device float4* outDepthFree    [[buffer(5)]],
+    const device float4* outNormal       [[buffer(6)]],
+    const device float4* dRgbAndFree     [[buffer(7)]],
+    const device float4* dDepthAndAlpha  [[buffer(8)]],
+    const device float4* dNormAndAux     [[buffer(9)]],
+    device SplatGrad2D* grads2d          [[buffer(10)]],
+    constant CameraUniforms& u           [[buffer(11)]],
+    const device ProjectedTexFrame* tfs  [[buffer(12)]],
+    const device float* splatTex         [[buffer(13)]],
+    device atomic<float>* gSplatTex      [[buffer(14)]],
+    const device float4* gtRgbEdge       [[buffer(15)]],
     uint2 gid [[thread_position_in_grid]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
@@ -658,6 +749,8 @@ kernel void rasterizeBackward(
     if (contrib == 0 || range.x >= range.y) return;
 
     float2 pxf = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float3 ray = float3((pxf.x - u.cx) / u.fx, (u.cy - pxf.y) / u.fy, -1.0f);
+    float3 rayUnit = normalize(ray);
     float gtz = gtDepth[pix];
     bool checkFree = (gtDepthMask[pix] != 0) && (gtz > 0.0f);
     float zCut = checkFree ? (gtz - max(0.06f, 0.05f * gtz)) : -1.0f;
@@ -670,11 +763,15 @@ kernel void rasterizeBackward(
     float  gDNum = dDepthAndAlpha[pix].y;
     float  gASum = dDepthAndAlpha[pix].z;
     float3 gNorm = dNormAndAux[pix].xyz;
+    float  edgeW = (u.useEdgeWeight != 0) ? gtRgbEdge[pix].a : 1.0f;
+    float  gTight = (checkFree && u.tightLambda > 0.0f) ? (u.tightLambda * edgeW / float(u.width * u.height)) : 0.0f;
 
-    float3 accumRgb  = float3(0.0f);
-    float  accumDNum = 0.0f;
-    float  accumFree = 0.0f;
-    float3 accumNorm = float3(0.0f);
+    float3 accumRgb   = float3(0.0f);
+    float  accumDNum  = 0.0f;
+    float  accumFree  = 0.0f;
+    float  accumTight = 0.0f;
+    float3 accumNorm  = float3(0.0f);
+    uint texStride = u.texRes * u.texRes * 3;
 
     uint endK = min(range.y, range.x + contrib);
     for (int k = int(endK) - 1; k >= int(range.x); --k) {
@@ -695,27 +792,84 @@ kernel void rasterizeBackward(
 
         float zCam = s.mean2dRad.w;
         float3 sCol = s.colorSign.xyz;
+        float3 dColBase = w * gRgb;
+
+        if (u.texRes > 0 && u.texWeight > 0.0f) {
+            float gx, gy, wTex;
+            if (computeTexUV(ray, rayUnit, tfs[sid], u.texRes, gx, gy, wTex)) {
+                uint x0 = uint(floor(gx));
+                uint y0 = uint(floor(gy));
+                uint x1 = min(x0 + 1, u.texRes - 1);
+                uint y1 = min(y0 + 1, u.texRes - 1);
+                float fx = gx - float(x0);
+                float fy = gy - float(y0);
+                uint baseOff = sid * texStride;
+                const device float* tb = splatTex + baseOff;
+                uint i00 = (y0 * u.texRes + x0) * 3;
+                uint i10 = (y0 * u.texRes + x1) * 3;
+                uint i01 = (y1 * u.texRes + x0) * 3;
+                uint i11 = (y1 * u.texRes + x1) * 3;
+                float3 c00 = float3(tb[i00], tb[i00+1], tb[i00+2]);
+                float3 c10 = float3(tb[i10], tb[i10+1], tb[i10+2]);
+                float3 c01 = float3(tb[i01], tb[i01+1], tb[i01+2]);
+                float3 c11 = float3(tb[i11], tb[i11+1], tb[i11+2]);
+                float3 dTex = (1.0f - fx) * (1.0f - fy) * c00 + fx * (1.0f - fy) * c10
+                            + (1.0f - fx) * fy * c01 + fx * fy * c11;
+                float effW = u.texWeight * wTex;
+                float3 rawC = sCol + effW * dTex;
+                sCol = clamp(rawC, float3(0.0f), float3(1.0f));
+                float3 maskC = float3(
+                    (rawC.x > 0.0f && rawC.x < 1.0f) ? 1.0f : 0.0f,
+                    (rawC.y > 0.0f && rawC.y < 1.0f) ? 1.0f : 0.0f,
+                    (rawC.z > 0.0f && rawC.z < 1.0f) ? 1.0f : 0.0f
+                );
+                dColBase *= maskC;
+                float3 dTexG = dColBase * effW;
+                float w00 = (1.0f - fx) * (1.0f - fy);
+                float w10 = fx * (1.0f - fy);
+                float w01 = (1.0f - fx) * fy;
+                float w11 = fx * fy;
+                device atomic<float>* gb = gSplatTex + baseOff;
+                atomic_fetch_add_explicit(&gb[i00+0], dTexG.x * w00, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i00+1], dTexG.y * w00, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i00+2], dTexG.z * w00, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i10+0], dTexG.x * w10, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i10+1], dTexG.y * w10, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i10+2], dTexG.z * w10, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i01+0], dTexG.x * w01, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i01+1], dTexG.y * w01, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i01+2], dTexG.z * w01, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i11+0], dTexG.x * w11, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i11+1], dTexG.y * w11, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gb[i11+2], dTexG.z * w11, memory_order_relaxed);
+            }
+        }
+
         float3 sNorm = s.normalPad.xyz;
         float fFree = (checkFree && zCam < zCut) ? 1.0f : 0.0f;
+        float eTight = checkFree ? fabs(zCam - gtz) : 0.0f;
+        float sTight = (checkFree && zCam > gtz) ? 1.0f : ((checkFree && zCam < gtz) ? -1.0f : 0.0f);
 
         // Per-splat attribute gradients
-        float3 dCol = w * gRgb;
-        float  dZ   = w * gDNum;
+        float3 dCol = dColBase;
+        float  dZ   = w * (gDNum + gTight * sTight);
         float3 dN   = w * gNorm;
 
         // dL / d(alpha_i)
         float dAlpha = 0.0f;
-        dAlpha += dot(gRgb,  T * (sCol  - accumRgb));
-        dAlpha += gDNum *    (T * (zCam  - accumDNum));
-        dAlpha += gFree *    (T * (fFree - accumFree));
-        dAlpha += dot(gNorm, T * (sNorm - accumNorm));
+        dAlpha += dot(gRgb,  T * (sCol   - accumRgb));
+        dAlpha += gDNum *    (T * (zCam   - accumDNum));
+        dAlpha += gFree *    (T * (fFree  - accumFree));
+        dAlpha += gTight *   (T * (eTight - accumTight));
+        dAlpha += dot(gNorm, T * (sNorm  - accumNorm));
         dAlpha += gASum *    (T_final / oneMinusA);
 
         // Update reverse-order accumulators (weighted sum AFTER splat i, divided by T_{i+1})
-        accumRgb  = alpha * sCol  + (1.0f - alpha) * accumRgb;
-        accumDNum = alpha * zCam  + (1.0f - alpha) * accumDNum;
-        accumFree = alpha * fFree + (1.0f - alpha) * accumFree;
-        accumNorm = alpha * sNorm + (1.0f - alpha) * accumNorm;
+        accumRgb   = alpha * sCol   + (1.0f - alpha) * accumRgb;
+        accumDNum  = alpha * zCam   + (1.0f - alpha) * accumDNum;
+        accumFree  = alpha * fFree  + (1.0f - alpha) * accumFree;
+        accumTight = alpha * eTight + (1.0f - alpha) * accumTight;
+        accumNorm  = alpha * sNorm  + (1.0f - alpha) * accumNorm;
 
         // Chain dAlpha through clamp(rawAlpha, 0.99)
         float dRawAlpha = (rawAlpha < 0.99f) ? dAlpha : 0.0f;
@@ -897,15 +1051,19 @@ kernel void projectBackward(
     float gCovB = 2.0f * gs01;
     float gCovD = gs11;
 
-    // 5. Cov2D = A * A^T + 0.3 I where A = T * M
-    float limX = 1.3f * (float(u.width) * 0.5f / max(1.0f, u.fx));
-    float limY = 1.3f * (float(u.height) * 0.5f / max(1.0f, u.fy));
+    // 5. Cov2D = A * A^T + 0.3 I where A = T * M (exact frustum-aware clamp for off-center crops)
+    float xMin = (0.0f - u.cx) / max(1.0f, u.fx);
+    float xMax = (float(u.width) - u.cx) / max(1.0f, u.fx);
+    float padX = 0.15f * (xMax - xMin);
+    float yMin = (u.cy - float(u.height)) / max(1.0f, u.fy);
+    float yMax = u.cy / max(1.0f, u.fy);
+    float padY = 0.15f * (yMax - yMin);
     float rx = camPos.x / z;
     float ry = camPos.y / z;
-    bool clampX = (rx < -limX || rx > limX);
-    bool clampY = (ry < -limY || ry > limY);
-    float tx = clamp(rx, -limX, limX) * z;
-    float ty = clamp(ry, -limY, limY) * z;
+    bool clampX = (rx < (xMin - padX) || rx > (xMax + padX));
+    bool clampY = (ry < (yMin - padY) || ry > (yMax + padY));
+    float tx = clamp(rx, xMin - padX, xMax + padX) * z;
+    float ty = clamp(ry, yMin - padY, yMax + padY) * z;
 
     float3 j0 = float3(u.fx / z, 0.0f, u.fx * tx / (z * z));
     float3 j1 = float3(0.0f, -u.fy / z, -u.fy * ty / (z * z));
@@ -1077,4 +1235,67 @@ kernel void adamStep(
     float mHat = m / p.bc1;
     float vHat = v / p.bc2;
     param[idx] -= p.lr * mHat / (sqrt(vHat) + p.eps);
+}
+
+// ============================================================================
+// 8. Per-splat texture regularization (gentle L2 + 4-neighbor TV) + clamped Adam
+// ============================================================================
+struct TexAdamParams {
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float bc1;
+    float bc2;
+    float l2Lambda;
+    float tvLambda;
+    uint texRes;
+    uint numSplats;
+};
+
+kernel void texAdamStep(
+    device float* tex          [[buffer(0)]],
+    const device float* grad   [[buffer(1)]],
+    device float* mBuf         [[buffer(2)]],
+    device float* vBuf         [[buffer(3)]],
+    constant TexAdamParams& p  [[buffer(4)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    uint texelCount = p.texRes * p.texRes;
+    uint stride = texelCount * 3;
+    uint total = p.numSplats * stride;
+    if (idx >= total) return;
+
+    uint sid = idx / stride;
+    uint rem = idx - sid * stride;
+    uint texel = rem / 3;
+    uint ch = rem - texel * 3;
+    uint ty = texel / p.texRes;
+    uint tx = texel - ty * p.texRes;
+
+    float val = tex[idx];
+    float g = grad[idx];
+    // Sparse Adam: never blur or decay unobserved texels (Adam normalizes tiny L2/TV grads into full-step erasure!)
+    if (!isfinite(g) || g == 0.0f) return;
+
+    // Gentle L2 pull toward 0 prevents unseen border texels from drifting
+    g += p.l2Lambda * val;
+    // Gentle 4-neighbor quadratic TV prevents single-texel speckle
+    if (p.tvLambda > 0.0f) {
+        uint base = sid * stride;
+        float lap = 0.0f;
+        if (tx > 0)              lap += val - tex[base + (ty * p.texRes + (tx - 1)) * 3 + ch];
+        if (tx + 1 < p.texRes)   lap += val - tex[base + (ty * p.texRes + (tx + 1)) * 3 + ch];
+        if (ty > 0)              lap += val - tex[base + ((ty - 1) * p.texRes + tx) * 3 + ch];
+        if (ty + 1 < p.texRes)   lap += val - tex[base + ((ty + 1) * p.texRes + tx) * 3 + ch];
+        g += p.tvLambda * lap;
+    }
+
+    float m = p.beta1 * mBuf[idx] + (1.0f - p.beta1) * g;
+    float v = p.beta2 * vBuf[idx] + (1.0f - p.beta2) * g * g;
+    mBuf[idx] = m;
+    vBuf[idx] = v;
+    float mHat = m / p.bc1;
+    float vHat = v / p.bc2;
+    tex[idx] = clamp(val - p.lr * mHat / (sqrt(vHat) + p.eps), -0.75f, 0.75f);
 }

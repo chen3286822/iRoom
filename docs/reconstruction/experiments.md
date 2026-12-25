@@ -80,3 +80,21 @@ python -m tools.experiments.run_depth_e03 "$E03_OUT" \
 - 上游参考 [DN-Splatter / AGS-Mesh](https://github.com/maturk/dn-splatter)（提交 `4fa5410a49906ae08034cbea78c2cbf953d89f35`，Apache-2.0）依赖 Linux/CUDA，无法在 Mac 原生运行。本轮在 `tools/experiments/MetalE03Shaders.metal` 与 `MetalE03Trainer.swift` 实现独立 Apple Silicon Metal 可微 3DGS 训练器，并在 `AITest/Integration/test_depth_e03.py` 中对 58 项参数执行 FP32 中心有限差分梯度检验（`atol=1e-5, rtol=1e-4`）。
 - 严格区分光轴深度（ARKit `sceneDepth` 沿 `-Z_cam`）与射线距离，256×192 深度图用最近邻像素中心上采样至 640×480，避免在深度断边产生插值伪影。五组对照固定相同 640×480 图像、原始位姿、30000 初始点云、SH3 与 1000 步预算：`brush`（Brush 0.3.0 外部对照）、`rgb`（Metal 纯 RGB 内部对照，L1 + 0.2 DSSIM）、`depth_naive`（`conf >= 1` 无断边屏蔽与去漂浮的 `LogL1` 深度）、`depth_edge`（`conf == 2` + 3×3 跳变超过 `max(3 cm, 3%)` 并膨胀 1 格的断边屏蔽 + `EdgeAwareLogL1` 深度 + 自由空间前景去漂浮）、`depth_normal`（在 `depth_edge` 上叠加边缘加权 LiDAR 平面法线约束与扁平/防膨胀尺度正则）。
 - 所有导出模型统一转为 `IRGS2`，通过与 `iOS/iRoom/SplatView.swift` 一致的 Metal 着色器（`RenderDepthViews.swift`）在留出视角回读 RGB、FP32 期望光轴深度、深度标准差与前景空域不透明度，按置信度与断边分组统计测距误差、局部平面垂直 RMS、平面起伏、法线角误差、漂浮率、边缘 PSNR、梯度锐度比及 10%–90% 边宽。打开 `E03_OUT/compare.html` 目视核查，私有数据不入库。
+
+## E06 纹理面片与 4032×3024 静态图消融
+
+在安装 NumPy、Pillow、PyCOLMAP 和 Xcode 的 Apple Silicon Mac 上运行，输出目录 `E06_OUT` 必须是未使用的私有路径。输入为含原生 `4032×3024` 静态图的 `03`、`04`、`05` 包及其冻结 M3 划分，留出帧、隔离帧及其对应静帧均严格禁止进入联合 BA、光电点云融合或训练。
+
+```sh
+umask 077
+PYTHONPATH=. python -u tools/experiments/run_hd_texture.py "$E06_OUT" \
+  --case "03:$SCAN3:$M3/03/split.json:$M3/03/raw/points3d.ply" \
+  --case "04:$SCAN4:$M3/04/split.json:$M3/04/raw/points3d.ply" \
+  --case "05:$SCAN5:$M3/05/split.json:$M3/05/raw/points3d.ply" \
+  --steps 1500 --seeds 42,43,44 --include-brush \
+  --arms plain_jba_eq,tex16_stills_raw,tex16_rgbd_jba,tex16_stills_jba
+```
+
+- 上游参考 [LiteTex-GS](https://github.com/insightlab-CG-3DV/LiteTex-GS)（无许可证）与 [TextureSplat](https://github.com/maeyounes/TextureSplat)（非商用研究许可）均仅支持 CUDA，无法商用或直接运行于 Mac。本轮在 `tools/experiments/MetalE03Shaders.metal`、`MetalE03Trainer.swift` 与 `RenderDepthViews.swift` 中实现洁净室每面片 `16×16` 量化 `int8` 纹理残差（`IRGT` v1，射线与面片局部切平面 `±1.8σ` 求交双线性采样），并采用仅观测 texel 更新的 Sparse Tex Adam 与 Stage 2 几何冻结。
+- 联合训练 BA（`run_joint_training_ba`）仅对训练视频帧与安全训练 4K 静帧运行 PyCOLMAP 增量重建，以训练集 ARKit 相机中心做 Umeyama Sim3 米制对齐，再将重投影误差 `< 1.5 px` 且轨迹长度 ≥ 3 的光学三角化点与外部 LiDAR 背景点融合（规避塑料袋等近景物体 LiDAR `+37–47 mm` 深度偏深）；4K 静帧按自身 Sobel 梯度能量选取高细节 `960×720` 原像素裁块并做严格主点平移。
+- 全部模型均导出 `IRGS2`（纹理组另导出 `IRGT` v1），在未修改的留出 `1920×1440` 机位回读并输出原尺寸 ROI 裁图、整图、漂浮热图与深度误差热图；文字区域采用关闭语言纠错的非生成式 Apple Vision OCR（`tools/experiments/VisionOCR.swift`）计算编辑距离字符准确率。单元测试与 GPU 数值梯度/回环测试见 `AITest/Integration/test_hd_texture.py`（开启 `IROOM_RUN_GPU_TESTS=1` 运行）。

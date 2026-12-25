@@ -28,6 +28,24 @@ struct CameraUniforms {
     var scaleMaxLambda: Float
     var scaleMaxThresh: Float
     var useEdgeWeight: UInt32
+    var normalEdgeMin: Float
+    var texRes: UInt32
+    var texWeight: Float
+    var tightLambda: Float
+    var padTight: Float
+}
+
+struct TexAdamParams {
+    var lr: Float
+    var beta1: Float
+    var beta2: Float
+    var eps: Float
+    var bc1: Float
+    var bc2: Float
+    var l2Lambda: Float
+    var tvLambda: Float
+    var texRes: UInt32
+    var numSplats: UInt32
 }
 
 struct AdamParams {
@@ -56,6 +74,7 @@ let projectedSplatStride = 112 // verified via align/size below; we allocate gen
 // SplatGrad2D: 15 * 4 = 60 bytes!
 let kProjectedStride = 96
 let kGrad2DStride = 64
+let kTexFrameStride = 64
 
 struct SplitMix64 {
     var state: UInt64
@@ -91,6 +110,7 @@ struct ViewMeta: Decodable {
     let depth_file: String
     let mask_file: String
     let normal_file: String
+    let is_still: Bool?
 }
 
 struct LoadedView {
@@ -161,13 +181,23 @@ struct TrainConfig {
     var shaderPath = ""
     var datasetDir = ""
     var outPly = ""
+    var outTex = ""
     var statsJson = ""
     var steps = 1500
     var seed: UInt64 = 42
     var shDegree: UInt32 = 3
     var maxSplats = 90000
+    var texRes: Int = 0
+    var texStart: Int = 350
+    var lrTex: Float = 0.03
+    var texL2: Float = 1e-7
+    var texTv: Float = 3e-7
+    var texFreezeGeom: Bool = false
+    var depthDecayStart: Int = 0
+    var exportEvery: Int = 0
     var depthLambda: Float = 0.0
     var freeLambda: Float = 0.0
+    var tightLambda: Float = 0.0
     var normalLambda: Float = 0.0
     var surfNormalLambda: Float = 0.0
     var ssimWeight: Float = 0.2
@@ -175,6 +205,7 @@ struct TrainConfig {
     var scaleMaxLambda: Float = 0.0
     var scaleMaxThresh: Float = 0.06
     var useEdgeWeight: UInt32 = 1
+    var normalEdgeMin: Float = 0.0
     var lrPosStart: Float = 0.0005
     var lrPosEnd: Float = 0.00005
     var lrScale: Float = 0.005
@@ -187,7 +218,12 @@ struct TrainConfig {
     var refineStop = 1050
     var resetOpacStep = 550
     var gradThresh: Float = 0.00025
+    var splitScaleThresh: Float = 0.018
+    var maxPerRefine: Int = 6500
+    var stillProb: Float = 0.25
     var initScale: Float = 0.015
+    var surfelInit: Bool = false
+    var surfelFlatRatio: Float = 0.10
 }
 
 final class MetalTrainer {
@@ -204,9 +240,12 @@ final class MetalTrainer {
     let pRastBwd: MTLComputePipelineState
     let pProjectBwd: MTLComputePipelineState
     let pAdam: MTLComputePipelineState
+    let pTexAdam: MTLComputePipelineState
 
     var capacity: Int = 0
     var numSplats: Int = 0
+    var texRes: Int = 0
+    var texStepCount: Int = 0
     var maxPairs: Int = 1_500_000
 
     // Parameters (shared storage for zero-copy CPU/GPU access on Apple Silicon)
@@ -215,6 +254,7 @@ final class MetalTrainer {
     var rotBuf: MTLBuffer!
     var opacBuf: MTLBuffer!
     var shBuf: MTLBuffer!
+    var texBuf: MTLBuffer!
 
     // Gradients
     var gPosBuf: MTLBuffer!
@@ -222,6 +262,7 @@ final class MetalTrainer {
     var gRotBuf: MTLBuffer!
     var gOpacBuf: MTLBuffer!
     var gShBuf: MTLBuffer!
+    var gTexBuf: MTLBuffer!
 
     // Adam moments
     var mPosBuf: MTLBuffer!, vPosBuf: MTLBuffer!
@@ -229,6 +270,7 @@ final class MetalTrainer {
     var mRotBuf: MTLBuffer!, vRotBuf: MTLBuffer!
     var mOpacBuf: MTLBuffer!, vOpacBuf: MTLBuffer!
     var mShBuf: MTLBuffer!, vShBuf: MTLBuffer!
+    var mTexBuf: MTLBuffer!, vTexBuf: MTLBuffer!
 
     // Densification stats
     var grad2dAccumBuf: MTLBuffer!
@@ -236,6 +278,7 @@ final class MetalTrainer {
 
     // Forward/backward scratch buffers
     var projBuf: MTLBuffer!
+    var texFramesBuf: MTLBuffer!
     var tileCountsBuf: MTLBuffer!
     var offsetsBuf: MTLBuffer!
     var grads2dBuf: MTLBuffer!
@@ -243,9 +286,9 @@ final class MetalTrainer {
     var valsBuf: MTLBuffer!
     var tileRangesBuf: MTLBuffer!
 
-    // Image-size scratch buffers
-    var imgW: Int = 0
-    var imgH: Int = 0
+    // Image-size scratch buffers (allocated by high-water mark so mixed-res views never reallocate)
+    var allocPixels: Int = 0
+    var allocTiles: Int = 0
     var outColorAlpha: MTLBuffer!
     var outDepthFree: MTLBuffer!
     var outNormal: MTLBuffer!
@@ -286,14 +329,16 @@ final class MetalTrainer {
         pRastBwd       = try pipe("rasterizeBackward")
         pProjectBwd    = try pipe("projectBackward")
         pAdam          = try pipe("adamStep")
+        pTexAdam       = try pipe("texAdamStep")
     }
 
     func alloc(_ bytes: Int) -> MTLBuffer {
         return device.makeBuffer(length: max(16, bytes), options: .storageModeShared)!
     }
 
-    func allocateSplats(capacity cap: Int) {
+    func allocateSplats(capacity cap: Int, texRes tRes: Int = 0) {
         capacity = cap
+        texRes = tRes
         posBuf   = alloc(cap * 12)
         scaleBuf = alloc(cap * 12)
         rotBuf   = alloc(cap * 16)
@@ -311,6 +356,17 @@ final class MetalTrainer {
         mRotBuf   = alloc(cap * 16); vRotBuf   = alloc(cap * 16)
         mOpacBuf  = alloc(cap * 4);  vOpacBuf  = alloc(cap * 4)
         mShBuf    = alloc(cap * 48 * 4); vShBuf = alloc(cap * 48 * 4)
+
+        let texFloats = max(1, tRes * tRes * 3)
+        let texBytes = tRes > 0 ? (cap * texFloats * 4) : 16
+        texBuf       = alloc(texBytes)
+        gTexBuf      = alloc(texBytes)
+        mTexBuf      = alloc(texBytes)
+        vTexBuf      = alloc(texBytes)
+        texFramesBuf = alloc(tRes > 0 ? (cap * kTexFrameStride) : 64)
+        memset(texBuf.contents(), 0, texBytes)
+        memset(mTexBuf.contents(), 0, texBytes)
+        memset(vTexBuf.contents(), 0, texBytes)
 
         grad2dAccumBuf = alloc(cap * 4)
         grad2dCountBuf = alloc(cap * 4)
@@ -336,6 +392,11 @@ final class MetalTrainer {
         memset(vOpacBuf.contents().advanced(by: start * 4), 0, count * 4)
         memset(mShBuf.contents().advanced(by: start * 48 * 4), 0, count * 48 * 4)
         memset(vShBuf.contents().advanced(by: start * 48 * 4), 0, count * 48 * 4)
+        if texRes > 0 {
+            let strideB = texRes * texRes * 3 * 4
+            memset(mTexBuf.contents().advanced(by: start * strideB), 0, count * strideB)
+            memset(vTexBuf.contents().advanced(by: start * strideB), 0, count * strideB)
+        }
     }
 
     func resetGrad2DStats() {
@@ -344,21 +405,25 @@ final class MetalTrainer {
     }
 
     func ensureImageBuffers(width w: Int, height h: Int) {
-        if w == imgW && h == imgH { return }
-        imgW = w; imgH = h
         let npix = w * h
         let tiles = ((w + 15) / 16) * ((h + 15) / 16)
-        tileRangesBuf  = alloc(tiles * 8)
-        outColorAlpha  = alloc(npix * 16)
-        outDepthFree   = alloc(npix * 16)
-        outNormal      = alloc(npix * 16)
-        dRgbAndFree    = alloc(npix * 16)
-        dDepthAndAlpha = alloc(npix * 16)
-        dNormAndAux    = alloc(npix * 16)
-        ssimWinA       = alloc(npix * 3 * 16)
-        ssimLossOut    = alloc(npix * 4)
-        surfGradTmp    = alloc(npix * 16)
-        surfLossOut    = alloc(npix * 4)
+        if tiles > allocTiles {
+            allocTiles = tiles
+            tileRangesBuf = alloc(tiles * 8)
+        }
+        if npix > allocPixels {
+            allocPixels = npix
+            outColorAlpha  = alloc(npix * 16)
+            outDepthFree   = alloc(npix * 16)
+            outNormal      = alloc(npix * 16)
+            dRgbAndFree    = alloc(npix * 16)
+            dDepthAndAlpha = alloc(npix * 16)
+            dNormAndAux    = alloc(npix * 16)
+            ssimWinA       = alloc(npix * 3 * 16)
+            ssimLossOut    = alloc(npix * 4)
+            surfGradTmp    = alloc(npix * 16)
+            surfLossOut    = alloc(npix * 4)
+        }
     }
 
     func ensurePairsCapacity(_ needed: Int) {
@@ -368,7 +433,7 @@ final class MetalTrainer {
         valsBuf = alloc(maxPairs * 4)
     }
 
-    func loadPointCloudPLY(_ path: String, initScale: Float, maxCap: Int) throws {
+    func loadPointCloudPLY(_ path: String, initScale: Float, maxCap: Int, texRes tRes: Int = 0) throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         guard let hdrEndRange = data.range(of: Data("end_header\n".utf8)) else {
             throw NSError(domain: "MetalE03", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid PLY"])
@@ -381,7 +446,7 @@ final class MetalTrainer {
             }
         }
         let cap = max(maxCap, vertexCount)
-        allocateSplats(capacity: cap)
+        allocateSplats(capacity: cap, texRes: tRes)
         numSplats = vertexCount
 
         let posP = posBuf.contents().assumingMemoryBound(to: Float.self)
@@ -439,6 +504,7 @@ final class MetalTrainer {
             enc.setBuffer(projBuf, offset: 0, index: 5)
             enc.setBuffer(tileCountsBuf, offset: 0, index: 6)
             enc.setBytes(&u, length: MemoryLayout<CameraUniforms>.stride, index: 7)
+            enc.setBuffer(texFramesBuf, offset: 0, index: 8)
             let tg = MTLSize(width: 256, height: 1, depth: 1)
             let grid = MTLSize(width: n, height: 1, depth: 1)
             enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
@@ -499,6 +565,9 @@ final class MetalTrainer {
         // 3. Rasterize forward + losses + backward in ONE command buffer!
         if runBackward {
             memset(grads2dBuf.contents(), 0, n * kGrad2DStride)
+            if u.texRes > 0 && u.texWeight > 0 {
+                memset(gTexBuf.contents(), 0, n * Int(u.texRes * u.texRes) * 3 * 4)
+            }
         }
 
         let cmd = queue.makeCommandBuffer()!
@@ -518,6 +587,8 @@ final class MetalTrainer {
             enc.setBuffer(outDepthFree, offset: 0, index: 6)
             enc.setBuffer(outNormal, offset: 0, index: 7)
             enc.setBytes(&u, length: MemoryLayout<CameraUniforms>.stride, index: 8)
+            enc.setBuffer(texFramesBuf, offset: 0, index: 9)
+            enc.setBuffer(texBuf, offset: 0, index: 10)
             enc.dispatchThreads(imgGrid, threadsPerThreadgroup: imgTg)
             enc.endEncoding()
         }
@@ -605,6 +676,10 @@ final class MetalTrainer {
             enc2.setBuffer(dNormAndAux, offset: 0, index: 9)
             enc2.setBuffer(grads2dBuf, offset: 0, index: 10)
             enc2.setBytes(&u, length: MemoryLayout<CameraUniforms>.stride, index: 11)
+            enc2.setBuffer(texFramesBuf, offset: 0, index: 12)
+            enc2.setBuffer(texBuf, offset: 0, index: 13)
+            enc2.setBuffer(gTexBuf, offset: 0, index: 14)
+            enc2.setBuffer(view.rgbEdgeBuf, offset: 0, index: 15)
             enc2.dispatchThreads(imgGrid, threadsPerThreadgroup: imgTg)
             enc2.endEncoding()
 
@@ -690,26 +765,40 @@ final class MetalTrainer {
             enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: tg)
         }
 
-        run(posBuf,   gPosBuf,   mPosBuf,   vPosBuf,   numSplats * 3, lrPos)
-        run(scaleBuf, gScaleBuf, mScaleBuf, vScaleBuf, numSplats * 3, cfg.lrScale)
-        run(rotBuf,   gRotBuf,   mRotBuf,   vRotBuf,   numSplats * 4, cfg.lrRot)
-        run(opacBuf,  gOpacBuf,  mOpacBuf,  vOpacBuf,  numSplats,     cfg.lrOpac)
-        // SH: apply lrShRest to all, then scale DC gradient? Easier: pre-scale SH rest grads or split!
-        // Let's scale gSh rest by (lrShRest / lrShDc) on CPU? Wait: numSplats * 48 is tiny or just run one pass!
-        // Even simpler: scale gSh DC vs rest cleanly? Actually Adam is scale-invariant to grad scaling!
-        // So we must run Adam with lrShDc for DC and lrShRest for rest -> do 2 tiny loops or scale update!
-        // Wait: in Metal, let's just scale DC lr via lrShDc on SH0? No, SH is interleaved [48*i + 0..2 = DC, 3..47 = rest].
-        // Let's pass lrShDc for step <= 300 (when SH0 dominates) or run a fast CPU/GPU Adam for SH with separate LR!
-        // Wait: running Adam for SH directly on GPU using lrShDc on a separate kernel isn't needed if we run a tight Swift loop or keep DC separate.
-        // Wait: 100K * 48 = 4.8M floats, CPU takes ~3ms; let's just run GPU adam with lrShDc for DC? Even cleaner:
-        // In Metal, SH buffer is 48 floats per splat: indices % 48 < 3 are DC! Wait - let's keep it blazing fast on GPU by running lrShDc for now when shDegree==0, OR update SH rest with a 20x smaller step?
-        // WAIT: if we use lrShDc for all SH coeffs, high-order SH can overfit/flicker! Let's do proper separate LR for SH DC vs SH rest right here!
+        let freezeGeom = cfg.texFreezeGeom && texRes > 0 && step >= cfg.texStart
+        if !freezeGeom {
+            run(posBuf,   gPosBuf,   mPosBuf,   vPosBuf,   numSplats * 3, lrPos)
+            run(scaleBuf, gScaleBuf, mScaleBuf, vScaleBuf, numSplats * 3, cfg.lrScale)
+            run(rotBuf,   gRotBuf,   mRotBuf,   vRotBuf,   numSplats * 4, cfg.lrRot)
+        }
+        run(opacBuf,  gOpacBuf,  mOpacBuf,  vOpacBuf,  numSplats,     freezeGeom ? cfg.lrOpac * 0.25 : cfg.lrOpac)
+        if texRes > 0 && step >= cfg.texStart {
+            texStepCount += 1
+            let tt = Float(texStepCount)
+            let texTotal = Float(max(1, cfg.steps - cfg.texStart))
+            let texFrac = min(1.0 as Float, Float(step - cfg.texStart) / texTotal)
+            let lrTexCur = cfg.lrTex * exp(log(0.35 as Float) * texFrac)
+            var tp = TexAdamParams(
+                lr: lrTexCur, beta1: beta1, beta2: beta2, eps: eps,
+                bc1: 1.0 - pow(beta1, tt), bc2: 1.0 - pow(beta2, tt),
+                l2Lambda: cfg.texL2, tvLambda: cfg.texTv,
+                texRes: UInt32(texRes), numSplats: UInt32(numSplats)
+            )
+            let totalTex = numSplats * texRes * texRes * 3
+            enc.setComputePipelineState(pTexAdam)
+            enc.setBuffer(texBuf, offset: 0, index: 0)
+            enc.setBuffer(gTexBuf, offset: 0, index: 1)
+            enc.setBuffer(mTexBuf, offset: 0, index: 2)
+            enc.setBuffer(vTexBuf, offset: 0, index: 3)
+            enc.setBytes(&tp, length: MemoryLayout<TexAdamParams>.stride, index: 4)
+            enc.dispatchThreads(MTLSize(width: totalTex, height: 1, depth: 1), threadsPerThreadgroup: tg)
+        }
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
 
-        // Proper per-order Adam for SH (only active basis indices up to activeShDegree)
-        let nBasis = Int((cfg.shDegree + 1) * (cfg.shDegree + 1))
+        // Proper per-order Adam for SH (in Stage-2 texture baking, update only DC to avoid view-dependent rainbow noise)
+        let nBasis = freezeGeom ? 1 : Int((cfg.shDegree + 1) * (cfg.shDegree + 1))
         let nCoeffs = nBasis * 3
         let shP  = shBuf.contents().assumingMemoryBound(to: Float.self)
         let gShP = gShBuf.contents().assumingMemoryBound(to: Float.self)
@@ -756,7 +845,7 @@ final class MetalTrainer {
         let gAccP = grad2dAccumBuf.contents().assumingMemoryBound(to: Float.self)
         let gCntP = grad2dCountBuf.contents().assumingMemoryBound(to: UInt32.self)
 
-        let splitScaleThresh: Float = 0.018 // 1.8 cm: split larger splats at edges into sharper detail
+        let splitScaleThresh: Float = cfg.splitScaleThresh
         let maxAllowedScale: Float = 0.20   // 20 cm hard cap prevents giant tile-exploding blobs
         let minOpacity: Float = 0.015
 
@@ -784,7 +873,7 @@ final class MetalTrainer {
         }
 
         // Prioritize highest screen-space gradient splats (object edges & fine texture), capped per refine step
-        let maxPerStep = min(6500, max(0, cfg.maxSplats - keepIndices.count))
+        let maxPerStep = min(cfg.maxPerRefine, max(0, cfg.maxSplats - keepIndices.count))
         if candidates.count > maxPerStep {
             candidates.sort { $0.grad > $1.grad }
             candidates = Array(candidates.prefix(maxPerStep))
@@ -821,12 +910,21 @@ final class MetalTrainer {
             let sx = exp(min(2.0 as Float, max(-12.0 as Float, sclP[3*i])))
             let sy = exp(min(2.0 as Float, max(-12.0 as Float, sclP[3*i+1])))
             let sz = exp(min(2.0 as Float, max(-12.0 as Float, sclP[3*i+2])))
-            let offset = SIMD3<Float>(rng.nextGaussian() * sx * 0.5, rng.nextGaussian() * sy * 0.5, rng.nextGaussian() * sz * 0.5)
-            // Shrink parent in place and shift slightly
+            let r = SIMD4<Float>(rotP[4*i], rotP[4*i+1], rotP[4*i+2], rotP[4*i+3])
+            let rLen = max(1e-7 as Float, length(r))
+            let q = r / rLen
+            let qw = q.x, qx = q.y, qy = q.z, qz = q.w
+            let col0 = SIMD3<Float>(1 - 2*(qy*qy + qz*qz), 2*(qx*qy + qw*qz), 2*(qx*qz - qw*qy))
+            let col1 = SIMD3<Float>(2*(qx*qy - qw*qz), 1 - 2*(qx*qx + qz*qz), 2*(qy*qz + qw*qx))
+            let col2 = SIMD3<Float>(2*(qx*qz + qw*qy), 2*(qy*qz - qw*qx), 1 - 2*(qx*qx + qy*qy))
+            let lx = rng.nextGaussian() * sx * 0.5
+            let ly = rng.nextGaussian() * sy * 0.5
+            let lz = rng.nextGaussian() * sz * 0.5
+            let offset = col0 * lx + col1 * ly + col2 * lz
+            // Shrink parent in place and shift slightly along local ellipsoid axes
             posP[3*i] = p.x - offset.x; posP[3*i+1] = p.y - offset.y; posP[3*i+2] = p.z - offset.z
             sclP[3*i] -= logShrink; sclP[3*i+1] -= logShrink; sclP[3*i+2] -= logShrink
             let sNew = SIMD3<Float>(sclP[3*i], sclP[3*i+1], sclP[3*i+2])
-            let r = SIMD4<Float>(rotP[4*i], rotP[4*i+1], rotP[4*i+2], rotP[4*i+3])
             let shArr = Array(UnsafeBufferPointer(start: shP.advanced(by: 48*i), count: 48))
             children.append(Child(pos: p + offset, scl: sNew, rot: r, opc: opcP[i], sh: shArr))
         }
@@ -845,9 +943,15 @@ final class MetalTrainer {
             memcpy(shP.advanced(by: 48*dst),  shP.advanced(by: 48*src),  48 * 4)
             memcpy(mShP.advanced(by: 48*dst), mShP.advanced(by: 48*src), 48 * 4)
             memcpy(vShP.advanced(by: 48*dst), vShP.advanced(by: 48*src), 48 * 4)
+            if texRes > 0 {
+                let strideB = texRes * texRes * 3 * 4
+                memcpy(texBuf.contents().advanced(by: dst * strideB),  texBuf.contents().advanced(by: src * strideB),  strideB)
+                memcpy(mTexBuf.contents().advanced(by: dst * strideB), mTexBuf.contents().advanced(by: src * strideB), strideB)
+                memcpy(vTexBuf.contents().advanced(by: dst * strideB), vTexBuf.contents().advanced(by: src * strideB), strideB)
+            }
         }
 
-        // Append children with fresh Adam moments
+        // Append children with fresh Adam moments (and zero initial texture residual)
         let baseIdx = keepIndices.count
         for (offset, c) in children.enumerated() {
             let dst = baseIdx + offset
@@ -857,10 +961,129 @@ final class MetalTrainer {
             opcP[dst] = c.opc
             for k in 0..<48 { shP[48*dst + k] = c.sh[k] }
         }
+        if texRes > 0 && !children.isEmpty {
+            let strideB = texRes * texRes * 3 * 4
+            memset(texBuf.contents().advanced(by: baseIdx * strideB), 0, children.count * strideB)
+        }
         zeroMoments(from: baseIdx, count: children.count)
         numSplats = baseIdx + children.count
         resetGrad2DStats()
         return (prunedCount, cloneIndices.count, splitIndices.count)
+    }
+
+    func initializeSurfelsFromViews(_ views: [LoadedView], flatRatio: Float) {
+        let rgbd = views.filter { !($0.meta.is_still ?? false) }
+        if rgbd.isEmpty { return }
+        let posP = posBuf.contents().assumingMemoryBound(to: Float.self)
+        let sclP = scaleBuf.contents().assumingMemoryBound(to: Float.self)
+        let rotP = rotBuf.contents().assumingMemoryBound(to: Float.self)
+        let logFlat = log(max(0.02 as Float, min(1.0 as Float, flatRatio)))
+
+        // Adaptive KNN tangent scale: preserves fine 4.5mm surfels on dense textured objects
+        // while keeping sparse large-room walls/ceilings watertight with zero black holes.
+        let minS = exp(sclP[0])
+        let maxS: Float = 0.045
+        let cell: Float = 0.06
+        let invCell: Float = 1.0 / cell
+        var grid: [SIMD3<Int32>: [Int]] = [:]
+        grid.reserveCapacity(numSplats)
+        for i in 0..<numSplats {
+            let key = SIMD3<Int32>(
+                Int32(floor(posP[3*i] * invCell)),
+                Int32(floor(posP[3*i+1] * invCell)),
+                Int32(floor(posP[3*i+2] * invCell))
+            )
+            grid[key, default: []].append(i)
+        }
+        var sumR: Double = 0
+        for i in 0..<numSplats {
+            let p = SIMD3<Float>(posP[3*i], posP[3*i+1], posP[3*i+2])
+            let gx = Int32(floor(p.x * invCell))
+            let gy = Int32(floor(p.y * invCell))
+            let gz = Int32(floor(p.z * invCell))
+            var d1: Float = 1e9, d2: Float = 1e9, d3: Float = 1e9
+            for dx in -1...1 {
+                for dy in -1...1 {
+                    for dz in -1...1 {
+                        guard let bucket = grid[SIMD3<Int32>(gx &+ Int32(dx), gy &+ Int32(dy), gz &+ Int32(dz))] else { continue }
+                        for j in bucket {
+                            if j == i { continue }
+                            let q = SIMD3<Float>(posP[3*j], posP[3*j+1], posP[3*j+2])
+                            let d2v = length_squared(p - q)
+                            if d2v < 1e-10 { continue }
+                            if d2v < d1 { d3 = d2; d2 = d1; d1 = d2v }
+                            else if d2v < d2 { d3 = d2; d2 = d2v }
+                            else if d2v < d3 { d3 = d2v }
+                        }
+                    }
+                }
+            }
+            let r: Float
+            if d3 < 1e8 {
+                r = min(maxS, max(minS, sqrt((d1 + d2 + d3) / 3.0) * 0.72))
+            } else if d1 < 1e8 {
+                r = min(maxS, max(minS, sqrt(d1) * 0.85))
+            } else {
+                r = maxS
+            }
+            let lr = log(r)
+            sclP[3*i + 0] = lr
+            sclP[3*i + 1] = lr
+            sclP[3*i + 2] = lr + logFlat
+            sumR += Double(r)
+        }
+
+        var alignedCount = 0
+        for i in 0..<numSplats {
+            let pW = SIMD3<Float>(posP[3*i], posP[3*i+1], posP[3*i+2])
+            var nSum = SIMD3<Float>(0, 0, 0)
+            var wSum: Float = 0
+            for v in rgbd {
+                let c4 = v.viewMat * SIMD4<Float>(pW.x, pW.y, pW.z, 1.0)
+                let z = -c4.z
+                if z <= 0.15 || z > 6.5 { continue }
+                let ux = Int(v.meta.fx * (c4.x / z) + v.meta.cx)
+                let uy = Int(v.meta.cy - v.meta.fy * (c4.y / z))
+                if ux < 0 || ux >= v.meta.w || uy < 0 || uy >= v.meta.h { continue }
+                let pidx = uy * v.meta.w + ux
+                let mask = v.maskBuf.contents().assumingMemoryBound(to: UInt8.self)[pidx]
+                if mask == 0 { continue }
+                let zGt = v.depthBuf.contents().assumingMemoryBound(to: Float.self)[pidx]
+                if !zGt.isFinite || abs(z - zGt) > 0.085 { continue }
+                let n4 = v.normalBuf.contents().assumingMemoryBound(to: SIMD4<Float>.self)[pidx]
+                let nCam = SIMD3<Float>(n4.x, n4.y, n4.z)
+                let nl = length(nCam)
+                if nl < 0.5 { continue }
+                // World normal = R_c2w * nCam = transpose(R_w2c) * nCam
+                let w0 = SIMD3<Float>(v.viewMat.columns.0.x, v.viewMat.columns.0.y, v.viewMat.columns.0.z)
+                let w1 = SIMD3<Float>(v.viewMat.columns.1.x, v.viewMat.columns.1.y, v.viewMat.columns.1.z)
+                let w2 = SIMD3<Float>(v.viewMat.columns.2.x, v.viewMat.columns.2.y, v.viewMat.columns.2.z)
+                let nW = SIMD3<Float>(dot(w0, nCam), dot(w1, nCam), dot(w2, nCam))
+                let wt: Float = (n4.w > 0.5 ? 2.0 : 0.5) / max(0.3 as Float, z)
+                nSum += normalize(nW) * wt
+                wSum += wt
+            }
+            if wSum > 0 && length(nSum) > 1e-4 {
+                let n = normalize(nSum)
+                // Minimal quaternion rotating local +Z=(0,0,1) -> n
+                var q: SIMD4<Float>
+                if n.z > -0.9999 {
+                    q = normalize(SIMD4<Float>(1.0 + n.z, -n.y, n.x, 0.0))
+                } else {
+                    q = SIMD4<Float>(0.0, 1.0, 0.0, 0.0)
+                }
+                rotP[4*i + 0] = q.x
+                rotP[4*i + 1] = q.y
+                rotP[4*i + 2] = q.z
+                rotP[4*i + 3] = q.w
+                // Flatten strictly along local Z (surface normal) so minAxis == 2 matches true surface!
+                sclP[3*i + 2] = sclP[3*i + 0] + logFlat
+                alignedCount += 1
+            } else {
+                sclP[3*i + 2] = sclP[3*i + 0] + logFlat
+            }
+        }
+        print(String(format: "Surfel init: aligned %d/%d splats to LiDAR surface normals (flatRatio=%.2f, meanR=%.1fmm)", alignedCount, numSplats, flatRatio, (sumR / Double(max(1, numSplats))) * 1000.0))
     }
 
     func resetOpacities(maxAlpha: Float = 0.15) {
@@ -873,9 +1096,27 @@ final class MetalTrainer {
         memset(vOpacBuf.contents(), 0, numSplats * 4)
     }
 
-    func exportPLY(_ path: String) throws {
+    func exportPLY(_ path: String, texPath: String = "") throws {
+        // Filter visible finite splats once so .ply, .splat, and optional .itex have 1-to-1 indices.
+        let posP = posBuf.contents().assumingMemoryBound(to: Float.self)
+        let sclP = scaleBuf.contents().assumingMemoryBound(to: Float.self)
+        let rotP = rotBuf.contents().assumingMemoryBound(to: Float.self)
+        let opcP = opacBuf.contents().assumingMemoryBound(to: Float.self)
+        let shP  = shBuf.contents().assumingMemoryBound(to: Float.self)
+
+        var kept: [Int] = []
+        kept.reserveCapacity(numSplats)
+        for i in 0..<numSplats {
+            let op = 1.0 / (1.0 + exp(-opcP[i]))
+            let x = posP[3*i], y = posP[3*i+1], z = posP[3*i+2]
+            if op >= (1.0 / 255.0) && x.isFinite && y.isFinite && z.isFinite {
+                kept.append(i)
+            }
+        }
+        let outN = kept.count
+
         // Standard 3DGS binary_little_endian PLY with SH3 (compatible with ply_to_splat.py --format irgs2)
-        var header = "ply\nformat binary_little_endian 1.0\nelement vertex \(numSplats)\n"
+        var header = "ply\nformat binary_little_endian 1.0\nelement vertex \(outN)\n"
         header += "property float x\nproperty float y\nproperty float z\n"
         header += "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
         for k in 0..<45 {
@@ -887,23 +1128,16 @@ final class MetalTrainer {
         header += "end_header\n"
 
         let rowFloats = 3 + 3 + 45 + 1 + 3 + 4 // 59 floats = 236 bytes
-        var body = [Float](repeating: 0, count: numSplats * rowFloats)
-        let posP = posBuf.contents().assumingMemoryBound(to: Float.self)
-        let sclP = scaleBuf.contents().assumingMemoryBound(to: Float.self)
-        let rotP = rotBuf.contents().assumingMemoryBound(to: Float.self)
-        let opcP = opacBuf.contents().assumingMemoryBound(to: Float.self)
-        let shP  = shBuf.contents().assumingMemoryBound(to: Float.self)
+        var body = [Float](repeating: 0, count: outN * rowFloats)
 
-        for i in 0..<numSplats {
-            let o = i * rowFloats
+        for (outIdx, i) in kept.enumerated() {
+            let o = outIdx * rowFloats
             body[o + 0] = posP[3*i + 0]
             body[o + 1] = posP[3*i + 1]
             body[o + 2] = posP[3*i + 2]
-            // DC
             body[o + 3] = shP[48*i + 0]
             body[o + 4] = shP[48*i + 1]
             body[o + 5] = shP[48*i + 2]
-            // Standard 3DGS PLY stores f_rest channel-major: c * 15 + k (for basis k=1..15)
             for c in 0..<3 {
                 for k in 0..<15 {
                     body[o + 6 + c * 15 + k] = shP[48*i + 3 * (k + 1) + c]
@@ -925,6 +1159,32 @@ final class MetalTrainer {
         var data = Data(header.utf8)
         body.withUnsafeBytes { data.append(contentsOf: $0) }
         try data.write(to: URL(fileURLWithPath: path))
+
+        // Export compact quantized IRGT v1 int8 per-splat texture archive if enabled
+        if texRes > 0 && !texPath.isEmpty {
+            let strideF = texRes * texRes * 3
+            let texP = texBuf.contents().assumingMemoryBound(to: Float.self)
+            var tData = Data()
+            tData.append(contentsOf: "IRGT".utf8)
+            var ver: UInt32 = 1
+            var cnt: UInt32 = UInt32(outN)
+            var res: UInt32 = UInt32(texRes)
+            withUnsafeBytes(of: &ver) { tData.append(contentsOf: $0) }
+            withUnsafeBytes(of: &cnt) { tData.append(contentsOf: $0) }
+            withUnsafeBytes(of: &res) { tData.append(contentsOf: $0) }
+            var qBytes = [Int8](repeating: 0, count: outN * strideF)
+            let invScale: Float = 127.0 / 0.75
+            for (outIdx, i) in kept.enumerated() {
+                let srcBase = i * strideF
+                let dstBase = outIdx * strideF
+                for k in 0..<strideF {
+                    let v = max(-0.75 as Float, min(0.75 as Float, texP[srcBase + k]))
+                    qBytes[dstBase + k] = Int8(clamping: Int(round(v * invScale)))
+                }
+            }
+            qBytes.withUnsafeBytes { tData.append(contentsOf: $0) }
+            try tData.write(to: URL(fileURLWithPath: texPath))
+        }
     }
 }
 
@@ -995,7 +1255,7 @@ func runGradCheck(shaderPath: String) throws {
             nP[p]  = SIMD4<Float>(nrm.x, nrm.y, nrm.z, 1.0)
         }
     }
-    let dummyMeta = ViewMeta(w: w, h: h, fx: 24.0, fy: 24.0, cx: 8.0, cy: 8.0, view_col_major: [], rgb_edge_file: "", depth_file: "", mask_file: "", normal_file: "")
+    let dummyMeta = ViewMeta(w: w, h: h, fx: 24.0, fy: 24.0, cx: 8.0, cy: 8.0, view_col_major: [], rgb_edge_file: "", depth_file: "", mask_file: "", normal_file: "", is_still: false)
     let view = LoadedView(meta: dummyMeta, viewMat: matrix_identity_float4x4, rgbEdgeBuf: rgbEdgeBuf, depthBuf: depthBuf, maskBuf: maskBuf, normalBuf: normalBuf)
 
     let u = CameraUniforms(
@@ -1003,7 +1263,8 @@ func runGradCheck(shaderPath: String) throws {
         width: UInt32(w), height: UInt32(h), tilesX: UInt32((w + 15) / 16), tilesY: UInt32((h + 15) / 16),
         numSplats: UInt32(n), shDegree: 3,
         depthLambda: 0.4, freeLambda: 0.5, normalLambda: 0.3, surfNormalLambda: 0.2,
-        ssimWeight: 0.25, scaleFlatLambda: 0.05, scaleMaxLambda: 0.1, scaleMaxThresh: 0.30, useEdgeWeight: 1
+        ssimWeight: 0.25, scaleFlatLambda: 0.05, scaleMaxLambda: 0.1, scaleMaxThresh: 0.30, useEdgeWeight: 1, normalEdgeMin: 0.0,
+        texRes: 0, texWeight: 0.0, tightLambda: 0.4, padTight: 0.0
     )
 
     let baseLoss = trainer.forwardAndBackward(view: view, uniforms: u, runBackward: true)
@@ -1063,6 +1324,48 @@ func runGradCheck(shaderPath: String) throws {
         exit(1)
     }
     print("GRADCHECK PASSED (\(checked)/\(checked))")
+
+    // Also verify E06 bilinear per-splat texture residual gradient to strict atol=1e-5, rtol=1e-4
+    let texTrainer = try MetalTrainer(shaderPath: shaderPath)
+    texTrainer.allocateSplats(capacity: n, texRes: 4)
+    texTrainer.numSplats = n
+    memcpy(texTrainer.posBuf.contents(), posP, n * 12)
+    memcpy(texTrainer.scaleBuf.contents(), sclP, n * 12)
+    memcpy(texTrainer.rotBuf.contents(), rotP, n * 16)
+    memcpy(texTrainer.opacBuf.contents(), opcP, n * 4)
+    memcpy(texTrainer.shBuf.contents(), shP, n * 48 * 4)
+    let texP = texTrainer.texBuf.contents().assumingMemoryBound(to: Float.self)
+    for k in 0..<(n * 16 * 3) {
+        texP[k] = 0.05 * (rng.nextFloat() * 2.0 - 1.0)
+    }
+    var uTex = u
+    uTex.texRes = 4
+    uTex.texWeight = 1.0
+    _ = texTrainer.forwardAndBackward(view: view, uniforms: uTex, runBackward: true)
+    let aTex = Array(UnsafeBufferPointer(start: texTrainer.gTexBuf.contents().assumingMemoryBound(to: Float.self), count: n * 48))
+    var tMaxAbs: Double = 0
+    var tFail = 0
+    let tIdx = [0, 1, 2, 15, 21, 22, 23, 30, 48, 69, 96, 117]
+    for idx in tIdx {
+        let orig = texP[idx]
+        texP[idx] = orig + eps
+        let lp = texTrainer.forwardAndBackward(view: view, uniforms: uTex, runBackward: false).totalLoss
+        texP[idx] = orig - eps
+        let lm = texTrainer.forwardAndBackward(view: view, uniforms: uTex, runBackward: false).totalLoss
+        texP[idx] = orig
+        let num = (lp - lm) / (2.0 * Double(eps))
+        let ana = Double(aTex[idx])
+        let absErr = abs(ana - num)
+        let tol = 1e-5 + 1e-4 * max(abs(ana), abs(num))
+        if absErr > tol { tFail += 1; print("  TEX MISMATCH [\(idx)]: ana=\(ana) num=\(num) abs=\(absErr)") }
+        tMaxAbs = max(tMaxAbs, absErr)
+    }
+    print("gradcheck tex     : checked=\(tIdx.count) max_abs=\(String(format: "%.3e", tMaxAbs)) fails=\(tFail)")
+    if tFail > 0 {
+        fputs("TEX GRADCHECK FAILED\n", stderr)
+        exit(1)
+    }
+    print("TEX GRADCHECK PASSED (\(tIdx.count)/\(tIdx.count))")
 }
 
 // ============================================================================
@@ -1098,31 +1401,53 @@ func runTrain(_ cfg: TrainConfig) throws {
         views.append(LoadedView(meta: m, viewMat: mat, rgbEdgeBuf: reBuf, depthBuf: dBuf, maskBuf: mkBuf, normalBuf: nBuf))
     }
 
-    try trainer.loadPointCloudPLY(dsDir.appendingPathComponent("points3d.ply").path, initScale: cfg.initScale, maxCap: cfg.maxSplats)
+    try trainer.loadPointCloudPLY(dsDir.appendingPathComponent("points3d.ply").path, initScale: cfg.initScale, maxCap: cfg.maxSplats, texRes: cfg.texRes)
+    if cfg.surfelInit {
+        trainer.initializeSurfelsFromViews(views, flatRatio: cfg.surfelFlatRatio)
+    }
     var rng = SplitMix64(state: cfg.seed)
-    var order: [Int] = []
-    var cursor = 0
+    let rgbdViews = views.filter { !($0.meta.is_still ?? false) }
+    let stillViews = views.filter { ($0.meta.is_still ?? false) }
+    let primaryViews = rgbdViews.isEmpty ? views : rgbdViews
 
-    func nextView() -> LoadedView {
+    var orderR: [Int] = [], cursorR = 0
+    var orderS: [Int] = [], cursorS = 0
+
+    func drawFrom(_ pool: [LoadedView], order: inout [Int], cursor: inout Int) -> LoadedView {
         if cursor >= order.count {
-            order = Array(0..<views.count)
+            order = Array(0..<pool.count)
             for i in stride(from: order.count - 1, through: 1, by: -1) {
                 let j = rng.nextInt(i + 1)
                 order.swapAt(i, j)
             }
             cursor = 0
         }
-        let v = views[order[cursor]]
+        let v = pool[order[cursor]]
         cursor += 1
         return v
+    }
+
+    func nextView(step: Int) -> LoadedView {
+        // Warm up full-room RGB-D geometry first so large walls/ceilings close completely before 4K crop baking.
+        let activeStillProb: Float
+        if cfg.texRes > 0 && cfg.texFreezeGeom && step < cfg.texStart {
+            activeStillProb = step > 120 ? min(cfg.stillProb, 0.15) : 0.0
+        } else {
+            activeStillProb = step > 120 ? cfg.stillProb : 0.0
+        }
+        if !stillViews.isEmpty && activeStillProb > 0 && rng.nextFloat() < activeStillProb {
+            return drawFrom(stillViews, order: &orderS, cursor: &cursorS)
+        }
+        return drawFrom(primaryViews, order: &orderR, cursor: &cursorR)
     }
 
     var lastRgbLoss: Float = 0
     var lastGeomLoss: Float = 0
 
     for step in 1...cfg.steps {
-        let view = nextView()
+        let view = nextView(step: step)
         let m = view.meta
+        let isStill = m.is_still ?? false
         // Progressive SH degree warmup (0 -> 1 -> 2 -> 3) for stability
         let activeSh: UInt32
         if cfg.shDegree == 0 { activeSh = 0 }
@@ -1133,21 +1458,36 @@ func runTrain(_ cfg: TrainConfig) throws {
 
         // Ramp normal/surfNormal gently after initial geometry stabilizes (step >= 100)
         let normRamp: Float = step >= 100 ? 1.0 : Float(step) / 100.0
+        let texActive: Float = (cfg.texRes > 0 && step >= cfg.texStart) ? min(1.0 as Float, Float(step - cfg.texStart + 1) / 100.0) : 0.0
+
+        // Optional Stage-1.5 LiDAR depth relaxation so high-texture surfaces snap to exact multi-view optical triangulation
+        let depthRamp: Float
+        if cfg.depthDecayStart > 0 && step >= cfg.depthDecayStart {
+            let span = max(1, cfg.texStart - cfg.depthDecayStart)
+            depthRamp = max(0.0 as Float, 1.0 - Float(step - cfg.depthDecayStart) / Float(span))
+        } else {
+            depthRamp = 1.0
+        }
 
         let u = CameraUniforms(
             view: view.viewMat, fx: m.fx, fy: m.fy, cx: m.cx, cy: m.cy,
             width: UInt32(m.w), height: UInt32(m.h),
             tilesX: UInt32((m.w + 15) / 16), tilesY: UInt32((m.h + 15) / 16),
             numSplats: UInt32(trainer.numSplats), shDegree: activeSh,
-            depthLambda: cfg.depthLambda,
-            freeLambda: cfg.freeLambda,
-            normalLambda: cfg.normalLambda * normRamp,
-            surfNormalLambda: cfg.surfNormalLambda * normRamp,
+            depthLambda: isStill ? 0.0 : cfg.depthLambda * depthRamp,
+            freeLambda: isStill ? 0.0 : cfg.freeLambda,
+            normalLambda: isStill ? 0.0 : cfg.normalLambda * normRamp,
+            surfNormalLambda: isStill ? 0.0 : cfg.surfNormalLambda * normRamp,
             ssimWeight: cfg.ssimWeight,
             scaleFlatLambda: cfg.scaleFlatLambda,
             scaleMaxLambda: cfg.scaleMaxLambda,
             scaleMaxThresh: cfg.scaleMaxThresh,
-            useEdgeWeight: cfg.useEdgeWeight
+            useEdgeWeight: cfg.useEdgeWeight,
+            normalEdgeMin: cfg.normalEdgeMin,
+            texRes: UInt32(cfg.texRes),
+            texWeight: texActive,
+            tightLambda: isStill ? 0.0 : cfg.tightLambda * depthRamp,
+            padTight: 0.0
         )
         let res = trainer.forwardAndBackward(view: view, uniforms: u, runBackward: true)
         lastRgbLoss = Float(res.rgbLoss)
@@ -1167,6 +1507,13 @@ func runTrain(_ cfg: TrainConfig) throws {
         if cfg.resetOpacStep > 0 && step == cfg.resetOpacStep && step < cfg.steps - 300 {
             trainer.resetOpacities(maxAlpha: 0.25)
         }
+        if cfg.exportEvery > 0 && step % cfg.exportEvery == 0 && step < cfg.steps {
+            let ckPly = cfg.outPly.replacingOccurrences(of: ".ply", with: "_step\(step).ply")
+            let ckTex = cfg.outTex.isEmpty ? "" : cfg.outTex.replacingOccurrences(of: ".itex", with: "_step\(step).itex")
+            try trainer.exportPLY(ckPly, texPath: ckTex)
+            print("checkpoint step \(step) exported -> \(ckPly)")
+            fflush(stdout)
+        }
     }
 
     // Final prune of invisible splats before export
@@ -1175,7 +1522,7 @@ func runTrain(_ cfg: TrainConfig) throws {
     for i in 0..<trainer.numSplats {
         if 1.0 / (1.0 + exp(-opcP[i])) >= 1.0 / 255.0 { validCount += 1 }
     }
-    try trainer.exportPLY(cfg.outPly)
+    try trainer.exportPLY(cfg.outPly, texPath: cfg.outTex)
     let elapsed = CFAbsoluteTimeGetCurrent() - t0
     var ru = rusage()
     getrusage(RUSAGE_SELF, &ru)
@@ -1209,6 +1556,7 @@ while i < args.count {
     case "--shader": cfg.shaderPath = args[i+1]; i += 2
     case "--dataset": cfg.datasetDir = args[i+1]; i += 2
     case "--out": cfg.outPly = args[i+1]; i += 2
+    case "--out-tex": cfg.outTex = args[i+1]; i += 2
     case "--stats": cfg.statsJson = args[i+1]; i += 2
     case "--steps": cfg.steps = Int(args[i+1])!; i += 2
     case "--seed": cfg.seed = UInt64(args[i+1])!; i += 2
@@ -1216,6 +1564,7 @@ while i < args.count {
     case "--max-splats": cfg.maxSplats = Int(args[i+1])!; i += 2
     case "--depth-lambda": cfg.depthLambda = Float(args[i+1])!; i += 2
     case "--free-lambda": cfg.freeLambda = Float(args[i+1])!; i += 2
+    case "--tight-lambda": cfg.tightLambda = Float(args[i+1])!; i += 2
     case "--normal-lambda": cfg.normalLambda = Float(args[i+1])!; i += 2
     case "--surf-normal-lambda": cfg.surfNormalLambda = Float(args[i+1])!; i += 2
     case "--ssim-weight": cfg.ssimWeight = Float(args[i+1])!; i += 2
@@ -1223,9 +1572,22 @@ while i < args.count {
     case "--scale-max-lambda": cfg.scaleMaxLambda = Float(args[i+1])!; i += 2
     case "--scale-max-thresh": cfg.scaleMaxThresh = Float(args[i+1])!; i += 2
     case "--use-edge-weight": cfg.useEdgeWeight = UInt32(args[i+1])!; i += 2
+    case "--normal-edge-min": cfg.normalEdgeMin = Float(args[i+1])!; i += 2
     case "--refine-stop": cfg.refineStop = Int(args[i+1])!; i += 2
     case "--reset-opac-step": cfg.resetOpacStep = Int(args[i+1])!; i += 2
     case "--grad-thresh": cfg.gradThresh = Float(args[i+1])!; i += 2
+    case "--split-scale-thresh": cfg.splitScaleThresh = Float(args[i+1])!; i += 2
+    case "--max-per-refine": cfg.maxPerRefine = Int(args[i+1])!; i += 2
+    case "--still-prob": cfg.stillProb = Float(args[i+1])!; i += 2
+    case "--tex-res": cfg.texRes = Int(args[i+1])!; i += 2
+    case "--tex-start": cfg.texStart = Int(args[i+1])!; i += 2
+    case "--lr-tex": cfg.lrTex = Float(args[i+1])!; i += 2
+    case "--tex-freeze-geom": cfg.texFreezeGeom = true; i += 1
+    case "--depth-decay-start": cfg.depthDecayStart = Int(args[i+1])!; i += 2
+    case "--init-scale": cfg.initScale = Float(args[i+1])!; i += 2
+    case "--surfel-init": cfg.surfelInit = true; i += 1
+    case "--surfel-flat-ratio": cfg.surfelFlatRatio = Float(args[i+1])!; i += 2
+    case "--export-every": cfg.exportEvery = Int(args[i+1])!; i += 2
     default:
         fputs("Unknown arg: \(a)\n", stderr)
         exit(2)
