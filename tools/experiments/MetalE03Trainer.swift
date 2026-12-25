@@ -1369,6 +1369,197 @@ func runGradCheck(shaderPath: String) throws {
 }
 
 // ============================================================================
+// E07 Cross-Platform Micro-Input FP32 Parity Dump
+// Verifies projection, color, depth, loss, gradients, and 1 Adam step update.
+// ============================================================================
+func runParityDump(shaderPath: String, outPath: String) throws {
+    let trainer = try MetalTrainer(shaderPath: shaderPath)
+    let n = 4
+    let texRes = 4
+    trainer.allocateSplats(capacity: n, texRes: texRes)
+    trainer.numSplats = n
+
+    let posP = trainer.posBuf.contents().assumingMemoryBound(to: Float.self)
+    let sclP = trainer.scaleBuf.contents().assumingMemoryBound(to: Float.self)
+    let rotP = trainer.rotBuf.contents().assumingMemoryBound(to: Float.self)
+    let opcP = trainer.opacBuf.contents().assumingMemoryBound(to: Float.self)
+    let shP  = trainer.shBuf.contents().assumingMemoryBound(to: Float.self)
+    let texP = trainer.texBuf.contents().assumingMemoryBound(to: Float.self)
+    memset(shP, 0, n * 48 * 4)
+
+    let initPos: [(Float, Float, Float)] = [
+        (-0.08,  0.04, -1.25),
+        ( 0.05, -0.03, -1.62),
+        ( 0.00,  0.01, -1.85),
+        (-0.03, -0.05, -0.95),
+    ]
+    let initScl: [(Float, Float, Float)] = [
+        (-0.9, -0.7, -1.3),
+        (-0.6, -1.0, -0.8),
+        (-0.5, -0.4, -1.1),
+        (-1.1, -0.8, -1.4),
+    ]
+    let initRot: [(Float, Float, Float, Float)] = [
+        (0.92, 0.21, -0.18, 0.27),
+        (0.85, -0.31, 0.25, -0.34),
+        (0.95, 0.12, 0.22, -0.19),
+        (0.88, -0.15, -0.33, 0.30),
+    ]
+    let initOpc: [Float] = [0.2, 0.5, 0.9, -0.5]
+    var rng = SplitMix64(state: 12345)
+    for i in 0..<n {
+        posP[3*i] = initPos[i].0; posP[3*i+1] = initPos[i].1; posP[3*i+2] = initPos[i].2
+        sclP[3*i] = initScl[i].0; sclP[3*i+1] = initScl[i].1; sclP[3*i+2] = initScl[i].2
+        rotP[4*i] = initRot[i].0; rotP[4*i+1] = initRot[i].1; rotP[4*i+2] = initRot[i].2; rotP[4*i+3] = initRot[i].3
+        opcP[i] = initOpc[i]
+        for k in 0..<48 {
+            shP[48*i + k] = (k < 3 ? 0.4 : 0.08) * (rng.nextFloat() * 2.0 - 1.0)
+        }
+    }
+    let texCount = n * texRes * texRes * 3
+    for k in 0..<texCount {
+        texP[k] = 0.05 * (rng.nextFloat() * 2.0 - 1.0)
+    }
+
+    let w = 16, h = 16
+    let rgbEdgeBuf = trainer.alloc(w * h * 16)
+    let depthBuf   = trainer.alloc(w * h * 4)
+    let maskBuf    = trainer.alloc(w * h)
+    let normalBuf  = trainer.alloc(w * h * 16)
+    let reP = rgbEdgeBuf.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+    let dP  = depthBuf.contents().assumingMemoryBound(to: Float.self)
+    let mP  = maskBuf.contents().assumingMemoryBound(to: UInt8.self)
+    let nP  = normalBuf.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+    for y in 0..<h {
+        for x in 0..<w {
+            let p = y * w + x
+            reP[p] = SIMD4<Float>(0.2 + 0.6 * Float(x) / Float(w), 0.3 + 0.5 * Float(y) / Float(h), 0.72, 0.75)
+            dP[p]  = 1.65 + 0.05 * Float(x - w / 2) / Float(w)
+            mP[p]  = 1
+            let nrm = normalize(SIMD3<Float>(0.15, -0.1, 0.98))
+            nP[p]  = SIMD4<Float>(nrm.x, nrm.y, nrm.z, 1.0)
+        }
+    }
+
+    let dummyMeta = ViewMeta(w: w, h: h, fx: 24.0, fy: 24.0, cx: 8.0, cy: 8.0, view_col_major: [], rgb_edge_file: "", depth_file: "", mask_file: "", normal_file: "", is_still: false)
+    let view = LoadedView(meta: dummyMeta, viewMat: matrix_identity_float4x4, rgbEdgeBuf: rgbEdgeBuf, depthBuf: depthBuf, maskBuf: maskBuf, normalBuf: normalBuf)
+
+    let u = CameraUniforms(
+        view: matrix_identity_float4x4, fx: 24.0, fy: 24.0, cx: 8.0, cy: 8.0,
+        width: UInt32(w), height: UInt32(h), tilesX: 1, tilesY: 1,
+        numSplats: UInt32(n), shDegree: 3,
+        depthLambda: 0.4, freeLambda: 0.5, normalLambda: 0.3, surfNormalLambda: 0.2,
+        ssimWeight: 0.25, scaleFlatLambda: 0.05, scaleMaxLambda: 0.1, scaleMaxThresh: 0.30,
+        useEdgeWeight: 1, normalEdgeMin: 0.0,
+        texRes: UInt32(texRes), texWeight: 1.0, tightLambda: 0.4, padTight: 0.0
+    )
+
+    func arr(_ ptr: UnsafePointer<Float>, _ count: Int) -> [Double] {
+        (0..<count).map { Double(ptr[$0]) }
+    }
+
+    let initSnap: [String: Any] = [
+        "pos": arr(posP, n * 3),
+        "scale": arr(sclP, n * 3),
+        "rot": arr(rotP, n * 4),
+        "opac": arr(opcP, n),
+        "sh": arr(shP, n * 48),
+        "tex": arr(texP, texCount),
+    ]
+
+    // Stage-1 geometry pass (texWeight=0): exact gradients for pos/scale/rot/opac/sh
+    var uStage1 = u
+    uStage1.texRes = 0
+    uStage1.texWeight = 0.0
+    let lossS1 = trainer.forwardAndBackward(view: view, uniforms: uStage1, runBackward: true)
+    let gradsS1: [String: Any] = [
+        "pos": arr(trainer.gPosBuf.contents().assumingMemoryBound(to: Float.self), n * 3),
+        "scale": arr(trainer.gScaleBuf.contents().assumingMemoryBound(to: Float.self), n * 3),
+        "rot": arr(trainer.gRotBuf.contents().assumingMemoryBound(to: Float.self), n * 4),
+        "opac": arr(trainer.gOpacBuf.contents().assumingMemoryBound(to: Float.self), n),
+        "sh": arr(trainer.gShBuf.contents().assumingMemoryBound(to: Float.self), n * 48),
+    ]
+
+    // Stage-2 textured surfel pass (texRes=4, texWeight=1): exact forward + tex/opac/sh_dc grads + 1 step
+    let lossRes = trainer.forwardAndBackward(view: view, uniforms: u, runBackward: true)
+
+    // Extract projected splats (kProjectedStride = 96B = 24 floats; first 16 floats are 4 float4s)
+    var projList: [[String: Any]] = []
+    let projRaw = trainer.projBuf.contents()
+    for i in 0..<n {
+        let base = projRaw.advanced(by: i * kProjectedStride)
+        let f = base.assumingMemoryBound(to: Float.self)
+        let ui = base.advanced(by: 80).assumingMemoryBound(to: UInt32.self)
+        projList.append([
+            "mean2d": [Double(f[0]), Double(f[1])],
+            "radius": Double(f[2]),
+            "zCam": Double(f[3]),
+            "conic": [Double(f[4]), Double(f[5]), Double(f[6])],
+            "opacity": Double(f[7]),
+            "color": [Double(f[8]), Double(f[9]), Double(f[10])],
+            "normalCam": [Double(f[12]), Double(f[13]), Double(f[14])],
+            "valid": Int(ui[2]),
+        ])
+    }
+
+    let outCA = arr(trainer.outColorAlpha.contents().assumingMemoryBound(to: Float.self), w * h * 4)
+    let outDF = arr(trainer.outDepthFree.contents().assumingMemoryBound(to: Float.self), w * h * 4)
+    let outNm = arr(trainer.outNormal.contents().assumingMemoryBound(to: Float.self), w * h * 4)
+
+    let gradsSnap: [String: Any] = [
+        "pos": arr(trainer.gPosBuf.contents().assumingMemoryBound(to: Float.self), n * 3),
+        "scale": arr(trainer.gScaleBuf.contents().assumingMemoryBound(to: Float.self), n * 3),
+        "rot": arr(trainer.gRotBuf.contents().assumingMemoryBound(to: Float.self), n * 4),
+        "opac": arr(trainer.gOpacBuf.contents().assumingMemoryBound(to: Float.self), n),
+        "sh": arr(trainer.gShBuf.contents().assumingMemoryBound(to: Float.self), n * 48),
+        "tex": arr(trainer.gTexBuf.contents().assumingMemoryBound(to: Float.self), texCount),
+    ]
+
+    // Execute 1 exact Adam + Sparse Tex Adam step
+    var stepCfg = TrainConfig()
+    stepCfg.steps = 100
+    stepCfg.texRes = texRes
+    stepCfg.texStart = 1
+    stepCfg.texFreezeGeom = false
+    stepCfg.lrTex = 0.02
+    trainer.stepAdam(step: 1, cfg: stepCfg)
+
+    let afterStep1: [String: Any] = [
+        "pos": arr(posP, n * 3),
+        "scale": arr(sclP, n * 3),
+        "rot": arr(rotP, n * 4),
+        "opac": arr(opcP, n),
+        "sh": arr(shP, n * 48),
+        "tex": arr(texP, texCount),
+    ]
+
+    let payload: [String: Any] = [
+        "w": w, "h": h, "n": n, "tex_res": texRes,
+        "init": initSnap,
+        "projection": projList,
+        "out_color_alpha": outCA,
+        "out_depth_free": outDF,
+        "out_normal": outNm,
+        "losses_stage1": [
+            "rgb": lossS1.rgbLoss,
+            "geom": lossS1.geomLoss,
+            "total": lossS1.totalLoss,
+        ],
+        "grads_stage1": gradsS1,
+        "losses": [
+            "rgb": lossRes.rgbLoss,
+            "geom": lossRes.geomLoss,
+            "total": lossRes.totalLoss,
+        ],
+        "grads": gradsSnap,
+        "after_step1": afterStep1,
+    ]
+    let jd = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
+    try jd.write(to: URL(fileURLWithPath: outPath))
+    print("PARITY DUMP WRITTEN -> \(outPath)")
+}
+
+// ============================================================================
 // Training entry point
 // ============================================================================
 func runTrain(_ cfg: TrainConfig) throws {
@@ -1597,6 +1788,8 @@ while i < args.count {
 do {
     if cfg.mode == "gradcheck" {
         try runGradCheck(shaderPath: cfg.shaderPath)
+    } else if cfg.mode == "parity" {
+        try runParityDump(shaderPath: cfg.shaderPath, outPath: cfg.outPly)
     } else {
         try runTrain(cfg)
     }

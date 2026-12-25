@@ -98,3 +98,22 @@ PYTHONPATH=. python -u tools/experiments/run_hd_texture.py "$E06_OUT" \
 - 上游参考 [LiteTex-GS](https://github.com/insightlab-CG-3DV/LiteTex-GS)（无许可证）与 [TextureSplat](https://github.com/maeyounes/TextureSplat)（非商用研究许可）均仅支持 CUDA，无法商用或直接运行于 Mac。本轮在 `tools/experiments/MetalE03Shaders.metal`、`MetalE03Trainer.swift` 与 `RenderDepthViews.swift` 中实现洁净室每面片 `16×16` 量化 `int8` 纹理残差（`IRGT` v1，射线与面片局部切平面 `±1.8σ` 求交双线性采样），并采用仅观测 texel 更新的 Sparse Tex Adam 与 Stage 2 几何冻结。
 - 联合训练 BA（`run_joint_training_ba`）仅对训练视频帧与安全训练 4K 静帧运行 PyCOLMAP 增量重建，以训练集 ARKit 相机中心做 Umeyama Sim3 米制对齐，再将重投影误差 `< 1.5 px` 且轨迹长度 ≥ 3 的光学三角化点与外部 LiDAR 背景点融合（规避塑料袋等近景物体 LiDAR `+37–47 mm` 深度偏深）；4K 静帧按自身 Sobel 梯度能量选取高细节 `960×720` 原像素裁块并做严格主点平移。
 - 全部模型均导出 `IRGS2`（纹理组另导出 `IRGT` v1），在未修改的留出 `1920×1440` 机位回读并输出原尺寸 ROI 裁图、整图、漂浮热图与深度误差热图；文字区域采用关闭语言纠错的非生成式 Apple Vision OCR（`tools/experiments/VisionOCR.swift`）计算编辑距离字符准确率。单元测试与 GPU 数值梯度/回环测试见 `AITest/Integration/test_hd_texture.py`（开启 `IROOM_RUN_GPU_TESTS=1` 运行）。
+
+## E07 组合留一、微样本核对与单文件 `IRGS v3` 移植
+
+1. **微样本跨平台 FP32 核对（规则 4）**：
+   ```sh
+   PYTHONPATH=. python tools/experiments/e07_parity.py
+   # Windows RTX 3070 侧同口径核对：
+   PYTHONPATH=. python tools/experiments/torch_e07_trainer.py --mode parity --device cuda --out parity_3070.json
+   PYTHONPATH=. python tools/experiments/e07_parity.py --dump parity_3070.json
+   ```
+   固定 4 面片 × 16×16 视口 × 4×4 纹理，逐阶段检查投影、前向渲染（RGB/深度/自由空间/法线）、Stage 1/2 损失、解析梯度与单步 Adam/Sparse Tex Adam 更新（`atol=1e-5, rtol=1e-4`）。
+
+2. **7 方案组合留一消融**：在 E06 命令基础上追加 `e07_no_lidar`（去 E03 LiDAR 深度/去漂浮/法向与法向扁平初始化）和 `e07_compact_sh0`（去 SH1..3，仅 SH0 + `16×16 int8` 纹理），3 场景 × 3 种子共 63 次训练。
+
+3. **单文件 `IRGS v3` 与连续路径漫游帧时/闪烁基准（规则 2/5）**：
+   ```sh
+   PYTHONPATH=. python tools/experiments/run_e07_roaming.py "$E06_OUT" "$E07_OUT/roaming" --frames 60
+   ```
+   将几何与 `int8` 纹理封装为单一 32B 对齐 `IRGS v3` 文件（32B 头含 `version=3`、`count`、`tex_res`、`flags`），用 `BenchRoaming.swift`（同款 16384 桶 CPU 深度排序 + Metal 着色器）在 `1320×2868` 跑 60 帧稳态帧时并在 `960×720` 30 帧路径上计算重投影非遮挡静态区亮度 MAE 闪烁残差。自动化测试见 `AITest/Integration/test_e07_portability.py`。
