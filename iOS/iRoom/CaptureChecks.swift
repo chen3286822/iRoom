@@ -24,7 +24,7 @@ enum CaptureChecks {
         guard bias.isFinite else { return "bias" }
         guard width > 0, height > 0, width <= 8192, height <= 8192,
               width * height <= 32_000_000, width * height > previewPixels else { return "pixels" }
-        guard resolution == CGSize(width: width, height: height) else { return "resolution" }
+        guard resolution.width == CGFloat(width), resolution.height == CGFloat(height) else { return "resolution" }
         return nil
     }
 

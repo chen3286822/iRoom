@@ -70,21 +70,6 @@ struct CoverageOverlay: View {
 struct SurfaceCoverage {
     private var grid = CoverageGrid()
 
-    // Local luma differences on the original sensor image. A sharp background
-    // cannot supply texture evidence for a different cell in the foreground.
-    private static func detail(_ luma: UnsafePointer<UInt8>, stride: Int, x: Int, y: Int) -> Bool {
-        var contrast = 0
-        for dy in Swift.stride(from: -6, through: 6, by: 2) {
-            for dx in Swift.stride(from: -6, through: 6, by: 2) {
-                let i = (y + dy) * stride + x + dx
-                let v = Int(luma[i])
-                contrast += abs(2 * v - Int(luma[i-1]) - Int(luma[i+1]))
-                contrast += abs(2 * v - Int(luma[i-stride]) - Int(luma[i+stride]))
-            }
-        }
-        return contrast >= 490
-    }
-
     mutating func render(frame: ARFrame, depth: DepthSample, savedWidth: Int?,
                          orientation: UIInterfaceOrientation, viewport: CGSize) -> CoverageMask? {
         guard viewport.width > 0, viewport.height > 0 else { return nil }
@@ -111,22 +96,10 @@ struct SurfaceCoverage {
                 let px = (2*x+1) * depth.width / (2*w)
                 let py = (2*y+1) * depth.height / (2*h)
                 let i = py * depth.width + px
-                let z = depth.meters[i]
-                var state = 0
-                if depth.confidence[i] == 2, z.isFinite, z >= 0.25, z <= 6.5 {
-                    let u = (Float(px) + 0.5) * Float(iw) / Float(depth.width)
-                    let v = (Float(py) + 0.5) * Float(ih) / Float(depth.height)
-                    let ray = SIMD4<Float>((u-k.columns.2.x)/k.columns.0.x,
-                                           (k.columns.2.y-v)/k.columns.1.y, -1, 0)
-                    let d = pose * ray
-                    let p = pose.columns.3 + d * z
-                    let eye = pose.columns.3
-                    let density = savedWidth.map { k.columns.0.x * Float($0) / Float(iw) / z }
-                    state = grid.sample(point: [p.x, p.y, p.z], eye: [eye.x, eye.y, eye.z],
-                                        savedDensity: density,
-                                        detail: u >= 8 && v >= 8 && u < Float(iw-8) && v < Float(ih-8)
-                                            && Self.detail(luma, stride: stride, x: Int(u), y: Int(v))).rawValue
-                }
+                let state = grid.observe(px: px, py: py, depthWidth: depth.width, depthHeight: depth.height,
+                                         z: depth.meters[i], confidence: depth.confidence[i],
+                                         k: k, pose: pose, savedWidth: savedWidth,
+                                         luma: luma, stride: stride, iw: iw, ih: ih).rawValue
                 rgba.append(contentsOf: colors[state])
                 if abs(2*x-w) < w/3 && abs(2*y-h) < h/3 { counts[state] += 1 }
             }
