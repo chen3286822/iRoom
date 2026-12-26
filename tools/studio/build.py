@@ -89,7 +89,23 @@ def main():
     cache = app / "cache"
     cache.mkdir(parents=True, exist_ok=True)
     windows = sys.platform == "win32"
-    assets = brush(cache) if windows else metal_trainer(repo, cache)
+    has_cuda_torch = False
+    if windows:
+        try:
+            import torch
+            has_cuda_torch = bool(torch.cuda.is_available() or getattr(torch.version, "cuda", None))
+        except Exception:
+            has_cuda_torch = False
+    assets = None
+    if not windows:
+        assets = metal_trainer(repo, cache)
+    else:
+        try:
+            assets = brush(cache)
+        except Exception:
+            if not has_cuda_torch:
+                raise
+            assets = None
     dist = app / "dist" / "0.3.0"
     output = dist / "iRoom Studio"
     build = app / "build"
@@ -116,16 +132,41 @@ def main():
         f"{repo / 'web'}:web",
         "--exclude-module",
         "playwright",
+        "--exclude-module",
+        "tkinter",
+        "--exclude-module",
+        "matplotlib",
+        "--exclude-module",
+        "pytest",
+        "--exclude-module",
+        "IPython",
     ]
     if windows:
-        cmd += ["--exclude-module", "pycolmap", "--exclude-module", "numpy"]
-        for file in assets.iterdir():
-            if file.name in ("brush_app", "brush_app.exe", "LICENSE", "README.md", "CHANGELOG.md"):
-                cmd += [
-                    "--add-binary" if file.name.startswith("brush_app") else "--add-data",
-                    f"{file}:brush-0.3.0",
-                ]
-        cmd += ["--add-data", f"{usb_libraries(cache)}:usb"]
+        if has_cuda_torch:
+            cmd += [
+                "--add-data", f"{repo / 'tools/experiments/CudaE07Shaders.cu'}:cuda-trainer",
+                "--hidden-import", "tools.experiments.torch_e07_trainer",
+                "--hidden-import", "tools.experiments.cuda_e07_backend",
+                "--hidden-import", "tools.splat.cuda_trainer",
+                "--hidden-import", "tools.splat.metal_trainer",
+                "--hidden-import", "tools.studio.mdns",
+                "--collect-binaries", "pycolmap",
+                "--collect-binaries", "numpy",
+            ]
+        else:
+            cmd += ["--exclude-module", "pycolmap", "--exclude-module", "numpy", "--hidden-import", "tools.studio.mdns"]
+        if assets is not None:
+            for file in assets.iterdir():
+                if file.name in ("brush_app", "brush_app.exe", "LICENSE", "README.md", "CHANGELOG.md"):
+                    cmd += [
+                        "--add-binary" if file.name.startswith("brush_app") else "--add-data",
+                        f"{file}:brush-0.3.0",
+                    ]
+        try:
+            cmd += ["--add-data", f"{usb_libraries(cache)}:usb"]
+        except Exception:
+            if not has_cuda_torch:
+                raise
     else:
         cmd += [
             "--add-binary", f"{assets / 'iroom_metal_trainer'}:metal-trainer",
@@ -172,7 +213,9 @@ def main():
         )
         from tools.studio.scan import pack
         pack(build / "sample.zip", output / "sample.iroomscan")
-        shutil.make_archive(str(dist / "iRoom-Studio-Windows-x64"), "zip", output.parent, output.name)
+        if "--zip" in sys.argv or not has_cuda_torch:
+            shutil.make_archive(str(dist / "iRoom-Studio-Windows-x64"), "zip", output.parent, output.name)
+        print(f"Windows iRoom Studio ready: {output / 'iRoom Studio.exe'}")
 
 
 if __name__ == "__main__":

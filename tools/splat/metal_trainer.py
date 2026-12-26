@@ -322,6 +322,126 @@ def _fit_sim3_umeyama(src_arr: np.ndarray, dst_arr: np.ndarray) -> tuple[np.ndar
     return R_sim, s_sim, t_sim
 
 
+def _match_sift_gpu_or_cpu(db_path: Path, td: Path, pycolmap, orig_poses_gl: dict | None = None, is_large_room: bool = False) -> bool:
+    """Exact FP32 CUDA SIFT bidirectional ratio+crosscheck matcher + COLMAP RANSAC verify_matches.
+
+    Drops 240-image large-room BA matching on Windows RTX 3070 from ~540s (CPU) to ~20s while
+    matching COLMAP's exact L2 distance (0.7), two-way Lowe ratio (0.8), and mutual cross-check.
+    For large rooms with ARKit poses, skips opposite-facing pairs (dot(fwd_i, fwd_j) <= -0.1) to
+    prevent repetitive-tile false matches and speed up RANSAC verification.
+    """
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            pycolmap.match_exhaustive(str(db_path))
+            return False
+    except Exception:
+        pycolmap.match_exhaustive(str(db_path))
+        return False
+
+    try:
+        device = torch.device("cuda:0")
+        img_ids: list[int] = []
+        img_names: list[str] = []
+        descs: list = []
+        with pycolmap.Database.open(str(db_path)) as db:
+            imgs = sorted(db.read_all_images(), key=lambda im: im.image_id)
+            for im in imgs:
+                d_u8 = db.read_descriptors(im.image_id)
+                if d_u8 is None or len(d_u8) < 2:
+                    continue
+                # COLMAP stores L2-normalized SIFT descriptors scaled by 512 as uint8.
+                d_t = torch.from_numpy(np.asarray(d_u8, dtype=np.float32)).to(device, non_blocking=True)
+                d_t = torch.nn.functional.normalize(d_t, p=2, dim=1)
+                img_ids.append(int(im.image_id))
+                img_names.append(im.name)
+                descs.append(d_t)
+
+        n = len(img_ids)
+        if n < 2:
+            pycolmap.match_exhaustive(str(db_path))
+            return False
+
+        # Precompute ARKit camera centers and forward (-Z) directions for pose-guided filtering
+        centers = None
+        fwds = None
+        if is_large_room and orig_poses_gl:
+            c_list, f_list = [], []
+            ok_poses = True
+            for name in img_names:
+                c2w = orig_poses_gl.get(name)
+                if c2w is None:
+                    ok_poses = False
+                    break
+                c_list.append(c2w[:3, 3])
+                fwd = -c2w[:3, 2]
+                fn = float(np.linalg.norm(fwd))
+                f_list.append(fwd / max(1e-8, fn))
+            if ok_poses:
+                centers = np.asarray(c_list, dtype=np.float64)
+                fwds = np.asarray(f_list, dtype=np.float64)
+
+        max_len = max(int(d.shape[0]) for d in descs)
+        arange_buf = torch.arange(max_len, device=device)
+        matched_pairs: list[tuple[int, int, str, str, np.ndarray]] = []
+        # COLMAP SiftMatchingOptions defaults: max_distance=0.7, max_ratio=0.8, cross_check=True
+        # On unit vectors, ||a-b||^2 = 2 - 2*(a.b), so d1 <= 0.7 <=> dot >= 0.755
+        # and d1 <= 0.8 * d2 <=> (1 - dot1) <= 0.64 * (1 - dot2).
+        min_cos = 1.0 - 0.5 * (0.7 * 0.7)
+        ratio_sq = 0.8 * 0.8
+        with torch.no_grad():
+            for i in range(n):
+                di = descs[i]
+                ni = int(di.shape[0])
+                ai = arange_buf[:ni]
+                for j in range(i + 1, n):
+                    if centers is not None:
+                        # Always allow nearby/co-facing cameras & loop closures (generous 4.5m & 95 deg Cone)
+                        if float(np.dot(fwds[i], fwds[j])) < -0.10 or float(np.linalg.norm(centers[i] - centers[j])) > 4.5:
+                            continue
+                    dj = descs[j]
+                    sim = di @ dj.T  # Exact FP32 GEMM (Ni, Nj)
+                    v12, idx12 = torch.topk(sim, k=2, dim=1)
+                    v21, idx21 = torch.topk(sim, k=2, dim=0)
+
+                    best_j = idx12[:, 0]
+                    mutual = idx21[0, best_j] == ai
+                    # Exact two-way Lowe ratio + max L2 distance check matching COLMAP SiftMatcher
+                    c12_1 = v12[:, 0]
+                    c12_2 = v12[:, 1]
+                    ok12 = (c12_1 >= min_cos) & ((1.0 - c12_1) <= ratio_sq * torch.clamp(1.0 - c12_2, min=1e-9))
+
+                    c21_1 = v21[0, best_j]
+                    c21_2 = v21[1, best_j]
+                    ok21 = (c21_1 >= min_cos) & ((1.0 - c21_1) <= ratio_sq * torch.clamp(1.0 - c21_2, min=1e-9))
+
+                    keep = mutual & ok12 & ok21
+                    cnt = int(keep.sum().item())
+                    if cnt >= 15:
+                        qi = ai[keep]
+                        qj = best_j[keep]
+                        m_np = torch.stack([qi, qj], dim=1).to(torch.int32).cpu().numpy().astype(np.uint32)
+                        matched_pairs.append((img_ids[i], img_ids[j], img_names[i], img_names[j], m_np))
+
+        del descs, arange_buf
+        torch.cuda.empty_cache()
+
+        pairs_path = td / "gpu_pairs.txt"
+        with pycolmap.Database.open(str(db_path)) as db:
+            for id1, id2, _, _, m_np in matched_pairs:
+                db.write_matches(id1, id2, m_np)
+        pairs_path.write_text(
+            "".join(f"{n1} {n2}\n" for _, _, n1, n2, _ in matched_pairs),
+            encoding="utf8",
+        )
+        if matched_pairs:
+            pycolmap.verify_matches(str(db_path), str(pairs_path))
+        return True
+    except Exception:
+        pycolmap.match_exhaustive(str(db_path))
+        return False
+
+
 def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int], still_indices: list[int], is_large_room: bool = False) -> tuple[dict, np.ndarray, np.ndarray, dict]:
     """Global Loop-Closure PyCOLMAP BA over dense video keyframes + 4K stills.
 
@@ -339,7 +459,8 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
 
     C_FLIP = np.diag([1.0, -1.0, -1.0])
     try:
-        with tempfile.TemporaryDirectory(prefix="iroom-jba-") as td_str:
+        from tools.splat.refine import _ascii_tempdir
+        with _ascii_tempdir(prefix="iroom-jba-") as td_str:
             td = Path(td_str)
             im_dir = td / "images"
             im_dir.mkdir()
@@ -393,7 +514,7 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
                     cam.params = np.array([fx, fy, cx, cy], dtype=np.float64)
                     db.update_camera(cam)
 
-            pycolmap.match_exhaustive(str(db_path))
+            _match_sift_gpu_or_cpu(db_path, td, pycolmap, orig_poses_gl=orig_poses_gl, is_large_room=is_large_room)
             pipe_opts = pycolmap.IncrementalPipelineOptions()
             pipe_opts.ba_refine_focal_length = False
             pipe_opts.ba_refine_principal_point = False

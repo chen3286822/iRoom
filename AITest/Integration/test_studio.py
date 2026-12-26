@@ -21,6 +21,7 @@ from tools.studio.core import (
     Source,
     bundled_brush,
     gpu_slot,
+    use_cuda_surfel,
 )
 from tools.studio.protocol import execute
 from tools.studio.scan import pack, unpack
@@ -227,11 +228,12 @@ class Studio(unittest.TestCase):
                 timer.start()
                 self.addCleanup(timer.cancel)
 
-        steps = 3000 if sys.platform == "darwin" else 30000
+        surfel = sys.platform == "darwin" or use_cuda_surfel()
+        steps = 3000 if surfel else 30000
         job = Job(Source(archive=self.scan), self.root, bundled_brush(), steps, notify)
         with self.assertRaises(Cancelled):
             job.run()
-        expected_log = "metal_trainer.log" if sys.platform == "darwin" else "brush.log"
+        expected_log = "metal_trainer.log" if sys.platform == "darwin" else ("cuda_trainer.log" if use_cuda_surfel() else "brush.log")
         self.assertTrue((job.folder / expected_log).exists())
         self.assertEqual(job.info["stage"], "cancelled")
         self.assertFalse(job.model.exists())
@@ -258,7 +260,7 @@ class Studio(unittest.TestCase):
         source = Source.selected(client, client.state(), "study")
         job = Job(source, self.root, bundled_brush(), 100)
         job.run()
-        self.assertEqual(job.info["mode"], "irgs3" if sys.platform == "darwin" else "irgs2")
+        self.assertEqual(job.info["mode"], "irgs3" if (sys.platform == "darwin" or use_cuda_surfel()) else "irgs2")
         self.assertNotIn(server.code, (job.folder / "job.json").read_text())
         self.assertIsNone(client.state()["rooms"][0].get("splat"))
         reopened = Job.reopen(job.folder, source)

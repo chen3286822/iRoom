@@ -132,7 +132,7 @@
        <TextBlock x:Name="PairHint" Style="{StaticResource Note}"/>
        <TextBox x:Name="PairInfo" IsReadOnly="True" FontSize="17" FontWeight="SemiBold" TextAlignment="Center" Background="#F1F8F6" Padding="14" BorderThickness="0" Margin="0,14" TextWrapping="Wrap"/>
        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-        <Button Content="刷新房间" Click="Reload"/><Button x:Name="Disconnect" Click="Logout"/>
+        <Button Content="刷新房间" Click="Reload"/><Button x:Name="ResetCodeBtn" Content="换新码" Click="ResetCode" Visibility="Collapsed"/><Button x:Name="Disconnect" Click="Logout"/>
        </StackPanel>
        <StackPanel x:Name="RoomList" Margin="0,12"/>
       </StackPanel>
@@ -149,13 +149,14 @@
          <StackPanel x:Name="Options" Visibility="Collapsed">
           <ListBox x:Name="Quality" BorderThickness="0" Background="Transparent" SelectedIndex="3" Margin="0,10,0,0">
            <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="Padding" Value="10,5"/></Style></ListBox.ItemContainerStyle>
-           <ListBoxItem Tag="100">快速体验</ListBoxItem><ListBoxItem Tag="5000">快速预览</ListBoxItem><ListBoxItem Tag="15000">标准</ListBoxItem>
-           <ListBoxItem Tag="30000">高清（推荐）</ListBoxItem><ListBoxItem Tag="60000">超清</ListBoxItem>
+           <ListBoxItem Tag="100">快速体验</ListBoxItem><ListBoxItem Tag="600">快速预览</ListBoxItem><ListBoxItem Tag="1000">标准</ListBoxItem>
+           <ListBoxItem Tag="1500">高清（推荐）</ListBoxItem><ListBoxItem Tag="3000">超清</ListBoxItem>
           </ListBox>
           <TextBlock x:Name="Specs" Style="{StaticResource Note}" FontSize="12"/>
          </StackPanel>
         </StackPanel>
        </Border>
+       <CheckBox x:Name="AutoPublishBox" Content="重建完成后自动推送回手机" IsChecked="True" HorizontalAlignment="Center" Margin="0,14,0,0" Foreground="#324B52" Visibility="Collapsed"/>
       </StackPanel>
       <StackPanel x:Name="Working">
        <TextBlock x:Name="Stage" Style="{StaticResource Title}"/>
@@ -173,6 +174,7 @@
        <TextBlock x:Name="Hint" Style="{StaticResource Note}" FontSize="12"/>
        <Button Style="{StaticResource Primary}" Click="Walk" Content="进入漫游"/>
        <Button x:Name="Publish" HorizontalAlignment="Center" Content="发布到房间" Click="Confirm"/>
+       <Button x:Name="PushLocalBtn" HorizontalAlignment="Center" Content="推送到手机房间…" Click="PushLocal" Visibility="Collapsed"/>
        <Button x:Name="Output" HorizontalAlignment="Center" Content="查看本机文件" Click="Open"/>
        <Button HorizontalAlignment="Center" Content="返回" Click="Back"/>
       </StackPanel>

@@ -25,11 +25,34 @@
 |M1 同帧采集与彩色引导|通过采集协议中的跨端测试及真机检查|**具备算法实验条件，产品验收待补**。Xcode 构建、iPhone 采集和原生 Mac 回读通过，白纸遮挡、旋转目测和取消清理通过。误绿率、像素偏移、连续两间、异常中断和十分钟未验收|
 |M2 传感器与静态高清|实测高分辨率静态帧与 RoomPlan 并行、IMU 时钟校准、独立内参及运动读出参数|**具备算法实验条件，产品验收待补**。五包 1039 帧 RGB-D 和 103 张静态图的 IMU 窗口全部完整，硬件对时、静态内参精度、读出和持续稳定性未验收|
 |M3 数据集与评测|全新采集、固定机位、留出集、连续路径、局部裁图与自动报告|五包开发划分、固定评测视角、局部裁图和自动报告已跑通。无独立留出集|
-|M4 复现和可移植性|原版与基准消融、数值对齐、Mac 和 3070 实测|Mac 侧 E00/E01/E02/E03/E06/E07（63 次组合留一、28 项 FP32 微样本核对、单文件 `IRGS v3` 漫游帧时与闪烁）及 **iPhone 17 Pro Max 真机 `IRGS v3` 实测（74–97 fps 端到端 / 106–134 fps GPU、与 Mac 零像素差）**已完成；桌面 RTX 3070 实测与独立留出集待补|
-|M5 选型|提交决策记录，写明失败候选、证据、许可和代价|**已完成（用户 2026-12-25 明确授权搁置 Windows RTX 3070 实测并解锁 M6）**。决策记录见 [decisions.md](decisions.md)：macOS 正式选定自研洁净室 Metal 纹理面片内核 + 单文件 `IRGS v3 SH3`|
-|M6 产品集成|单流程、本地离线、导出和 iPhone 漫游回归全部通过|**macOS + iPhone 主路径集成与端到端回归通过**（`SplatView.swift` / `server` / `worker` / `web/splat.js` / `Studio` 全部打通单文件 `IRGS v3`，保持 v0/v1/v2 向后兼容、零实验开关；真实扫描 `high.iroomscan` 端到端 193s 重建发布后 Vision OCR 达 `100.0%`；Windows 3070 搁置未改）|
+|M4 复现和可移植性|原版与基准消融、数值对齐、Mac 和 3070 实测|Mac 侧 E00/E01/E02/E03/E06/E07 及 **iPhone 17 Pro Max 真机 `IRGS v3` 实测**已完成；**Windows RTX 3070 Ti（8 GiB VRAM）NVRTC CUDA 内核已完成 28/28 FP32 核对、70/70 梯度检验、合成 3 种子/满载压测，并在同一份真实 600 帧 + 85 张 4K 静帧厨房扫描上跑通全流程闭环 BA + 4,800 步训练（导出 `IRGS v3 SH3` `82.66 MiB` / `96,735` 面片，与 Mac `96,733` 面片基本一致，8 视角导出回读 PSNR 均值 `27.87 dB`，峰值显存 `1.75 GiB`）**；独立留出房采集与 LPIPS/OCR 验收待补|
+|M5 选型|提交决策记录，写明失败候选、证据、许可和代价|**已完成**。决策记录见 [decisions.md](decisions.md)：正式选定自研洁净室纹理面片内核（macOS Metal + Windows CUDA NVRTC 同口径实现）+ 单文件 `IRGS v3 SH3`|
+|M6 产品集成|单流程、本地离线、导出和 iPhone 漫游回归全部通过|**macOS + iPhone 主路径及 Windows RTX 3070 CUDA 真实房间重建主路径已跑通**（`Studio` / `core.py` / `protocol.py` / `windows/CloudView.cs` / `windows/MainWindow.xaml.cs` 均已打通 `IRSCAN v2` 与单文件 `IRGS v3 SH3`，无 CUDA GPU 时自动退回 Brush 兼容路径；Windows 便携包打包与真实房间 iPhone 跨端回读待后续补测）|
 
 跨会话先检查 git 状态和本表，按未通过的最早里程碑推进。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。失败结果也保留。不能用合成样本或截图代替真机通过。
+
+## 2026-12-26 · Windows RTX 3070 Ti（8 GiB VRAM）CUDA 纹理面片内核与 Studio 主路径跑通
+
+- **环境与硬件**：Windows 10/11 x64、**NVIDIA GeForce RTX 3070 Ti（8,192 MiB VRAM，SM 8.6，驱动 `620.02`）**、独立虚拟环境 `.venv`（Python `3.10.6`、`torch 2.6.0+cu124`、`numpy 2.2.6`、`pillow 12.3.0`、`pycolmap 3.13.0`、`playwright 1.66.1`、`.NET SDK 9.0.321`）。
+- **代码完成（零 MSVC / 零 CUDA Toolkit 依赖，洁净室 1:1 移植）**：
+  - [CudaE07Shaders.cu](../../tools/experiments/CudaE07Shaders.cu) + [cuda_e07_backend.py](../../tools/experiments/cuda_e07_backend.py) + [torch_e07_trainer.py](../../tools/experiments/torch_e07_trainer.py)：将 `MetalE03Shaders.metal` 的全部 12 个计算核与 `MetalE03Trainer.swift` 训练管线洁净室移植至 CUDA，运行时通过 PyTorch 自带 `nvrtc64_*.dll` + 驱动 `nvcuda.dll` 编译至 PTX（`compute_86`）并在 PyTorch CUDA Stream 上原生执行，利用 GPU CUB `torch.sort` 排序与单视角流式上载确保大房间稳定运行在 8 GiB 显存内。
+  - [cuda_trainer.py](../../tools/splat/cuda_trainer.py)、[core.py](../../tools/studio/core.py)、[protocol.py](../../tools/studio/protocol.py)：复用 `metal_trainer.py` 的全量闭环 PyCOLMAP BA、光电点云融合与 4K 静帧切片逻辑；Windows 检测到 CUDA GPU 时自动走 `cuda_surfel` 输出单文件 `IRGS v3 SH3`（默认 1,500 步，无实验开关；无 CUDA 时自动回退 Brush 0.3.0）。
+  - Windows 兼容性与提速优化：[refine.py](../../tools/splat/refine.py) 与 [metal_trainer.py](../../tools/splat/metal_trainer.py) 解决 Windows 中文用户名路径导致 `pycolmap` C++ ANSI `ExistsDir` 失败的问题（自动优先使用 ASCII 临时目录），并新增 **FP32 双向比值+互检 GPU SIFT 匹配器**（`_match_sift_gpu_or_cpu` + `pycolmap.verify_matches`，大房间结合 ARKit 朝向过滤规避重复瓷砖误匹配）；[mdns.py](../../tools/studio/mdns.py) 实现零依赖 RFC 6762/6763 mDNS 广播 `_iroom._tcp.local.`；[MainWindow.xaml.cs](../../tools/studio/windows/MainWindow.xaml.cs)、[MainWindow.xaml](../../tools/studio/windows/MainWindow.xaml)、[CloudView.cs](../../tools/studio/windows/CloudView.cs) 与 [build.py](../../tools/studio/build.py) 对齐 Mac 体验（启动自动开启局域网共享与自动发现、固定 6 位配对码+换新码、3 秒自动轮询房间、自动推送回手机、本地结果推送手机、`IRSCAN v2` 校验、`IRGS v3` 点云预览、打包独立可双击 `iRoom Studio.exe`）。
+- **实测证据（编译通过 / 数值核对 / 合成回归 / 显存压测 / 独立安装包冒烟）**：
+  - **E07 FP32 微样本核对（`e07_parity.py`，`atol=1e-5, rtol=1e-4`）**：PyTorch CUDA 与 NVRTC CUDA 内核均 **28/28 项全部通过**（投影误差 `≤ 1.19e-7`、前向渲染 3,072 浮点 `≤ 3.58e-7`、损失 `≤ 1.28e-8`、单步 Adam / Sparse Tex Adam `≤ 2.38e-7`）。
+  - **70 项解析梯度有限差分检验（`torch_e07_trainer.py --mode gradcheck --device cuda`）**：58 项几何梯度（`pos/scale/rot/opac/sh`，`max_abs ≤ 6.03e-6`）+ 12 项纹理梯度（`tex`，`max_abs = 5.56e-7`）**70/70 全部通过**。
+  - **全量集成测试**：开启 `IROOM_RUN_GPU_TESTS=1`、`IROOM_GPU_TEST=1` 与 Edge WebGL2，`AITest/Integration` **67 项全部通过（61 ok，6 项 macOS 专属 Metal/Swift 跳过）**，涵盖 CUDA 核对与梯度检查、mDNS `_iroom._tcp.local.` 报文校验、Studio CUDA 训练→`IRGS v3` 打包→重开→发布→回读 SHA-256、训练中途取消清理、PyCOLMAP 束调整以及 Edge WebGL2 渲染 `IRGS v3`。
+  - **独立可双击 `iRoom Studio.exe` 打包与全链路冒烟**：`python -m tools.studio.build` 构建至 `artifacts/studio/dist/0.3.0/iRoom Studio/iRoom Studio.exe`（0 警告 0 错误）；打包内 `StudioCore.exe` 实测返回 `stage="sharing", bonjour=true, port=8765`；`"iRoom Studio.exe" --check-ui` 退出码 `0`；`"iRoom Studio.exe" --smoke sample.iroomscan` 退出码 `0`（100 步 CUDA `IRGS v3` 训练 `4.48 s` + `CloudView` 点云预览 `result.png` + WebView2 WebGL2 漫游及移动/复位 `walk.png` 全部通过）。
+  - **3 种子基准与 8 GiB 显存满载压测（合成样本）**：
+    - 合成客厅（`studio_sample --room`）3 种子（42/43/44）× 1,500 步：单次训练 **`20.32–20.76 s`**（端到端 `24.30–24.49 s`），输出 `IRGS v3 SH3` **`86.32–86.38 MiB`（101K 面片）**，峰值显存 **`1,706.4 MiB`**，零 OOM / 零 NaN。
+    - 100 视角 `1280×960` 满载压测（`max_splats=135,000`、`16×16` 纹理、1,500 步，CPU RAM 流式上载）：耗时 **`122.30 s`**，峰值显存仅 **`2,125.9 MiB` / 8,192 MiB**（保留 ~6 GiB 显存余量），收敛至 `rgb=0.0007, geom=0.0017`，成功导出校验 `IRGS v3 SH3`（`34.25 MiB`）。
+  - **真实 600 帧厨房扫描端到端实测（与 Mac M3 Pro 同一份私有扫描包，未入库）**：
+    - `check_capture` 只读校验通过：600 帧 `1920×1440` RGB-D + 85 张 `4032×3024` 4K 静帧，IMU 双路 `100.5 Hz`（`max_gap_ms = 9.95`，0 断采）。
+    - **BA 提速实测**：引入 FP32 双向 GPU SIFT 匹配后，240 图（200 视频 + 40 张 4K）闭环 BA 从约 `600 s` 压缩至 **`134.03 s`（提速 4.5×）**，注册 `193/240` 图（159 视频帧 + 34 张 4K）、平均重投影误差 **`1.137 px`**、消除 `19.8 mm` 漂移、三角化 `8,104` 光学 3D 点；叠加 **4,800 步 RTX 3070 Ti GPU 训练 `176.56 s`（2.94 min，较 M3 Pro 快 2× 以上）**，整屋 600 帧端到端总耗时降至 **约 `5.8 min`**（快于 MacBook M3 Pro 的 `8.2 min`）。
+    - 峰值 GPU 显存仅 **`1,792.4 MiB`（1.75 GiB / 8 GiB VRAM）**，峰值进程内存 **`7,435.3 MiB`（7.26 GiB）**；输出单文件 `IRGS v3 SH3` **`82.66 MiB`（`96,735` 面片）**，与 Mac M3 Pro（`82.66 MiB` / `96,733` 面片）几乎一致。
+    - 导出后量化 `IRGS v3`（fp16 几何/SH3 + int8 `16×16` 纹理）在 8 个均匀分布视角回读实测：PSNR 均值 **`27.87 dB`**（中位 `27.14 dB`，范围 `25.95–31.63 dB`，首尾回访视角分别为 `25.95 / 26.67 dB`），RTX 3070 Ti `1280×960` 渲染中位帧时 **`3.85 ms`（`259.4 fps`）**。已目视核查私有首/中/尾对比图（水槽、黄瓶、燃气报警器、热水器面板 `44` 读数与贴纸），无重影拖影与漂浮点。
+- **未验证项与下一步**：
+  - 本机为 Windows，**未验证 Xcode、iOS/macOS Swift 构建与 iPhone 真机局域网配对/漫游**（局域网 mDNS 广播在 Windows 侧已单测与实机绑定 `5353` 端口验证，真机首次连接时若弹出 Windows Defender 防火墙需允许专用网络访问）；上述 8 视角 PSNR 为训练集内回读，独立留出房 LPIPS 验收待后续补齐。
 
 ## 2026-12-26 · 600 帧全屋多圈扫描闭环 BA + 4K 静帧修复（v3）
 

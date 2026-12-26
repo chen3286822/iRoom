@@ -9,7 +9,17 @@ import zipfile
 from urllib.error import HTTPError, URLError
 from pathlib import Path
 
-from tools.studio.core import Cancelled, Client, Job, LocalServer, Source, bundled_brush, data_dir, persistent_pair_code
+from tools.studio.core import (
+    Cancelled,
+    Client,
+    Job,
+    LocalServer,
+    Source,
+    bundled_brush,
+    data_dir,
+    default_training_steps,
+    persistent_pair_code,
+)
 
 
 def execute(request, emit, watch=False):
@@ -24,28 +34,35 @@ def execute(request, emit, watch=False):
                 emit({"stage": "imported", "path": str(path)})
         return
     if action == "share" and watch:
+        from tools.studio.mdns import MdnsAdvertiser, lan_ipv4_addresses
+
         home = data_dir() / "home"
         code = persistent_pair_code(home, reset=request.get("reset_code") is True)
         try:
             server = LocalServer(home, share=True, port=8765, code=code)
         except OSError:
             server = LocalServer(home, share=True, port=0, code=code)
+        ips = lan_ipv4_addresses()
+        mdns = None
+        bonjour_ok = False
+        if sys.platform != "darwin":
+            mdns = MdnsAdvertiser(socket.gethostname(), server.http.server_port, ips)
+            bonjour_ok = mdns.start()
         try:
-            ips = [
-                ip
-                for ip in socket.gethostbyname_ex(socket.gethostname())[2]
-                if not ip.startswith(("127.", "169.254."))
-            ]
             emit(
                 {
                     "stage": "sharing",
                     "code": server.code,
                     "port": server.http.server_port,
                     "addresses": [f"http://{ip}:{server.http.server_port}" for ip in ips],
+                    "bonjour": bonjour_ok,
+                    "hostname": socket.gethostname(),
                 }
             )
             sys.stdin.buffer.readline()
         finally:
+            if mdns is not None:
+                mdns.stop()
             server.close()
         return
     client = None
@@ -79,7 +96,7 @@ def execute(request, emit, watch=False):
     else:
         source = Source(archive=Path(request["archive"]))
     if action == "train":
-        default_steps = 1500 if sys.platform == "darwin" else 30000
+        default_steps = default_training_steps()
         job = Job(source, data_dir() / "runs", bundled_brush(), request.get("steps", default_steps), emit)
         emit({"stage": "folder", "path": str(job.folder)})
         if watch:
@@ -106,6 +123,12 @@ def execute(request, emit, watch=False):
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--cuda-train":
+        from tools.experiments.torch_e07_trainer import main as cuda_main
+        sys.argv = [sys.argv[0]] + sys.argv[2:]
+        cuda_main()
+        return
+
     def emit(event):
         print(json.dumps(event), flush=True)
 

@@ -16,7 +16,7 @@ from AITest.Integration.test_splat_quality import fixture
 from AITest.Integration.test_workflow import sample
 from tools.splat.ply_to_splat import pack_irgs_v3, validate_irgs_v3
 from tools.splat.worker import publish_model, target, validate_model
-from tools.studio.core import Cancelled, Job, LocalServer, Source, persistent_pair_code
+from tools.studio.core import Cancelled, Job, LocalServer, Source, persistent_pair_code, use_cuda_surfel
 from tools.studio.protocol import execute
 from tools.studio.scan import pack
 
@@ -149,8 +149,9 @@ class M6IntegrationTests(unittest.TestCase):
             browser.close()
 
     @unittest.skipUnless(
-        sys.platform == "darwin" and (os.getenv("IROOM_RUN_GPU_TESTS") or os.getenv("IROOM_GPU_TEST")),
-        "Opt-in macOS Metal GPU test",
+        (sys.platform == "darwin" or use_cuda_surfel())
+        and (os.getenv("IROOM_RUN_GPU_TESTS") or os.getenv("IROOM_GPU_TEST")),
+        "Opt-in Metal/CUDA GPU test",
     )
     def test_m6_studio_offline_train_reopen_publish_irgs3(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,8 +170,9 @@ class M6IntegrationTests(unittest.TestCase):
             job = Job(source, root / "runs", steps=100, notify=events.append)
             job.run()
 
+            expected_engine = "metal_surfel" if sys.platform == "darwin" else "cuda_surfel"
             self.assertEqual(job.info["mode"], "irgs3")
-            self.assertEqual(job.info["engine"], "metal_surfel")
+            self.assertEqual(job.info["engine"], expected_engine)
             self.assertEqual(job.info["tex_res"], 16)
             self.assertGreater(job.info["count"], 0)
             self.assertNotIn(server.code, (job.folder / "job.json").read_text(encoding="utf8"))
@@ -190,8 +192,9 @@ class M6IntegrationTests(unittest.TestCase):
                 Job.reopen(job.folder, source)
 
     @unittest.skipUnless(
-        sys.platform == "darwin" and (os.getenv("IROOM_RUN_GPU_TESTS") or os.getenv("IROOM_GPU_TEST")),
-        "Opt-in macOS Metal GPU test",
+        (sys.platform == "darwin" or use_cuda_surfel())
+        and (os.getenv("IROOM_RUN_GPU_TESTS") or os.getenv("IROOM_GPU_TEST")),
+        "Opt-in Metal/CUDA GPU test",
     )
     def test_m6_studio_cancel_mid_metal_training(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -214,7 +217,8 @@ class M6IntegrationTests(unittest.TestCase):
             job = Job(Source(archive=scan), root / "runs", steps=3000, notify=notify)
             with self.assertRaises(Cancelled):
                 job.run()
-            self.assertTrue((job.folder / "metal_trainer.log").exists())
+            expected_log = "metal_trainer.log" if sys.platform == "darwin" else "cuda_trainer.log"
+            self.assertTrue((job.folder / expected_log).exists())
             self.assertEqual(job.info["stage"], "cancelled")
             self.assertFalse(job.model.exists())
 
@@ -244,6 +248,31 @@ class M6IntegrationTests(unittest.TestCase):
         self.assertAlmostEqual(s2, s_true, places=5)
         self.assertLess(float(np.max(np.abs(R2 - R_true))), 1e-5)
         self.assertLess(float(np.linalg.norm(t2 - t_true)), 1e-5)
+
+    def test_mdns_iroom_service_packet_and_question_matching(self):
+        import struct
+        from tools.studio.mdns import (
+            SERVICE_TYPE,
+            TYPE_PTR,
+            build_response_packet,
+            _encode_name,
+            parse_questions,
+        )
+
+        pkt = build_response_packet("MyPC", "MyPC.local.", 8765, ["192.168.1.50"], ttl=120)
+        _, flags, qd, an, ns, ar = struct.unpack("!HHHHHH", pkt[:12])
+        self.assertEqual(flags, 0x8400)
+        self.assertEqual(qd, 0)
+        self.assertEqual(an, 4)  # PTR + SRV + TXT + A
+        self.assertIn(b"_iroom", pkt)
+        self.assertIn(b"MyPC", pkt)
+        self.assertIn(struct.pack("!H", 8765), pkt)
+        self.assertIn(bytes([192, 168, 1, 50]), pkt)
+
+        # Build a standard PTR query for _iroom._tcp.local. and verify parser decodes it
+        query = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + _encode_name(SERVICE_TYPE) + struct.pack("!HH", TYPE_PTR, 1)
+        qs = parse_questions(query)
+        self.assertEqual(qs, [(SERVICE_TYPE, TYPE_PTR)])
 
 
 if __name__ == "__main__":

@@ -15,9 +15,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools.studio.scan import unpack
+from tools.splat.cuda_trainer import cuda_surfel_available
 from tools.splat.ply_to_splat import convert_ply_to_splat, pack_irgs_v3
 from tools.splat.prepare_from_zip import check_training_input, convert_zip
 from tools.splat.worker import Client, publish_model, target, validate_model
+
+
+def use_cuda_surfel():
+    return sys.platform != "darwin" and cuda_surfel_available()
+
+
+def default_training_steps():
+    if sys.platform == "darwin" or use_cuda_surfel():
+        return 1500
+    return 30000
 
 
 def data_dir():
@@ -147,7 +158,7 @@ class Cancelled(Exception):
 class Job:
     def __init__(self, source, root, brush=None, steps=None, notify=lambda event: None):
         if steps is None:
-            steps = 1500 if sys.platform == "darwin" else 30000
+            steps = default_training_steps()
         if not 100 <= steps <= 100000:
             raise ValueError("训练步数应在 100 到 100000 之间")
         self.source = source
@@ -223,7 +234,7 @@ class Job:
         self.check()
         if shutil.disk_usage(self.folder).free < 5 * 1024**3:
             raise OSError("请为训练预留至少 5 GiB 可用空间")
-        if sys.platform != "darwin" and not self.brush.is_file():
+        if sys.platform != "darwin" and not use_cuda_surfel() and not self.brush.is_file():
             raise FileNotFoundError(f"找不到 Brush · {self.brush}")
         src = self.source
         archive = self.folder / "capture.zip"
@@ -253,7 +264,51 @@ class Job:
         if sys.platform == "darwin":
             self._train_metal(dataset, len(frames))
             return
+        if use_cuda_surfel():
+            self._train_cuda(dataset, len(frames))
+            return
         self._train_brush(dataset, len(frames))
+
+    def _train_cuda(self, dataset, frame_count):
+        from tools.splat.cuda_trainer import run_cuda_training
+
+        def on_train_start(total_steps=None):
+            if total_steps and total_steps != self.steps:
+                self.steps = total_steps
+            self.event("train", frames=frame_count, steps=self.steps, checkpoint=0, engine="cuda_surfel")
+
+        def on_progress(step, count):
+            self.event("train", iteration=step, steps=self.steps, splats=count, checkpoint=0, engine="cuda_surfel")
+
+        ply, itex, stats = run_cuda_training(
+            dataset,
+            self.folder,
+            steps=self.steps,
+            seed=self.info["seed"],
+            check_cancel=self.check,
+            on_train_start=on_train_start,
+            on_progress=on_progress,
+            stop_event=self.stop,
+        )
+        self.check()
+        self.event("convert", checkpoint=self.steps, ply=str(ply.relative_to(self.folder)))
+        temp = self.model.with_suffix(".tmp")
+        info = pack_irgs_v3(ply, temp, itex_path=itex, has_sh3=True)
+        count = info["count"]
+        self.check()
+        digest = validate_model(temp, count, "irgs3")
+        temp.replace(self.model)
+        self.event(
+            "complete",
+            mode="irgs3",
+            count=count,
+            tex_res=info["tex_res"],
+            sha256=digest,
+            engine="cuda_surfel",
+            elapsed_sec=stats.get("elapsed_sec"),
+            peak_vram_mib=stats.get("peak_vram_mib"),
+            gpu=stats.get("gpu"),
+        )
 
     def _train_metal(self, dataset, frame_count):
         from tools.splat.metal_trainer import run_metal_training

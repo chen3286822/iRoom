@@ -76,6 +76,40 @@ class E07PortabilityTests(unittest.TestCase):
         )
         self.assertIn("E07 MICRO-INPUT FP32 PARITY PASSED", res.stdout)
 
+    @unittest.skipUnless(
+        os.environ.get("IROOM_RUN_GPU_TESTS") == "1" or os.environ.get("IROOM_GPU_TEST") == "1",
+        "Opt-in CUDA E07 micro-input parity and gradcheck test (set IROOM_RUN_GPU_TESTS=1)",
+    )
+    def test_e07_cuda_vs_reference_fp32_parity_and_gradcheck(self):
+        try:
+            import torch
+        except ModuleNotFoundError:
+            self.skipTest("PyTorch not installed")
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            dump_p = Path(td) / "parity_cuda.json"
+            env = dict(os.environ, PYTHONPATH=str(ROOT))
+            subprocess.run(
+                [sys.executable, str(ROOT / "tools/experiments/torch_e07_trainer.py"),
+                 "--mode", "parity", "--device", "cuda", "--out", str(dump_p)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=True,
+            )
+            res = subprocess.run(
+                [sys.executable, str(ROOT / "tools/experiments/e07_parity.py"), "--dump", str(dump_p)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("E07 MICRO-INPUT FP32 PARITY PASSED", res.stdout)
+
+            gres = subprocess.run(
+                [sys.executable, str(ROOT / "tools/experiments/torch_e07_trainer.py"),
+                 "--mode", "gradcheck", "--device", "cuda"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("GRADCHECK PASSED", gres.stdout)
+            self.assertIn("TEX GRADCHECK PASSED", gres.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

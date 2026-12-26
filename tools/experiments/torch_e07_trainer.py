@@ -370,11 +370,107 @@ def run_parity_dump(out_path: Path, device_name: str):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("parity",), default="parity")
+    parser.add_argument("--mode", choices=("parity", "gradcheck", "train"), default="parity")
+    parser.add_argument("--backend", choices=("auto", "nvrtc", "torch"), default="auto")
     parser.add_argument("--device", default="cuda", help="cuda (Windows RTX 3070), mps, or cpu")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, help="Prepared dataset directory (views.json + points3d.ply)")
+    parser.add_argument("--out", type=Path, help="Output parity JSON or trained PLY path")
+    parser.add_argument("--out-tex", type=Path, default=None, help="Output IRGT v1 .itex path")
+    parser.add_argument("--stats", type=Path, default=None, help="Output stats JSON path")
+    parser.add_argument("--steps", type=int, default=1500)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--sh-degree", type=int, default=3)
+    parser.add_argument("--max-splats", type=int, default=90000)
+    parser.add_argument("--tex-res", type=int, default=0)
+    parser.add_argument("--tex-start", type=int, default=350)
+    parser.add_argument("--lr-tex", type=float, default=0.03)
+    parser.add_argument("--tex-l2", type=float, default=1e-7)
+    parser.add_argument("--tex-tv", type=float, default=3e-7)
+    parser.add_argument("--tex-freeze-geom", action="store_true")
+    parser.add_argument("--depth-decay-start", type=int, default=0)
+    parser.add_argument("--export-every", type=int, default=0)
+    parser.add_argument("--depth-lambda", type=float, default=0.0)
+    parser.add_argument("--free-lambda", type=float, default=0.0)
+    parser.add_argument("--tight-lambda", type=float, default=0.0)
+    parser.add_argument("--normal-lambda", type=float, default=0.0)
+    parser.add_argument("--surf-normal-lambda", type=float, default=0.0)
+    parser.add_argument("--ssim-weight", type=float, default=0.2)
+    parser.add_argument("--scale-flat-lambda", type=float, default=0.0)
+    parser.add_argument("--scale-max-lambda", type=float, default=0.0)
+    parser.add_argument("--scale-max-thresh", type=float, default=0.06)
+    parser.add_argument("--use-edge-weight", type=int, default=1)
+    parser.add_argument("--normal-edge-min", type=float, default=0.0)
+    parser.add_argument("--refine-start", type=int, default=150)
+    parser.add_argument("--refine-every", type=int, default=100)
+    parser.add_argument("--refine-stop", type=int, default=1050)
+    parser.add_argument("--reset-opac-step", type=int, default=550)
+    parser.add_argument("--grad-thresh", type=float, default=0.00025)
+    parser.add_argument("--split-scale-thresh", type=float, default=0.018)
+    parser.add_argument("--max-per-refine", type=int, default=6500)
+    parser.add_argument("--still-prob", type=float, default=0.25)
+    parser.add_argument("--init-scale", type=float, default=0.015)
+    parser.add_argument("--surfel-init", action="store_true")
+    parser.add_argument("--surfel-flat-ratio", type=float, default=0.10)
     args = parser.parse_args()
-    run_parity_dump(args.out, args.device)
+
+    torch = _require_torch()
+    use_nvrtc = (args.backend == "nvrtc") or (args.backend == "auto" and args.device.startswith("cuda"))
+
+    if args.mode == "parity":
+        if args.out is None:
+            parser.error("--out is required for --mode parity")
+        if use_nvrtc:
+            from tools.experiments.cuda_e07_backend import run_cuda_parity_dump
+            run_cuda_parity_dump(torch, args.out, args.device)
+        else:
+            run_parity_dump(args.out, args.device)
+        return
+
+    if args.mode == "gradcheck":
+        from tools.experiments.cuda_e07_backend import run_cuda_gradcheck
+        run_cuda_gradcheck(torch, args.device)
+        return
+
+    if args.dataset is None or args.out is None:
+        parser.error("--dataset and --out are required for --mode train")
+    from tools.experiments.cuda_e07_backend import TrainConfig, run_cuda_train
+    cfg = TrainConfig(
+        steps=args.steps,
+        seed=args.seed,
+        sh_degree=args.sh_degree,
+        max_splats=args.max_splats,
+        tex_res=args.tex_res,
+        tex_start=args.tex_start,
+        lr_tex=args.lr_tex,
+        tex_l2=args.tex_l2,
+        tex_tv=args.tex_tv,
+        tex_freeze_geom=args.tex_freeze_geom,
+        depth_decay_start=args.depth_decay_start,
+        export_every=args.export_every,
+        depth_lambda=args.depth_lambda,
+        free_lambda=args.free_lambda,
+        tight_lambda=args.tight_lambda,
+        normal_lambda=args.normal_lambda,
+        surf_normal_lambda=args.surf_normal_lambda,
+        ssim_weight=args.ssim_weight,
+        scale_flat_lambda=args.scale_flat_lambda,
+        scale_max_lambda=args.scale_max_lambda,
+        scale_max_thresh=args.scale_max_thresh,
+        use_edge_weight=args.use_edge_weight,
+        normal_edge_min=args.normal_edge_min,
+        refine_start=args.refine_start,
+        refine_every=args.refine_every,
+        refine_stop=args.refine_stop,
+        reset_opac_step=args.reset_opac_step,
+        grad_thresh=args.grad_thresh,
+        split_scale_thresh=args.split_scale_thresh,
+        max_per_refine=args.max_per_refine,
+        still_prob=args.still_prob,
+        init_scale=args.init_scale,
+        surfel_init=args.surfel_init,
+        surfel_flat_ratio=args.surfel_flat_ratio,
+    )
+    run_cuda_train(torch, args.dataset, args.out, args.out_tex, args.stats, cfg, device_str=args.device)
 
 
 if __name__ == "__main__":

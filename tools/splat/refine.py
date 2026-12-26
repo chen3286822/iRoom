@@ -1,7 +1,10 @@
 """Refine a copy of iRoom camera poses using known-pose COLMAP triangulation and BA."""
 import argparse
+import ctypes
 import json
+import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -9,6 +12,31 @@ import numpy as np
 import pycolmap as pc
 
 FLIP = np.diag([1., -1., -1., 1.])
+
+
+def _ascii_tempdir(prefix: str = "iroom-colmap-"):
+    """PyCOLMAP on Windows passes UTF-8 strings to ANSI Win32 APIs; ensure an ASCII temp root."""
+    if sys.platform != "win32" or tempfile.gettempdir().isascii():
+        return tempfile.TemporaryDirectory(prefix=prefix)
+    # Try Windows 8.3 short path first
+    tmp = tempfile.gettempdir()
+    buf = ctypes.create_unicode_buffer(1024)
+    if ctypes.windll.kernel32.GetShortPathNameW(tmp, buf, 1024) and buf.value.isascii():
+        return tempfile.TemporaryDirectory(prefix=prefix, dir=buf.value)
+    candidates = [
+        Path(__file__).resolve().parents[2] / "artifacts" / "studio" / ".colmap_tmp",
+        Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / ".iroom_tmp",
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / ".iroom_tmp",
+    ]
+    for base in candidates:
+        if not str(base).isascii():
+            continue
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            return tempfile.TemporaryDirectory(prefix=prefix, dir=str(base))
+        except OSError:
+            continue
+    return tempfile.TemporaryDirectory(prefix=prefix)
 
 
 def align(poses, reference):
@@ -35,6 +63,13 @@ def solve(data, images, work, anchored=False):
     if len(set(names)) != len(names) or len(names) < 4:
         raise ValueError("Need at least four uniquely named images")
     reference = np.array([f["transform_matrix"] for f in frames], dtype=float)
+    images = Path(images)
+    if sys.platform == "win32" and not str(images).isascii():
+        staged = work / "images"
+        staged.mkdir(exist_ok=True)
+        for name in names:
+            shutil.copy2(images / name, staged / name)
+        images = staged
     database = str(work / "features.db")
     pc.extract_features(database, str(images), image_names=names, camera_mode=pc.CameraMode.PER_IMAGE,
                         camera_model="PINHOLE", device=pc.Device.cpu)
@@ -126,7 +161,7 @@ def refine(source, destination, *, anchored=False):
     if destination.exists() or source in destination.parents:
         raise ValueError("Choose a new directory outside the original dataset")
     data = json.loads((source / "transforms.json").read_text(encoding="utf8"))
-    with tempfile.TemporaryDirectory() as tmp:
+    with _ascii_tempdir("iroom-refine-") as tmp:
         report = solve(data, source / "images", Path(tmp), anchored=anchored)
     shutil.copytree(source, destination)
     (destination / "transforms.json").write_text(json.dumps(data, indent=2), encoding="utf8")

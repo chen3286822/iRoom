@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
@@ -20,9 +21,10 @@ namespace Studio
         static readonly string Runs = Path.Combine(Home,"runs");
         static readonly string AppRoot = AppDomain.CurrentDomain.BaseDirectory;
         readonly DispatcherTimer timer = new DispatcherTimer { Interval=TimeSpan.FromSeconds(1) };
+        readonly DispatcherTimer pollTimer = new DispatcherTimer { Interval=TimeSpan.FromSeconds(3) };
         readonly Stopwatch elapsed = new Stopwatch();
         sealed class Selection {
-            public Json[] Rooms;
+            public Json[] Rooms, AllRooms;
             public int Revision;
             public string Room, Name, Archive, Folder, Host, Token;
             public bool Replace;
@@ -33,7 +35,7 @@ namespace Studio
         Selection current;
         Engine server, active;
         string stats, hardware = "正在检测设备…";
-        bool busy, cancelling;
+        bool busy, cancelling, polling, bonjourActive;
         StackPanel visible;
         public MainWindow()
         {
@@ -44,6 +46,7 @@ namespace Studio
             FileTab.IsChecked=true;
             current=local;
             timer.Tick += (_,__) => UpdateTime();
+            pollTimer.Tick += async (_,__) => await PollLocalServerAsync();
             Quality.SelectionChanged += (_,__) => { if (Quality.SelectedIndex>=0) {current.Quality=Quality.SelectedIndex; UpdateSpecs();} };
             SizeChanged+=(_,__)=>Adjust();
             Loaded += Start;
@@ -83,6 +86,7 @@ namespace Studio
             }
             hardware=await Task.Run(DetectGpu);
             UpdateSpecs();
+            await StartSharingAsync(resetCode: false, interactive: false);
         }
 
         static string DetectGpu()
@@ -177,7 +181,7 @@ namespace Studio
                 using var stream=File.OpenRead(path);
                 using var reader=new BinaryReader(stream);
                 if(stream.Length<=48 || stream.Length>1073741872L ||
-                    !reader.ReadBytes(8).SequenceEqual(new byte[]{73,82,83,67,65,78,1,10}) ||
+                    !reader.ReadBytes(8).SequenceEqual(new byte[]{73,82,83,67,65,78,2,10}) ||
                     reader.ReadInt64()!=stream.Length-48) {
                     Problem("扫描文件不完整或格式不正确，请从 iRoom 重新导出。");return;
                 }
@@ -201,6 +205,7 @@ namespace Studio
             Detail.Text=current==local ? (current.Quality==0 ? "快速体验重建流程，结果仅保存在这台电脑。" : "在这台电脑上处理，扫描文件不会上传。")
                 : current.Replace ? "已有实景会保留，直到你确认发布新结果。" : "重建完成后，确认发布即可在手机上查看。";
             Restore.Visibility=When(current!=local);
+            AutoPublishBox.Visibility=When(current!=local);
             UpdateSpecs();
             ShowPane(Ready);
         }
@@ -259,24 +264,90 @@ namespace Studio
         }
         async void Share(object sender,RoutedEventArgs e)
         {
-            if(!Ask("开启局域网共享？","同一网络内持有配对码的设备可以读写这台电脑上的家庭数据。HTTP 未加密，请只在可信网络开启。")) return;
-            Begin("正在开启共享");
+            await StartSharingAsync(resetCode: false, interactive: true);
+        }
+        async void ResetCode(object sender,RoutedEventArgs e)
+        {
+            if(!Ask("更换配对码？","更换后需要用新配对码重新配对手机，既有家庭数据保留。")) return;
+            await StartSharingAsync(resetCode: true, interactive: true);
+        }
+        async Task StartSharingAsync(bool resetCode, bool interactive)
+        {
+            if(busy) return;
+            if(server!=null && !resetCode) {
+                if(interactive) await LoadRooms();
+                return;
+            }
+            if(resetCode && server!=null) {
+                pollTimer.Stop();
+                server.Dispose();
+                server=null;
+                bonjourActive=false;
+            }
+            if(interactive) Begin("正在开启共享");
             try {
-                server=new Engine(new {action="share"});
+                server=new Engine(new {action="share", reset_code=resetCode});
                 var r=await server.Read() ?? throw new Exception("无法开启共享，请检查端口 8765 是否被占用。");
                 phone.Token=(string)r["code"];
-                phone.Host="http://127.0.0.1:8765";
-                PairInfo.Text=string.Join("\n",((System.Collections.IEnumerable)r["addresses"]).Cast<string>())+"\n配对码  "+phone.Token;
+                int port=r.ContainsKey("port") ? Convert.ToInt32(r["port"]) : 8765;
+                phone.Host=$"http://127.0.0.1:{port}";
+                bonjourActive=r.ContainsKey("bonjour") && Convert.ToBoolean(r["bonjour"]);
+                var addrs=((System.Collections.IEnumerable)r["addresses"]).Cast<string>().ToArray();
+                string addrText=addrs.Length>0 ? string.Join("\n", addrs) : phone.Host;
+                string autoHint=bonjourActive ? "已开启自动发现 · iPhone 打开 iRoom 即可发现本机\n" : "";
+                PairInfo.Text=autoHint+addrText+"\n配对码  "+phone.Token;
+                Sharing.Content="●  局域网已在线 · "+phone.Token;
+                Sharing.Visibility=When(visible!=Working && visible!=Recent && (current!=phone || visible==Recent));
+                pollTimer.Start();
             } catch(Exception ex) {
-                server?.Dispose(); server=null; ShowPane(Phone); Problem(ex.Message); return;
-            } finally { End(); }
-            await LoadRooms();
+                server?.Dispose(); server=null; bonjourActive=false;
+                if(interactive) { ShowPane(Phone); Problem(ex.Message); }
+                return;
+            } finally { if(interactive) End(); }
+            if(interactive) await LoadRooms();
+            else await PollLocalServerAsync();
+        }
+        async Task PollLocalServerAsync()
+        {
+            if(polling || server==null || string.IsNullOrEmpty(phone.Host) || string.IsNullOrEmpty(phone.Token)) return;
+            polling=true;
+            try {
+                string host=phone.Host, token=phone.Token;
+                var jsonText=await Task.Run(()=>{
+                    try {
+                        var req=(HttpWebRequest)WebRequest.Create(host+"/api/state");
+                        req.Timeout=2000;
+                        req.Headers["Authorization"]="Bearer "+token;
+                        using var resp=(HttpWebResponse)req.GetResponse();
+                        if(resp.StatusCode!=HttpStatusCode.OK) return null;
+                        using var sr=new StreamReader(resp.GetResponseStream());
+                        return sr.ReadToEnd();
+                    } catch { return null; }
+                });
+                if(string.IsNullOrEmpty(jsonText)) return;
+                var parsed=new JavaScriptSerializer().Deserialize<Json>(jsonText);
+                int rev=Convert.ToInt32(parsed["revision"]);
+                var all=ParseRooms(parsed);
+                var trainable=all.Where(x=>x.ContainsKey("frames") && x["frames"]!=null).ToArray();
+                bool changed=phone.Revision!=rev || phone.Rooms==null || phone.Rooms.Length!=trainable.Length || phone.AllRooms==null || phone.AllRooms.Length!=all.Length;
+                if(changed) {
+                    phone.Revision=rev;
+                    phone.AllRooms=all;
+                    phone.Rooms=trainable;
+                    if(!busy && current==phone && (visible==Rooms || visible==Phone)) ListRooms();
+                    if(!busy && visible==Result && current==local && current.Result!=null) {
+                        bool published=(string)current.Result["stage"]=="published";
+                        PushLocalBtn.Visibility=When(!published && phone.AllRooms!=null && phone.AllRooms.Length>0);
+                    }
+                }
+            } finally { polling=false; }
         }
         void Logout(object sender,RoutedEventArgs e)
         {
             if(current==phone) {
-                if(!Ask("关闭共享？","手机会断开连接。本机数据会保留，下次开启时需要重新配对。")) return;
-                server.Dispose(); server=null; phone=current=new Selection(); PairInfo.Clear();
+                if(!Ask("关闭共享？","手机会断开连接。本机数据会保留，下次开启后可自动重连。")) return;
+                pollTimer.Stop();
+                server.Dispose(); server=null; bonjourActive=false; phone=current=new Selection(); PairInfo.Clear();
             } else { nas=current=new Selection(); Code.Clear(); }
             Resume();
         }
@@ -298,9 +369,10 @@ namespace Studio
         void ListRooms()
         {
             bool share=current==phone;
-            RoomTitle.Text=share?"在 iPhone 上输入地址和配对码":"选择要重建的房间";
-            PairHint.Text=share?"同步扫描后，点「刷新房间」。":current.Host;
+            RoomTitle.Text=share?"局域网手机与房间":"选择要重建的房间";
+            PairHint.Text=share?(bonjourActive?"iPhone 打开 iRoom 点击发现的本机卡片完成配对（配对后永久记住），同步后房间会自动出现。":"在 iPhone 上输入下方地址和配对码，同步后房间会自动出现。"):current.Host;
             PairInfo.Visibility=When(share);
+            ResetCodeBtn.Visibility=When(share);
             Disconnect.Content=share?"关闭共享":"断开连接";
             RoomList.Children.Clear();
             if(!(current.Rooms?.Length>0))
@@ -346,7 +418,8 @@ namespace Studio
             stats="";
             Progress.IsIndeterminate=true;
             if(stage=="train" && r.ContainsKey("iteration")) {
-                double ratio=Convert.ToDouble(r["iteration"])/Steps;
+                double totalSteps=r.ContainsKey("steps") ? Convert.ToDouble(r["steps"]) : Steps;
+                double ratio=Math.Min(1.0, Convert.ToDouble(r["iteration"])/Math.Max(1.0, totalSteps));
                 Progress.IsIndeterminate=false; Progress.Value=100*ratio;
                 stats=$"最近进度 {ratio:P0}    ·    ";
             } else if(stage=="download" && r.ContainsKey("received")) {
@@ -363,7 +436,8 @@ namespace Studio
             try {
                 var request=new {action=publish?"publish":restore?"reopen":"train",address=current.Host,code=current.Token,
                     revision=current.Revision,room=current.Room,archive=current.Archive,steps=Steps,
-                    folder=current.Folder,confirm=publish,replace=publish && current.Replace};
+                    folder=current.Folder,confirm=publish,replace=publish && current.Replace,
+                    auto_publish=!publish && !restore && current!=local && AutoPublishBox.IsChecked==true};
                 using(active=new Engine(request)) {
                     Json r;
                     while((r=await active.Read())!=null) {
@@ -397,9 +471,57 @@ namespace Studio
             Done.Text=published?"已发布到「"+current.Name+"」":"重建完成";
             Summary.Text=published?"在 iPhone 上刷新家庭数据即可查看。":current.Name+"   ·   已保存到这台电脑";
             Publish.Visibility=When(!published && current!=local);
+            PushLocalBtn.Visibility=When(!published && current==local && phone.AllRooms!=null && phone.AllRooms.Length>0);
 
             ShowPane(Result);
             PreviewTask=Preview(current.Folder);
+        }
+        async void PushLocal(object sender,RoutedEventArgs e)
+        {
+            if(busy || string.IsNullOrEmpty(current.Folder)) return;
+            await PollLocalServerAsync();
+            var rooms=phone.AllRooms;
+            if(rooms==null || rooms.Length==0) { Problem("尚未收到手机同步的房间。请先在 iPhone 上连接本机同步房间。"); return; }
+            var dlg=new Window {
+                Title="推送实景到手机房间", Width=380, SizeToContent=SizeToContent.Height,
+                WindowStartupLocation=WindowStartupLocation.CenterOwner, Owner=this, ResizeMode=ResizeMode.NoResize,
+                Background=Brushes.White
+            };
+            var sp=new StackPanel { Margin=new Thickness(20) };
+            sp.Children.Add(new TextBlock { Text="选择目标手机房间：", FontWeight=FontWeights.SemiBold, TextAlignment=TextAlignment.Left, Margin=new Thickness(0,0,0,10) });
+            var lb=new ListBox { MaxHeight=220, Margin=new Thickness(0,0,0,16) };
+            foreach(var r in rooms) {
+                bool hasSplat=r.ContainsKey("splat") && r["splat"]!=null;
+                lb.Items.Add(new ListBoxItem { Content=(string)r["name"]+(hasSplat?" · 已有实景（将替换）":""), Tag=r });
+            }
+            lb.SelectedIndex=0;
+            sp.Children.Add(lb);
+            var btns=new StackPanel { Orientation=Orientation.Horizontal, HorizontalAlignment=HorizontalAlignment.Right };
+            var cancel=new Button { Content="取消", Margin=new Thickness(0,0,8,0) };
+            cancel.Click+=(_,__)=>{ dlg.DialogResult=false; dlg.Close(); };
+            var ok=new Button { Content="确认推送", Style=(Style)FindResource("Primary"), MinWidth=100, Height=36, Margin=new Thickness(0) };
+            ok.Click+=(_,__)=>{ dlg.DialogResult=true; dlg.Close(); };
+            btns.Children.Add(cancel); btns.Children.Add(ok);
+            sp.Children.Add(btns);
+            dlg.Content=sp;
+            if(dlg.ShowDialog()!=true || lb.SelectedItem is not ListBoxItem chosen) return;
+            var targetRoom=(Json)chosen.Tag;
+            bool replace=targetRoom.ContainsKey("splat") && targetRoom["splat"]!=null;
+            Begin("正在推送到手机房间");
+            try {
+                using var engine=new Engine(new {
+                    action="publish-local", address=phone.Host, code=phone.Token,
+                    room=(string)targetRoom["id"], revision=phone.Revision,
+                    folder=current.Folder, confirm=true, replace
+                });
+                Json r;
+                while((r=await engine.Read())!=null) {
+                    if((string)r["stage"]=="published") { Finish(r); return; }
+                    Advance(r);
+                }
+                throw new Exception("推送服务意外退出，请重试。");
+            } catch(Exception ex) { Resume(); Problem(ex.Message); }
+            finally { End(); }
         }
         async void Reopen(object sender,RoutedEventArgs e)
         {
@@ -447,6 +569,7 @@ namespace Studio
         void ClosingWindow(object sender,CancelEventArgs e)
         {
             if(busy) { e.Cancel=true; MessageBox.Show(this,"请先取消重建或等待当前操作完成。"); return; }
+            pollTimer.Stop();
             server?.Dispose();
         }
     }

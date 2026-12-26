@@ -44,9 +44,25 @@ namespace Studio
             using var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read,65536);
             using var reader=new BinaryReader(input);
             if(reader.ReadUInt32()!=0x53475249) throw new InvalidDataException();
-            int size=reader.ReadInt32() switch {1=>32,2=>128,_=>throw new InvalidDataException()};
+            int version=reader.ReadInt32();
             int count=reader.ReadInt32();
-            if(count<1 || input.Length!=32L+count*(long)size || input.Length>268435456) throw new InvalidDataException();
+            int size;
+            long expectedLen;
+            if(version==1 || version==2) {
+                size=version==1 ? 32 : 128;
+                expectedLen=32L+count*(long)size;
+            } else if(version==3) {
+                int texRes=reader.ReadInt32();
+                int flags=reader.ReadInt32();
+                if((texRes!=0 && texRes!=4 && texRes!=8 && texRes!=16) || (flags & ~1)!=0) throw new InvalidDataException();
+                size=(flags & 1)!=0 ? 128 : 32;
+                long raw=32L+count*(long)size+count*(long)texRes*texRes*3L;
+                long rem=raw%32L;
+                expectedLen=rem==0 ? raw : raw+(32L-rem);
+            } else {
+                throw new InvalidDataException();
+            }
+            if(count<1 || input.Length!=expectedLen || input.Length>268435456) throw new InvalidDataException();
             int n=Math.Min(count,95000);
             var data=new Sample[n];
             // Read sequentially in 1 MiB chunks. Seeking twice per sample is
