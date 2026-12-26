@@ -79,6 +79,9 @@ def validate_rooms(rooms, media, previous):
             attachment(room, field, "json" if field == "raw" else "usdz")
         any_attachment(room, "frames", ("zip",))
         any_attachment(room, "splat", ("splat", "ply"))
+        for ts_field in ("updatedAt", "splatUpdatedAt"):
+            if room.get(ts_field) is not None:
+                require(isinstance(room[ts_field], str) and 0 < len(room[ts_field]) <= 64, "时间戳格式不正确")
         attachment(room, "floorTexture", "jpg")
         if room.get("floorAO") is not None:
             attachment(room, "floorAO", "png")

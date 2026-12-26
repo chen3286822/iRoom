@@ -99,6 +99,8 @@ struct Room: Codable, Identifiable, Equatable {
     var appearance: RoomAppearance?
     var floorAO: String?
     var floorTexture: String?
+    var updatedAt: String? = nil
+    var splatUpdatedAt: String? = nil
 }
 
 struct Layout: Codable, Identifiable {
@@ -121,6 +123,10 @@ struct HomeState: Codable {
     var gen3d: Bool?
     var gen3dProvider: String?
     var isExample: Bool?
+    var nodeId: String? = nil
+    var nodeName: String? = nil
+    var role: String? = nil
+    var deletedRooms: [String: String]? = nil
 }
 
 struct Hit: Codable, Identifiable {

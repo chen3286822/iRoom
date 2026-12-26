@@ -105,11 +105,11 @@ def persistent_pair_code(folder, reset=False):
 class LocalServer:
     """Only expose on the network after an explicit request."""
 
-    def __init__(self, folder, share=False, port=8765, code=None):
+    def __init__(self, folder, share=False, port=8765, code=None, role="studio"):
         from server.__main__ import create_server
 
         self.code = code or secrets.token_hex(8)
-        self.http = create_server(("0.0.0.0" if share else "127.0.0.1", port), folder, self.code)
+        self.http = create_server(("0.0.0.0" if share else "127.0.0.1", port), folder, self.code, role=role)
         self.client = Client(f"http://127.0.0.1:{self.http.server_port}", self.code)
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
@@ -118,6 +118,105 @@ class LocalServer:
         self.http.shutdown()
         self.http.server_close()
         self.thread.join()
+
+
+def _room_media_refs(room: dict) -> list[tuple[str, str]]:
+    """Return `(media_id, preferred_ext)` pairs referenced by a room."""
+    refs: list[tuple[str, str]] = []
+    for field, ext in (
+        ("raw", "json"),
+        ("usdz", "usdz"),
+        ("structure", "usdz"),
+        ("frames", "zip"),
+        ("splat", "splat"),
+        ("floorAO", "png"),
+        ("floorTexture", "jpg"),
+    ):
+        if room.get(field):
+            refs.append((room[field], ext))
+    for surf in room.get("surfaces", []):
+        if surf.get("texture"):
+            refs.append((surf["texture"], "jpg"))
+    for furn in room.get("furniture", []):
+        for field, ext in (
+            ("model", "usdz"),
+            ("generatedModel", "glb"),
+            ("generatedUsdz", "usdz"),
+            ("photo", "jpg"),
+            ("frontTexture", "jpg"),
+        ):
+            if furn.get(field):
+                refs.append((furn[field], ext))
+        for container in furn.get("containers", []):
+            for item in container.get("items", []):
+                if item.get("photo"):
+                    refs.append((item["photo"], "jpg"))
+    seen = set()
+    unique = []
+    for uid, ext in refs:
+        if uid not in seen:
+            seen.add(uid)
+            unique.append((uid, ext))
+    return unique
+
+
+def sync_with_peer(local_folder: Path, peer_address: str, peer_code: str, notify=lambda event: None):
+    """Bidirectionally converge local Studio store with a peer (e.g., optional NAS or another Studio)."""
+    from server.ai import Assistant
+    from server.store import Store
+
+    store = Store(Path(local_folder), Assistant(), role="studio")
+    peer = Client(peer_address, peer_code)
+    notify({"stage": "syncing", "detail": "checking"})
+
+    local_state = store.read()
+    local_media = store.media_map()
+    peer_media = peer.media_ids()
+
+    uploaded = 0
+    for room in local_state["rooms"]:
+        for uid, _ in _room_media_refs(room):
+            if uid in peer_media:
+                continue
+            ext = local_media.get(uid)
+            if not ext:
+                continue
+            path = Path(local_folder) / f"{uid}.{ext}"
+            if path.is_file():
+                notify({"stage": "syncing", "detail": "upload", "media": uid})
+                peer.upload(path, ext, media_id=uid)
+                peer_media.add(uid)
+                uploaded += 1
+
+    merged_remote = peer.sync(
+        local_state["rooms"],
+        local_state["layouts"],
+        local_state.get("deletedRooms") or {},
+    )
+
+    downloaded = 0
+    for room in merged_remote.get("rooms", []):
+        for uid, preferred_ext in _room_media_refs(room):
+            if uid in local_media:
+                continue
+            dest = Path(local_folder) / f"{uid}.{preferred_ext}"
+            notify({"stage": "syncing", "detail": "download", "media": uid})
+            peer.download(uid, dest)
+            local_media[uid] = preferred_ext
+            downloaded += 1
+
+    merged_local = store.sync(merged_remote)
+    result = {
+        "stage": "synced",
+        "rooms": len(merged_local["rooms"]),
+        "revision": merged_local["revision"],
+        "uploaded": uploaded,
+        "downloaded": downloaded,
+        "peer_node": merged_remote.get("nodeName") or peer_address,
+        "peer_role": merged_remote.get("role") or "nas",
+    }
+    notify(result)
+    return result
 
 
 @dataclass(frozen=True)

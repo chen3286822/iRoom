@@ -27,9 +27,29 @@
 |M3 数据集与评测|全新采集、固定机位、留出集、连续路径、局部裁图与自动报告|五包开发划分、固定评测视角、局部裁图和自动报告已跑通。无独立留出集|
 |M4 复现和可移植性|原版与基准消融、数值对齐、Mac 和 3070 实测|Mac 侧 E00/E01/E02/E03/E06/E07 及 **iPhone 17 Pro Max 真机 `IRGS v3` 实测**已完成；**Windows RTX 3070 Ti（8 GiB VRAM）NVRTC CUDA 内核已完成 28/28 FP32 核对、70/70 梯度检验、合成 3 种子/满载压测，并在同一份真实 600 帧 + 85 张 4K 静帧厨房扫描上跑通全流程闭环 BA + 4,800 步训练（导出 `IRGS v3 SH3` `82.66 MiB` / `96,735` 面片，与 Mac `96,733` 面片基本一致，8 视角导出回读 PSNR 均值 `27.87 dB`，峰值显存 `1.75 GiB`）**；独立留出房采集与 LPIPS/OCR 验收待补|
 |M5 选型|提交决策记录，写明失败候选、证据、许可和代价|**已完成**。决策记录见 [decisions.md](decisions.md)：正式选定自研洁净室纹理面片内核（macOS Metal + Windows CUDA NVRTC 同口径实现）+ 单文件 `IRGS v3 SH3`|
-|M6 产品集成|单流程、本地离线、导出和 iPhone 漫游回归全部通过|**macOS + iPhone 主路径及 Windows RTX 3070 CUDA 真实房间重建主路径已跑通**（`Studio` / `core.py` / `protocol.py` / `windows/CloudView.cs` / `windows/MainWindow.xaml.cs` 均已打通 `IRSCAN v2` 与单文件 `IRGS v3 SH3`，无 CUDA GPU 时自动退回 Brush 兼容路径；Windows 便携包打包与真实房间 iPhone 跨端回读待后续补测）|
+|M6 产品集成|单流程、本地离线、导出和 iPhone 漫游回归全部通过|**macOS + iPhone 主路径及 Windows RTX 3070 CUDA 独立 `.exe` 便携包主路径均已跑通**（`Studio` / `core.py` / `protocol.py` / `windows/CloudView.cs` / `windows/MainWindow.xaml.cs` 均已打通 `IRSCAN v2`、单文件 `IRGS v3 SH3`、mDNS 自动发现与独立可双击 `iRoom Studio.exe` `--check-ui`/`--smoke` 冒烟，无 CUDA GPU 时自动退回 Brush 兼容路径；多节点离线双向同步服务端与 Windows 端已回归通过，iOS/macOS Swift 侧本次改动的 Xcode 编译及真机跨 Studio 切换回读待 Mac 端编译实测）|
 
 跨会话先检查 git 状态和本表，按未通过的最早里程碑推进。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。失败结果也保留。不能用合成样本或截图代替真机通过。
+
+## 2026-12-26 · 多节点统一家庭离线双向同步与多设备记忆配对改造
+
+- **角色与拓扑定型**：iPhone 为采集层（唯一输入源）+ 统一家庭主状态持有者 + 移动展示端；Mac Studio 与 Windows Studio 为数据加工与桌面展示节点（无需同时开机）；NAS 为完全可选的数据中转与 Web 展示端（不依赖 NAS 或 Web 也可完整闭环）。
+- **代码完成**：
+  - **服务端与同步协议**（[store.py](../../server/store.py)、[__main__.py](../../server/__main__.py)、[scene.py](../../server/scene.py)）：
+    - 为每个节点持久化 `nodeId`（`.node_id`）及 `role`（`studio` / `nas`），随 `GET /api/state` 返回；新增 `deleted_rooms` 墓碑表，避免离线节点重连时复活已删除房间。
+    - 新增 `GET /api/media-ids`、`HEAD /api/media/<id>` 与 `POST /api/media?ext=...&id=<uid>`（保留跨节点不变媒体 ID，同内容幂等、异内容冲突拒绝 `400`、禁止 `local_*` 临时 ID）。
+    - 新增 `POST /api/sync` 幂等双向状态汇聚：按房间 `updatedAt` 与 `splatUpdatedAt` 独立合并，编辑家具/物品与 Studio 重建新 `splat` 互不覆盖，单侧持有 `splat` 或 `frames` 时永不被空节点覆盖。
+    - `python -m server --host 0.0.0.0 --role nas` 支持可选 mDNS 广播 `_iroom._tcp.local.`（携带 `TXT id=<nodeId>, role=nas`）。
+  - **Studio 与可选 NAS 双向同步**（[mdns.py](../../tools/studio/mdns.py)、[worker.py](../../tools/splat/worker.py)、[core.py](../../tools/studio/core.py)、[protocol.py](../../tools/studio/protocol.py)、[MainWindow.xaml](../../tools/studio/windows/MainWindow.xaml)、[MainWindow.xaml.cs](../../tools/studio/windows/MainWindow.xaml.cs)、[Engine.swift](../../tools/studio/mac/Engine.swift)、[Studio.swift](../../tools/studio/mac/Studio.swift)）：
+    - `mdns.py` 修复 Windows 多网卡（WSL/VMware 虚拟网卡）A 记录串扰问题，改为按网卡独立广播本网卡 IPv4 与 `TXT id/role`，并缩短周期广播至 15 s；macOS Studio 同步在 `NetService` 写入 `TXT id/role`。
+    - 新增 `sync_with_peer` / `sync-peer` 动作，Windows Studio「云端」页签支持连接可选 NAS 时自动/一键与本机家庭双向同步房间、扫描与实景。
+  - **iOS 统一单家庭与多设备 Keychain 记忆**（[Models.swift](../../iOS/iRoom/Models.swift)、[LocalHome.swift](../../iOS/iRoom/LocalHome.swift)、[Service.swift](../../iOS/iRoom/Service.swift)、[iRoomApp.swift](../../iOS/iRoom/iRoomApp.swift)）：
+    - `LocalHome` 合并为单一 `home` 目录，首次启动非破坏性迁移并合并历史按地址拆分的目录与缓存文件（保留原目录不清理历史资产），切换 Mac / Windows Studio / NAS 不再丢失既有房间（如 Mac 端厨房）。
+    - 新增 `PairingStore`（Keychain `nodes` 项，兼容迁移旧单条 `Pairing`），同时记住多台 Studio 与 NAS 的 `nodeId`、地址与配对码，切换设备不忘记旧配对码；`StudioDiscovery` 解析 mDNS `TXT id/role`，局域网发现已配对设备时自动重连并双向同步（含中继 `frames` 与 `splat`），支持离线删除并同步墓碑。
+- **验证状态（区分代码完成 / 编译通过 / 真机通过）**：
+  - **Windows / 服务端测试通过**：`AITest/Integration` 全量回归（含新增 `test_multi_node_offline_bidirectional_sync_and_tombstones` 与 `TXT id/role` mDNS 单测）全部通过，完整覆盖 iPhone → Mac Studio (`splat_v1`) → Mac 离线 → 空 Windows Studio 零重复同步 → 并发改名+重建 `splat_v2` 独立合并 → 可选 NAS `sync-peer` → Mac 恢复在线收敛且不复活已删房间。
+  - **Windows 独立 `.exe` 编译与冒烟**：见下方同日记录及最新 `iRoom Studio.exe` 构建校验结果。
+  - **未验证项（Windows 环境限制）**：本机无 Xcode，**iOS (`Models/LocalHome/Service/iRoomApp.swift`) 与 macOS Studio (`Engine/Studio.swift`) 的 Swift 编译及 iPhone 真机跨 Mac/Windows Studio 切换自动同步尚未实测**，需在 Mac 上 `git pull` 后经 Xcode 编译安装至 iPhone 验证。
 
 ## 2026-12-26 · Windows RTX 3070 Ti（8 GiB VRAM）CUDA 纹理面片内核与 Studio 主路径跑通
 

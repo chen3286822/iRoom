@@ -211,7 +211,7 @@ struct ResultItem: Identifiable {
                 guard let self else { return }
                 if item.stage == "sharing" {
                     self.sharing = item
-                    self.startBonjour(port: item.port ?? 8765)
+                    self.startBonjour(port: item.port ?? 8765, nodeId: item.node_id)
                     self.connectLocalShare(item)
                     self.startLocalPoller()
                 }
@@ -229,10 +229,15 @@ struct ResultItem: Identifiable {
         }
     }
 
-    private func startBonjour(port: Int) {
+    private func startBonjour(port: Int, nodeId: String?) {
         bonjour?.stop()
         let hostName = Host.current().localizedName ?? "iRoom Studio"
         let svc = NetService(domain: "local.", type: "_iroom._tcp.", name: hostName, port: Int32(port))
+        var txt: [String: Data] = ["role": Data("studio".utf8)]
+        if let nodeId, !nodeId.isEmpty {
+            txt["id"] = Data(nodeId.utf8)
+        }
+        svc.setTXTRecord(NetService.data(fromTXTRecord: txt))
         svc.publish()
         bonjour = svc
     }

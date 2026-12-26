@@ -24,6 +24,8 @@ struct StudioEvent: Decodable {
     var code: String?
     var port: Int?
     var addresses: [String]?
+    var node_id: String?
+    var role: String?
 }
 
 // One private stdin pipe per operation. Closing it cancels training or sharing.

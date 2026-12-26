@@ -75,13 +75,31 @@ struct Service {
         return try await decoded(session.data(for: req))
     }
 
-    func upload(_ file: URL, ext: String) async throws -> String {
+    func mediaIds() async throws -> Set<String> {
+        struct Response: Decodable { var ids: [String] }
+        var req = request("media-ids")
+        req.timeoutInterval = 15
+        let result: Response = try await decoded(session.data(for: req))
+        return Set(result.ids)
+    }
+
+    func upload(_ file: URL, ext: String, id: String? = nil) async throws -> String {
         struct Media: Decodable { var id: String }
-        var req = request("media", query: [URLQueryItem(name: "ext", value: ext)])
+        var items = [URLQueryItem(name: "ext", value: ext)]
+        if let id { items.append(URLQueryItem(name: "id", value: id)) }
+        var req = request("media", query: items)
         req.httpMethod = "POST"
-        if ext == "zip" { req.timeoutInterval = 600 }
+        if ext == "zip" || ext == "splat" { req.timeoutInterval = 600 }
         let media: Media = try await decoded(session.upload(for: req, fromFile: file))
         return media.id
+    }
+
+    func sync(rooms: [Room], layouts: [Layout], deletedRooms: [String: String]) async throws -> HomeState {
+        try await post("sync", [
+            "rooms": try rooms.jsonObject(),
+            "layouts": try layouts.jsonObject(),
+            "deletedRooms": deletedRooms
+        ])
     }
 
     func download(_ id: String, to file: URL, progress: @escaping @Sendable (Int64, Int64, Bool) -> Void) async throws -> URL {
@@ -112,6 +130,12 @@ struct DiscoveredStudio: Identifiable, Equatable {
     let id: String
     let name: String
     let address: String
+    let nodeId: String?
+    let role: String?
+
+    var roleLabel: String {
+        role == "nas" ? "NAS" : "Studio"
+    }
 }
 
 @MainActor
@@ -140,8 +164,18 @@ final class StudioDiscovery: NSObject, ObservableObject {
         resolving.removeAll()
     }
 
+    private static func isPrivateLAN(_ ip: String) -> Bool {
+        if ip.hasPrefix("192.168.") || ip.hasPrefix("10.") { return true }
+        if ip.hasPrefix("172.") {
+            let parts = ip.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) { return true }
+        }
+        return false
+    }
+
     private static func ipv4Address(from addresses: [Data]?) -> String? {
         guard let addresses else { return nil }
+        var candidates: [String] = []
         for data in addresses {
             var addr = sockaddr_storage()
             guard data.count >= MemoryLayout<sockaddr_in>.size else { continue }
@@ -154,10 +188,10 @@ final class StudioDiscovery: NSObject, ObservableObject {
             guard inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
             let ip = String(cString: buf)
             if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
-                return ip
+                candidates.append(ip)
             }
         }
-        return nil
+        return candidates.first(where: isPrivateLAN) ?? candidates.first
     }
 }
 
@@ -183,9 +217,17 @@ extension StudioDiscovery: NetServiceBrowserDelegate, NetServiceDelegate {
         let name = sender.name
         let port = sender.port
         let addrs = sender.addresses
+        let txtData = sender.txtRecordData()
         Task { @MainActor in
             guard port > 0, let ip = Self.ipv4Address(from: addrs) else { return }
-            let item = DiscoveredStudio(id: name, name: name, address: "http://\(ip):\(port)")
+            var nodeId: String? = nil
+            var role: String? = nil
+            if let txtData {
+                let dict = NetService.dictionary(fromTXTRecord: txtData)
+                if let d = dict["id"], let s = String(data: d, encoding: .utf8), !s.isEmpty { nodeId = s }
+                if let d = dict["role"], let s = String(data: d, encoding: .utf8), !s.isEmpty { role = s }
+            }
+            let item = DiscoveredStudio(id: name, name: name, address: "http://\(ip):\(port)", nodeId: nodeId, role: role)
             if let i = self.studios.firstIndex(where: { $0.id == name }) {
                 self.studios[i] = item
             } else {
@@ -209,6 +251,8 @@ final class Household: ObservableObject {
     @Published var pending: [ScannedRoom] = []
     private(set) var service: Service?
 
+    @Published private(set) var pairedNodes: [PairedNode] = []
+    @Published private(set) var activeNode: PairedNode?
     @Published private(set) var address: String?
     @Published private(set) var online = false
     @Published private(set) var busy = false
@@ -218,7 +262,7 @@ final class Household: ObservableObject {
     @Published var total: Int64 = 0
     @Published var transferLabel = ""
     private var disk = LocalHome()
-    private var folder = LocalHome.folder(nil)
+    private var folder = LocalHome.unifiedFolder
     private var downloads = [URL: Task<URL, Error>]()
     private var transferID: UUID?
     private var transferFile: URL?
@@ -236,9 +280,10 @@ final class Household: ObservableObject {
     }
     var lastSync: Date? { disk.lastSync }
     var canManage: Bool { online && waiting == 0 && !busy }
-    func canDelete(_ room: Room) -> Bool { canManage || (!busy && disk.groups.contains(room.group)) }
+    func canDelete(_ room: Room) -> Bool { !busy }
     private var localFiles: URL { (isTest ? testFolder : MediaCache.root).appendingPathComponent("captures") }
     var paired: Bool { service != nil }
+    var hasPairedNodes: Bool { !pairedNodes.isEmpty }
     var transferring: Bool { !transferLabel.isEmpty }
 
     private let monitor = NWPathMonitor()
@@ -284,10 +329,14 @@ final class Household: ObservableObject {
                 if ProcessInfo.processInfo.environment["IROOM_TEST_URL"] == nil { publish(LocalHome()) }
                 return
             }
-            if let saved = try Pairing.read() {
-                service = try Service(address: saved.address, code: saved.code)
-                address = saved.address
-                folder = LocalHome.folder(saved.address)
+            LocalHome.migrateLegacyFoldersIfNeeded()
+            folder = LocalHome.unifiedFolder
+            let store = try PairingStore.read()
+            pairedNodes = store.nodes
+            if let active = store.activeNode, let api = try? Service(address: active.address, code: active.code) {
+                activeNode = active
+                service = api
+                address = active.address
             }
             let stored = try LocalHome.read(folder)
             publish(stored)
@@ -342,48 +391,79 @@ final class Household: ObservableObject {
         status = "已清除下载缓存。刷新可重新下载。"
     }
 
-    func pair(_ address: String, code: String, includeLocal: Bool = false) async throws {
+    func pair(_ address: String, code: String, includeLocal: Bool = true) async throws {
         guard !busy, pending.isEmpty, downloads.isEmpty else { throw Notice("请等当前操作完成") }
         busy = true
         defer { busy = false }
         let name = address.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let api = try Service(address: name, code: code)
         let data = try await api.state()
-        let target = isTest ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : LocalHome.folder(name)
-        var next = try LocalHome.read(target)
-        try next.merge(data)
-        if includeLocal && !paired {
-            for room in disk.home.rooms where !next.home.rooms.contains(where: { $0.id == room.id }) {
-                guard !data.rooms.contains(where: { $0.group == room.group }) else {
-                    throw Notice("服务器已有同组扫描，未导入本机副本")
-                }
-                next.home.rooms.append(room)
-                next.groups.insert(room.group)
-            }
+        let nodeId = data.nodeId ?? MediaCache.fingerprint(Data(name.utf8))
+        let nodeName = data.nodeName ?? URL(string: name)?.host ?? name
+        let node = PairedNode(id: nodeId, name: nodeName, address: name, code: code,
+                              role: data.role ?? "studio", lastConnected: Date())
+        if !isTest {
+            var store = (try? PairingStore.read()) ?? PairingStore()
+            store.upsert(node, activate: true)
+            try store.save()
+            pairedNodes = store.nodes
         }
-        try next.write(target)
-        if !isTest { try Pairing(address: name, code: code).save() }
-        resetMedia()
+        activeNode = node
         service = api
         self.address = name
-        folder = target
         online = true
-        publish(next)
-        status = "已连接"
+        if isTest {
+            folder = testFolder
+        } else {
+            folder = LocalHome.unifiedFolder
+        }
+        try await synchronize(api)
+        var stamped = disk
+        stamped.lastSync = Date()
+        try commit(stamped)
+        status = "已连接 \(node.name)"
+    }
+
+    func switchToNode(_ node: PairedNode) async throws {
+        try await pair(node.address, code: node.code, includeLocal: true)
+    }
+
+    func forgetNode(_ id: String) throws {
+        guard !busy, downloads.isEmpty, pending.isEmpty else { throw Notice("请等当前操作完成") }
+        if !isTest {
+            var store = (try? PairingStore.read()) ?? PairingStore()
+            store.remove(id: id)
+            try store.save()
+            pairedNodes = store.nodes
+            if activeNode?.id == id {
+                if let next = store.activeNode, let api = try? Service(address: next.address, code: next.code) {
+                    activeNode = next
+                    service = api
+                    address = next.address
+                } else {
+                    activeNode = nil
+                    service = nil
+                    address = nil
+                }
+                online = false
+            }
+        }
+        status = paired ? "已切换设备，待连接" : "仅本机（所有房间已保留）"
     }
 
     func unpair() throws {
         guard !busy, downloads.isEmpty, pending.isEmpty else { throw Notice("请等当前操作完成") }
-        let target = isTest ? testFolder : LocalHome.folder(nil)
-        let local = try LocalHome.read(target)
-        if !isTest { try Pairing.clear() }
-        resetMedia()
+        if !isTest {
+            var store = (try? PairingStore.read()) ?? PairingStore()
+            store.activeId = nil
+            try? store.save()
+            pairedNodes = store.nodes
+        }
+        activeNode = nil
         service = nil
         address = nil
         online = false
-        folder = target
-        publish(local)
-        status = "仅本机"
+        status = "已断开连接（本机房间与配对记录均已保留）"
     }
 
     func loadExample() async throws {
@@ -535,17 +615,107 @@ final class Household: ObservableObject {
         var next = disk
         next.uploads[id] = remote
         try commit(next)
-        if ["jpg", "png", "usdz"].contains(ext) {
-            let dest = MediaCache.file(folder, id: remote, ext: ext)
-            try? FileManager.default.linkItem(at: file, to: dest)
-            try? FileManager.default.linkItem(at: file.appendingPathExtension("sha256"), to: dest.appendingPathExtension("sha256"))
+        let dest = MediaCache.file(folder, id: remote, ext: ext)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: dest.path) {
+            do { try FileManager.default.linkItem(at: file, to: dest) }
+            catch { try? FileManager.default.copyItem(at: file, to: dest) }
+            let srcSha = file.appendingPathExtension("sha256")
+            let dstSha = dest.appendingPathExtension("sha256")
+            if !FileManager.default.fileExists(atPath: dstSha.path) {
+                do { try FileManager.default.linkItem(at: srcSha, to: dstSha) }
+                catch { try? FileManager.default.copyItem(at: srcSha, to: dstSha) }
+            }
         }
         return remote
+    }
+
+    private func findLocalMediaFile(id: String, ext: String) -> (URL, String)? {
+        let exts = ext == "splat" ? ["splat", "ply"] : [ext]
+        for candidateExt in exts {
+            let cached = MediaCache.file(folder, id: id, ext: candidateExt)
+            if MediaCache.verified(cached) { return (cached, candidateExt) }
+            if let originalLocalId = disk.uploads.first(where: { $0.value == id })?.key {
+                let raw = MediaCache.file(localFiles, id: originalLocalId, ext: candidateExt)
+                if MediaCache.verified(raw) { return (raw, candidateExt) }
+            }
+        }
+        return nil
     }
 
     private func synchronize(_ api: Service) async throws {
         var remote = try await api.state()
         online = true
+        if var remoteMedia = try? await api.mediaIds() {
+            // Modern bidirectional multi-node sync path (iPhone <-> Mac/Windows Studio <-> optional NAS)
+            var currentRooms = disk.home.rooms
+            var promoted = false
+            for i in currentRooms.indices {
+                if currentRooms[i].updatedAt == nil {
+                    currentRooms[i].updatedAt = LocalHome.isoNow()
+                }
+                let before = currentRooms[i]
+                try await currentRooms[i].resolveMedia { id, ext in
+                    if id.hasPrefix("local_") {
+                        let alreadyMapped = self.disk.uploads[id] != nil
+                        let resolved = try await self.uploadLocal(id, ext: ext)
+                        if !alreadyMapped { remoteMedia.insert(resolved) }
+                        return resolved
+                    }
+                    return id
+                }
+                if currentRooms[i] != before { promoted = true }
+            }
+            if promoted {
+                var staged = disk
+                staged.home.rooms = currentRooms
+                try commit(staged)
+            }
+
+            // Upload any canonical media (including scans and splats from another Studio) missing on this peer.
+            var outgoingRooms: [Room] = []
+            for room in disk.home.rooms {
+                var copy = room
+                try await copy.mapMedia { id, ext in
+                    if remoteMedia.contains(id) { return id }
+                    if let (file, actualExt) = self.findLocalMediaFile(id: id, ext: ext) {
+                        self.status = "正在同步附件到 \(remote.nodeName ?? "Studio")…"
+                        let uploaded = try await api.upload(file, ext: actualExt, id: id)
+                        remoteMedia.insert(uploaded)
+                        return uploaded
+                    }
+                    return nil
+                }
+                outgoingRooms.append(copy)
+            }
+
+            status = "正在双向同步家庭状态…"
+            let merged = try await api.sync(
+                rooms: outgoingRooms,
+                layouts: disk.home.layouts,
+                deletedRooms: disk.deletedRooms ?? [:]
+            )
+            var next = disk
+            next.submittedRooms = nil
+            next.originals = [:]
+            next.mergeBidirectional(merged)
+            try commit(next)
+
+            if !isTest, var node = activeNode {
+                node.name = merged.nodeName ?? node.name
+                node.role = merged.role ?? node.role
+                if let rid = merged.nodeId, !rid.isEmpty { node.id = rid }
+                node.lastConnected = Date()
+                var store = (try? PairingStore.read()) ?? PairingStore()
+                store.upsert(node, activate: true)
+                try? store.save()
+                pairedNodes = store.nodes
+                activeNode = node
+            }
+            return
+        }
+
+        // Legacy server fallback (servers without /api/media-ids and /api/sync)
         var next = disk
         try next.merge(remote)
         try commit(next)
@@ -630,17 +800,48 @@ final class Household: ObservableObject {
     }
 
     func handleDiscoveredStudios(_ studios: [DiscoveredStudio]) async {
-        guard !isTest, paired, !online, !busy, pending.isEmpty, !studios.isEmpty else { return }
-        await reconnect()
-        guard !online, let saved = try? Pairing.read() else { return }
-        for studio in studios where studio.address != saved.address {
-            guard let api = try? Service(address: studio.address, code: saved.code),
-                  (try? await api.state()) != nil else { continue }
-            try? Pairing(address: studio.address, code: saved.code).save()
-            resetMedia()
+        guard !isTest, !online, !busy, pending.isEmpty, !pairedNodes.isEmpty, !studios.isEmpty else { return }
+        if paired {
+            await reconnect()
+            if online { return }
+        }
+        // Build prioritized candidates: exact nodeId match -> exact address match -> saved credentials fallback.
+        var pairs: [(PairedNode, DiscoveredStudio)] = []
+        for studio in studios {
+            if let sid = studio.nodeId, let match = pairedNodes.first(where: { $0.id == sid }) {
+                pairs.append((match, studio))
+            }
+        }
+        for studio in studios {
+            if let match = pairedNodes.first(where: { $0.address == studio.address }) {
+                pairs.append((match, studio))
+            }
+        }
+        for node in pairedNodes {
+            for studio in studios {
+                pairs.append((node, studio))
+            }
+        }
+        var tried = Set<String>()
+        for (node, studio) in pairs {
+            let key = "\(studio.address)|\(node.code)"
+            guard tried.insert(key).inserted else { continue }
+            guard let api = try? Service(address: studio.address, code: node.code),
+                  let remote = try? await api.state() else { continue }
+            var updated = node
+            if let remoteId = remote.nodeId, !remoteId.isEmpty { updated.id = remoteId }
+            updated.name = remote.nodeName ?? studio.name
+            updated.address = studio.address
+            updated.role = remote.role ?? studio.role ?? node.role
+            updated.lastConnected = Date()
+            if var store = try? PairingStore.read() {
+                store.upsert(updated, activate: true)
+                try? store.save()
+                pairedNodes = store.nodes
+            }
+            activeNode = updated
             service = api
             address = studio.address
-            folder = LocalHome.folder(studio.address)
             online = true
             try? await refresh()
             return
@@ -661,7 +862,7 @@ final class Household: ObservableObject {
     func update(_ action: String, _ fields: [String: Any], revision: Int) async throws {
         guard !busy, revision == disk.home.revision else { throw Notice("正在同步或数据已变化，请稍后再试") }
         if action == "room", let value = fields["room"] {
-            let edited = try JSONDecoder().decode(Room.self, from: JSONSerialization.data(withJSONObject: value))
+            var edited = try JSONDecoder().decode(Room.self, from: JSONSerialization.data(withJSONObject: value))
             var next = disk
             guard let i = next.home.rooms.firstIndex(where: { $0.id == edited.id }) else { throw Notice("未找到房间") }
             guard next.home.rooms[i].group == edited.group else { throw Notice("房间分组已变化，请重新打开") }
@@ -671,7 +872,15 @@ final class Household: ObservableObject {
             guard next.submittedRooms?[edited.id] == nil else {
                 throw Notice("上次上传结果未确认，请先刷新再编辑")
             }
+            edited.updatedAt = LocalHome.isoNow()
             next.home.rooms[i] = edited
+            try commit(next)
+            if paired { Task { await self.reconnect() } }
+            return
+        }
+        if action == "delete" {
+            var next = disk
+            try next.edit("delete", fields)
             try commit(next)
             if paired { Task { await self.reconnect() } }
             return
@@ -794,6 +1003,7 @@ final class Household: ObservableObject {
             } else if !keyframes.isEmpty {
                 throw CocoaError(.fileWriteUnknown)
             }
+            room.updatedAt = LocalHome.isoNow()
             rooms.append(room)
         }
         var next = disk

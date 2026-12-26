@@ -47,10 +47,16 @@ struct PairView: View {
     @EnvironmentObject private var discovery: StudioDiscovery
     @Environment(\.dismiss) private var dismiss
     @State private var address = "http://"
-    @State private var includeLocal = true
     @State private var code = ""
     @State private var error = ""
     @State private var busy = false
+
+    private func knownNode(for studio: DiscoveredStudio) -> PairedNode? {
+        if let nid = studio.nodeId, let match = house.pairedNodes.first(where: { $0.id == nid }) {
+            return match
+        }
+        return house.pairedNodes.first(where: { $0.address == studio.address })
+    }
 
     var body: some View {
         NavigationStack {
@@ -59,49 +65,104 @@ struct PairView: View {
                     Image(systemName: "house.and.flag.fill")
                         .font(.system(size: 42)).foregroundStyle(.tint)
                     Text("连接你的家").font(.title.bold())
-                    Text("在同一 Wi-Fi 下打开 Mac 版 iRoom Studio，自动发现后输入左侧 6 位配对码即可永久记住。")
+                    Text("支持同时记住多台 Mac / Windows Studio 及可选 NAS。所有设备共享同一个家庭，离线后再连接自动双向同步，切换设备不会丢失房间或忘记配对码。")
                         .foregroundStyle(.secondary)
                 }.listRowBackground(Color.clear).listRowSeparator(.hidden)
-                if !discovery.studios.isEmpty {
-                    Section("局域网中发现的 Mac Studio") {
-                        ForEach(discovery.studios) { mac in
-                            Button {
-                                address = mac.address
-                            } label: {
-                                HStack {
-                                    Image(systemName: "desktopcomputer").foregroundStyle(.tint)
-                                    VStack(alignment: .leading) {
-                                        Text(mac.name).foregroundStyle(.primary)
-                                        Text(mac.address).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if address == mac.address {
-                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint)
+
+                if !house.pairedNodes.isEmpty {
+                    Section("已记住的设备（一键切换，无需重输配对码）") {
+                        ForEach(house.pairedNodes) { node in
+                            let isActive = house.activeNode?.id == node.id
+                            HStack {
+                                Button {
+                                    connectNode(node)
+                                } label: {
+                                    HStack {
+                                        Image(systemName: node.role == "nas" ? "externaldrive.connected.to.line.below" : "desktopcomputer")
+                                            .foregroundStyle(isActive && house.online ? .green : .accentColor)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(node.name).foregroundStyle(.primary)
+                                                Text(node.roleLabel)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                                    .foregroundStyle(.tint)
+                                            }
+                                            Text(node.address).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if isActive && house.online {
+                                            Text("已连接").font(.caption.weight(.semibold)).foregroundStyle(.green)
+                                        } else if isActive {
+                                            Text("当前").font(.caption).foregroundStyle(.secondary)
+                                        }
                                     }
                                 }
+                                .disabled(busy)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button("忘记", role: .destructive) {
+                                    do { try house.forgetNode(node.id) }
+                                    catch { self.error = error.localizedDescription }
+                                }
+                                .disabled(busy)
                             }
                         }
                     }
                 }
-                Section("电脑或 NAS 服务") {
+
+                if !discovery.studios.isEmpty {
+                    Section("局域网中发现的 Studio / NAS") {
+                        ForEach(discovery.studios) { peer in
+                            let saved = knownNode(for: peer)
+                            Button {
+                                if let saved {
+                                    var updated = saved
+                                    updated.address = peer.address
+                                    connectNode(updated)
+                                } else {
+                                    address = peer.address
+                                }
+                            } label: {
+                                HStack {
+                                    Image(systemName: peer.role == "nas" ? "externaldrive.connected.to.line.below" : "desktopcomputer")
+                                        .foregroundStyle(.tint)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(peer.name).foregroundStyle(.primary)
+                                            Text(peer.roleLabel)
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(saved != nil ? "\(peer.address) · 已记住配对码，点此直连" : peer.address)
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if address == peer.address {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint)
+                                    }
+                                }
+                            }
+                            .disabled(busy)
+                        }
+                    }
+                }
+
+                Section("添加新 Studio 或 NAS") {
                     TextField("http://主机地址:8765", text: $address)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("配对码（Studio 左侧 6 位数字）", text: $code).textContentType(.oneTimeCode)
-                    if house.paired, house.waiting > 0 {
-                        Text("切换服务时，待同步内容将留在原地址的本机副本中。")
-                    }
-                    if !house.paired, house.waiting > 0 {
-                        Toggle("将本机扫描和附件同步到此家庭", isOn: $includeLocal)
-                        Text("本机保留独立副本。开启后会立即把本机房间发送到 Mac Studio。").font(.footnote)
-                    }
-                    Button(busy ? "连接中…" : "连接并同步") { connect() }
+                    SecureField("配对码（Studio 界面或 NAS 终端显示）", text: $code).textContentType(.oneTimeCode)
+                    Button(busy ? "连接并同步中…" : "连接并双向同步") { connect() }
                         .disabled(code.isEmpty || busy)
                 }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
-                Text("配对后新扫描和编辑会同步至该服务。每次向外部模型发送数据前都会询问你。HTTP 局域网传输未加密。")
+                Text("连接新设备不会清空本机房间，也不会覆盖已记住的其它 Studio/NAS 配对码。HTTP 局域网传输未加密。")
                     .font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear)
             }
-            .navigationTitle("iRoom")
+            .navigationTitle("家庭设备与同步")
             .onAppear {
                 discovery.start()
                 if let suggested = suggestedAddress, !suggested.isEmpty {
@@ -111,7 +172,6 @@ struct PairView: View {
                 } else if let first = discovery.studios.first {
                     address = first.address
                 }
-                includeLocal = !house.paired && house.waiting > 0
             }
             .onChange(of: discovery.studios) { _, list in
                 if address == "http://", let first = list.first {
@@ -133,10 +193,25 @@ struct PairView: View {
 
     private func connect() {
         busy = true
+        error = ""
         Task {
             defer { busy = false }
             do {
-                try await house.pair(address, code: code, includeLocal: includeLocal)
+                try await house.pair(address, code: code, includeLocal: true)
+                dismiss()
+                await house.reconnect()
+            }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func connectNode(_ node: PairedNode) {
+        busy = true
+        error = ""
+        Task {
+            defer { busy = false }
+            do {
+                try await house.switchToNode(node)
                 dismiss()
                 await house.reconnect()
             }
@@ -235,16 +310,21 @@ struct HomeView: View {
 
     @ViewBuilder
     private var studioStatusCards: some View {
-        if !house.paired, let mac = discovery.studios.first {
+        let unpairedPeer = discovery.studios.first { studio in
+            !house.pairedNodes.contains { node in
+                (studio.nodeId != nil && node.id == studio.nodeId) || node.address == studio.address
+            }
+        }
+        if !house.online, let peer = unpairedPeer {
             Button {
-                pairSuggestedAddress = mac.address
+                pairSuggestedAddress = peer.address
                 pairing = true
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "desktopcomputer").foregroundStyle(.tint)
+                    Image(systemName: peer.role == "nas" ? "externaldrive.connected.to.line.below" : "desktopcomputer").foregroundStyle(.tint)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("发现局域网内的「\(mac.name)」").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                        Text("点此输入配对码连接，一键互传房间与实景").font(.caption).foregroundStyle(.secondary)
+                        Text("发现局域网内的「\(peer.name)」（\(peer.roleLabel)）").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        Text("点此输入配对码连接，自动双向同步家庭与实景").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -278,7 +358,7 @@ struct HomeView: View {
         }
         if house.paired && house.waiting > 0 && !house.busy {
             Button { Task { await refresh() } } label: {
-                Label("发送到 Mac 重建实景（\(house.waiting) 项待同步）", systemImage: "paperplane.fill")
+                Label("同步到 \(house.activeNode?.name ?? "Studio / NAS")（\(house.waiting) 项待同步）", systemImage: "paperplane.fill")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -289,8 +369,8 @@ struct HomeView: View {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("「\(current.name)」已发送到 Mac Studio").font(.footnote.weight(.semibold))
-                    Text("在 Mac 上重建完成或推送后，手机会自动拉取实景").font(.caption).foregroundStyle(.secondary)
+                    Text("「\(current.name)」已同步到 \(house.activeNode?.name ?? "Studio")").font(.footnote.weight(.semibold))
+                    Text("在电脑 Studio 上重建完成并推送后，手机会自动拉取实景").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
             }
@@ -410,7 +490,7 @@ struct HomeView: View {
         Menu {
             Button("刷新数据", systemImage: "arrow.clockwise") { Task { await refresh() } }
                 .disabled(house.busy)
-            Button(house.paired ? "重新配对" : "连接 电脑或 NAS", systemImage: "network") { pairing = true }
+            Button(house.hasPairedNodes ? "管理与切换设备" : "连接 电脑或 NAS", systemImage: "network") { pairing = true }
                 .disabled(house.busy || !house.pending.isEmpty)
             Button("导出到电脑", systemImage: "externaldrive") { exportingScan = true }
                 .disabled(house.busy || isShowingExample || room?.frames == nil || uploading)
@@ -448,6 +528,9 @@ struct HomeView: View {
             .task {
                 discovery.start()
                 await house.reconnect()
+                if !house.online {
+                    await house.handleDiscoveredStudios(discovery.studios)
+                }
             }
             .onChange(of: discovery.studios) { _, studios in
                 Task { await house.handleDiscoveredStudios(studios) }
@@ -455,7 +538,12 @@ struct HomeView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     discovery.start()
-                    Task { await house.reconnect() }
+                    Task {
+                        await house.reconnect()
+                        if !house.online {
+                            await house.handleDiscoveredStudios(discovery.studios)
+                        }
+                    }
                 } else {
                     discovery.stop()
                 }
@@ -475,12 +563,12 @@ struct HomeView: View {
         NavigationStack {
             syncedContent
                 .sheet(isPresented: $pairing) { PairView(suggestedAddress: pairSuggestedAddress) }
-                .confirmationDialog("断开配对？", isPresented: $disconnecting, titleVisibility: .visible) {
-                    Button("清除配对并返回本机家庭", role: .destructive) {
+                .confirmationDialog("断开当前连接？", isPresented: $disconnecting, titleVisibility: .visible) {
+                    Button("断开当前连接", role: .destructive) {
                         do { try house.unpair() } catch { self.error = error.localizedDescription }
                     }
                 } message: {
-                    Text("服务器数据不变。本机保留缓存和 \(house.waiting) 项待同步内容，重新连接同一地址后可继续。")
+                    Text("所有房间、实景缓存以及已记住的 Studio / NAS 配对码均会保留。")
                 }
                 .task(id: isShowingExample) {
                     guard isShowingExample else { return }
@@ -779,8 +867,11 @@ private struct SyncSummary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if let address = house.address {
-                Text("\(house.online ? "在线" : "离线") · \(address)")
+                let label = house.activeNode?.name ?? address
+                Text("\(house.online ? "在线" : "离线") · \(label)（\(address)）")
                 if let date = house.lastSync { Text("上次同步 \(date.formatted())") }
+            } else if !house.pairedNodes.isEmpty {
+                Text("离线 · 已记住 \(house.pairedNodes.count) 台设备，发现局域网设备后自动同步")
             }
             Text("\(house.status) · 待同步 \(house.waiting) 项")
             if house.legacyServer {
@@ -825,7 +916,7 @@ private struct HomeSettingsSheet: View {
             Form {
                 Section("同步") {
                     SyncSummary()
-                    Button(house.paired ? "重新配对" : "连接 电脑或 NAS") { pairing = true }
+                    Button(house.hasPairedNodes ? "管理与切换设备（\(house.pairedNodes.count)）" : "连接 电脑或 NAS") { pairing = true }
                         .disabled(house.busy || !house.pending.isEmpty)
                 }
                 if house.paired {

@@ -131,9 +131,9 @@
        <TextBlock x:Name="RoomTitle" Style="{StaticResource Title}"/>
        <TextBlock x:Name="PairHint" Style="{StaticResource Note}"/>
        <TextBox x:Name="PairInfo" IsReadOnly="True" FontSize="17" FontWeight="SemiBold" TextAlignment="Center" Background="#F1F8F6" Padding="14" BorderThickness="0" Margin="0,14" TextWrapping="Wrap"/>
-       <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-        <Button Content="刷新房间" Click="Reload"/><Button x:Name="ResetCodeBtn" Content="换新码" Click="ResetCode" Visibility="Collapsed"/><Button x:Name="Disconnect" Click="Logout"/>
-       </StackPanel>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+         <Button Content="刷新房间" Click="Reload"/><Button x:Name="SyncPeerBtn" Content="与本机双向同步" Click="SyncPeer" Visibility="Collapsed"/><Button x:Name="ResetCodeBtn" Content="换新码" Click="ResetCode" Visibility="Collapsed"/><Button x:Name="Disconnect" Click="Logout"/>
+        </StackPanel>
        <StackPanel x:Name="RoomList" Margin="0,12"/>
       </StackPanel>
       <StackPanel x:Name="Ready">

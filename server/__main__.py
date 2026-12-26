@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .ai import Assistant
 from .example import example_state
-from .scene import require, search
+from .scene import identifier, require, search
 from .store import Conflict, Store
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -73,12 +73,15 @@ class Handler(BaseHTTPRequestHandler):
             self.headers_for(200, kind, path.stat().st_size)
             shutil.copyfileobj(stream, self.wfile)
 
-    def media_file(self, path):
+    def media_file(self, path, head_only=False):
         stat = path.stat()
         size = stat.st_size
         digest = media_digest(path, size, stat.st_mtime_ns, stat.st_ino)
         tag = f'"{digest}"'
         headers = {"Accept-Ranges": "bytes", "ETag": tag, "X-Content-SHA256": digest}
+        if head_only:
+            kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            return self.headers_for(200, kind, size, headers)
         start, end, status = 0, size - 1, 200
         requested = self.headers.get("Range")
         if requested and self.headers.get("If-Range", tag) == tag:
@@ -108,9 +111,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(block)
                 length -= len(block)
 
-    def upload(self, ext, size):
+    def upload(self, ext, size, requested_id=None):
         require(ext in LIMITS and 0 < size <= LIMITS[ext] * 1024**2, "文件类型或大小不符合要求")
-        uid = uuid.uuid4().hex
+        if requested_id is not None:
+            if not isinstance(requested_id, str) or requested_id.startswith("local_") or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", requested_id):
+                # Drain small request bodies so Windows/HTTP clients cleanly receive HTTP 400 JSON instead of TCP RST.
+                remaining = min(size, 4 * 1024**2)
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 1024**2))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                raise ValueError("不能使用无效或本机临时资源 ID")
+            uid = requested_id
+        else:
+            uid = uuid.uuid4().hex
         folder = self.server.store.folder
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
             tmp = Path(stream.name)
@@ -174,7 +189,15 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     with tmp.open("rb") as image:
                         require(image.read(3) == b"\xff\xd8\xff", "请选择 JPEG 照片")
-                tmp.replace(folder / f"{uid}.{ext}")
+                dest = folder / f"{uid}.{ext}"
+                if dest.is_file():
+                    existing_stat = dest.stat()
+                    new_stat = tmp.stat()
+                    existing_hash = media_digest(dest, existing_stat.st_size, existing_stat.st_mtime_ns, existing_stat.st_ino)
+                    new_hash = media_digest(tmp, new_stat.st_size, new_stat.st_mtime_ns, new_stat.st_ino)
+                    require(existing_hash == new_hash, "资源 ID 已存在且内容不一致")
+                    return {"id": uid}
+                tmp.replace(dest)
             finally:
                 stream.close()
                 tmp.unlink(missing_ok=True)
@@ -194,9 +217,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({"error": "配对码不正确或已过期"}, 401)
         store = self.server.store
         action = path[5:]
+        if self.command == "HEAD":
+            if action.startswith("media/"):
+                try:
+                    return self.media_file(store.media(action[6:]), head_only=True)
+                except ValueError:
+                    return self.headers_for(404, "application/json; charset=utf-8", 0)
+            return self.headers_for(404, "application/json; charset=utf-8", 0)
         if self.command == "GET":
             if action == "state":
                 return self.respond(store.read())
+            if action == "media-ids":
+                return self.respond({"ids": store.media_ids()})
             if action == "example":
                 return self.respond(example_state())
             if action == "search":
@@ -208,7 +240,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({"error": "不存在"}, 404)
         size = int(self.headers.get("Content-Length", 0))
         if action == "media":
-            return self.respond(self.upload(params["ext"][0], size))
+            requested_id = params["id"][0] if "id" in params and params["id"] else None
+            return self.respond(self.upload(params["ext"][0], size, requested_id=requested_id))
         require(0 < size <= 24 * 1024**2, "场景数据过大或为空")
         data = json.loads(self.rfile.read(size))
         require(isinstance(data, dict))
@@ -226,15 +259,16 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
-            self.respond({"error": "服务处理失败，请检查 Mac 服务日志"}, 500)
+            self.respond({"error": "服务处理失败，请检查服务日志"}, 500)
             raise
 
     do_POST = do_GET
+    do_HEAD = do_GET
 
 
-def create_server(address, folder, code):
+def create_server(address, folder, code, role="studio", node_name=None):
     server = ThreadingHTTPServer(address, Handler)
-    server.store = Store(folder, Assistant())
+    server.store = Store(folder, Assistant(), role=role, node_name=node_name)
     server.code = code
     return server
 
@@ -251,6 +285,8 @@ def main():
     parser.add_argument("--host", default=os.getenv("IROOM_HOST") or "127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.getenv("IROOM_PORT") or 8765))
     parser.add_argument("--data", type=Path, default=None)
+    parser.add_argument("--role", choices=("nas", "studio"), default=os.getenv("IROOM_ROLE") or "nas")
+    parser.add_argument("--no-mdns", action="store_true", help="Disable LAN mDNS advertisement")
     args = parser.parse_args()
     require(1 <= args.port <= 65535, "端口号必须在 1 到 65535 之间")
     data_env = os.getenv("IROOM_DATA")
@@ -258,17 +294,33 @@ def main():
     os.umask(0o077)
     code = os.getenv("IROOM_PAIR_CODE") or secrets.token_hex(8)
     require(len(code) >= 8 and code.isascii() and code.isalnum(), "配对码至少 8 位英文字母或数字")
-    with create_server((args.host, args.port), data_dir, code) as http:
+    with create_server((args.host, args.port), data_dir, code, role=args.role) as http:
+        mdns = None
+        if args.host == "0.0.0.0" and not args.no_mdns:
+            try:
+                from tools.studio.mdns import MdnsAdvertiser
+                mdns = MdnsAdvertiser(
+                    http.store.node_name,
+                    http.server_port,
+                    txt={"id": http.store.node_id, "role": args.role},
+                )
+                mdns.start()
+            except Exception:
+                mdns = None
+
         def stop(_signum, _frame):
             threading.Thread(target=http.shutdown, daemon=True).start()
 
         signal.signal(signal.SIGTERM, stop)
         host = socket.gethostname().split(".")[0] + ".local" if args.host == "0.0.0.0" and sys.platform == "darwin" else args.host
-        print(f"iRoom  http://{host}:{args.port}   配对码：{code}", flush=True)
+        print(f"iRoom ({args.role})  http://{host}:{args.port}   配对码：{code}   节点：{http.store.node_id[:8]}", flush=True)
         try:
             http.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            if mdns is not None:
+                mdns.stop()
 
 
 if __name__ == "__main__":

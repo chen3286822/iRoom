@@ -19,6 +19,7 @@ from tools.studio.core import (
     data_dir,
     default_training_steps,
     persistent_pair_code,
+    sync_with_peer,
 )
 
 
@@ -33,20 +34,30 @@ def execute(request, emit, watch=False):
                 path = import_scan(lib, afc, request["name"], data_dir() / "imports")
                 emit({"stage": "imported", "path": str(path)})
         return
+    if action == "sync-peer":
+        home = Path(request["local_home"]) if request.get("local_home") else (data_dir() / "home")
+        sync_with_peer(home, request["address"], request["code"], emit)
+        return
     if action == "share" and watch:
         from tools.studio.mdns import MdnsAdvertiser, lan_ipv4_addresses
 
         home = data_dir() / "home"
         code = persistent_pair_code(home, reset=request.get("reset_code") is True)
         try:
-            server = LocalServer(home, share=True, port=8765, code=code)
+            server = LocalServer(home, share=True, port=8765, code=code, role="studio")
         except OSError:
-            server = LocalServer(home, share=True, port=0, code=code)
+            server = LocalServer(home, share=True, port=0, code=code, role="studio")
         ips = lan_ipv4_addresses()
+        node_id = server.http.store.node_id
         mdns = None
         bonjour_ok = False
         if sys.platform != "darwin":
-            mdns = MdnsAdvertiser(socket.gethostname(), server.http.server_port, ips)
+            mdns = MdnsAdvertiser(
+                socket.gethostname(),
+                server.http.server_port,
+                ips,
+                txt={"id": node_id, "role": "studio"},
+            )
             bonjour_ok = mdns.start()
         try:
             emit(
@@ -57,6 +68,8 @@ def execute(request, emit, watch=False):
                     "addresses": [f"http://{ip}:{server.http.server_port}" for ip in ips],
                     "bonjour": bonjour_ok,
                     "hostname": socket.gethostname(),
+                    "node_id": node_id,
+                    "role": "studio",
                 }
             )
             sys.stdin.buffer.readline()

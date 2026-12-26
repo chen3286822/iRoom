@@ -78,15 +78,35 @@ class Client:
                     stream.close()
                     part.unlink(missing_ok=True)
 
-    def upload(self, path: Path, ext: str) -> str:
+    def media_ids(self) -> set[str]:
+        req = urllib.request.Request(f"{self.base}/media-ids", headers=self._headers())
+        with self.open(req, timeout=30) as r:
+            return set(json.loads(r.read().decode("utf-8")).get("ids", []))
+
+    def upload(self, path: Path, ext: str, media_id: str | None = None) -> str:
+        query = f"ext={ext}" + (f"&id={media_id}" if media_id else "")
         with path.open("rb") as data:
             req = urllib.request.Request(
-                f"{self.base}/media?ext={ext}", data=data,
+                f"{self.base}/media?{query}", data=data,
                 headers=self._headers({"Content-Length": str(path.stat().st_size)}),
                 method="POST",
             )
-            with self.open(req, timeout=300) as r:
+            with self.open(req, timeout=600) as r:
                 return json.loads(r.read().decode("utf-8"))["id"]
+
+    def sync(self, rooms: list, layouts: list, deleted_rooms: dict):
+        body = json.dumps(
+            {"rooms": rooms, "layouts": layouts, "deletedRooms": deleted_rooms},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base}/sync",
+            data=body,
+            headers=self._headers({"Content-Type": "application/json"}),
+            method="POST",
+        )
+        with self.open(req, timeout=60) as r:
+            return json.loads(r.read().decode("utf-8"))
 
     def attach_splat(self, room_id: str, splat_id: str, revision: int):
         body = json.dumps({"revision": revision, "roomId": room_id, "splat": splat_id}).encode("utf-8")

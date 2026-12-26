@@ -22,6 +22,7 @@ from tools.studio.scan import pack
 
 
 def make_irgs_v3_sample(folder: Path, tex_res: int = 16, has_sh3: bool = True) -> tuple[Path, dict]:
+    folder.mkdir(parents=True, exist_ok=True)
     fixture(folder, 3, mode="irgs2")
     ply = folder / "test.ply"
     itex = None
@@ -259,13 +260,18 @@ class M6IntegrationTests(unittest.TestCase):
             parse_questions,
         )
 
-        pkt = build_response_packet("MyPC", "MyPC.local.", 8765, ["192.168.1.50"], ttl=120)
+        pkt = build_response_packet(
+            "MyPC", "MyPC.local.", 8765, ["192.168.1.50"], ttl=120,
+            txt={"id": "node1234", "role": "studio"},
+        )
         _, flags, qd, an, ns, ar = struct.unpack("!HHHHHH", pkt[:12])
         self.assertEqual(flags, 0x8400)
         self.assertEqual(qd, 0)
         self.assertEqual(an, 4)  # PTR + SRV + TXT + A
         self.assertIn(b"_iroom", pkt)
         self.assertIn(b"MyPC", pkt)
+        self.assertIn(b"id=node1234", pkt)
+        self.assertIn(b"role=studio", pkt)
         self.assertIn(struct.pack("!H", 8765), pkt)
         self.assertIn(bytes([192, 168, 1, 50]), pkt)
 
@@ -273,6 +279,165 @@ class M6IntegrationTests(unittest.TestCase):
         query = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + _encode_name(SERVICE_TYPE) + struct.pack("!HH", TYPE_PTR, 1)
         qs = parse_questions(query)
         self.assertEqual(qs, [(SERVICE_TYPE, TYPE_PTR)])
+
+    def test_multi_node_offline_bidirectional_sync_and_tombstones(self):
+        import copy
+        import time
+        from urllib.request import Request, urlopen
+        from tools.studio.core import sync_with_peer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mac_dir = root / "mac_home"
+            win_dir = root / "win_home"
+            nas_dir = root / "nas_home"
+            phone_cache = root / "phone_cache"
+            phone_cache.mkdir()
+
+            frames_zip = root / "kitchen_frames.zip"
+            sample_zip(frames_zip)
+            splat_v1, info_v1 = make_irgs_v3_sample(root / "v1", tex_res=4, has_sh3=False)
+            splat_v2, info_v2 = make_irgs_v3_sample(root / "v2", tex_res=16, has_sh3=True)
+
+            # 1. Mac Studio boots; iPhone uploads kitchen scan + room and syncs
+            mac = LocalServer(mac_dir, port=0, code="111111", role="studio")
+            mac_state = mac.client.state()
+            mac_node_id = mac_state["nodeId"]
+            self.assertEqual(mac_state["role"], "studio")
+            self.assertTrue(mac_node_id)
+
+            frames_id = mac.client.upload(frames_zip, "zip")
+            (phone_cache / f"{frames_id}.zip").write_bytes(frames_zip.read_bytes())
+
+            kitchen = sample()
+            kitchen["id"] = "kitchen"
+            kitchen["name"] = "厨房"
+            kitchen["group"] = "grp_kitchen"
+            kitchen["frames"] = frames_id
+            kitchen["updatedAt"] = "2026-12-26T10:00:00.000Z"
+
+            study = sample()
+            study["id"] = "study"
+            study["name"] = "书房"
+            study["group"] = "grp_study"
+            for s in study["surfaces"]:
+                s["id"] = "st_" + s["id"]
+            for f in study["furniture"]:
+                f["id"] = "st_" + f["id"]
+                for c in f.get("containers", []):
+                    c["id"] = "st_" + c["id"]
+                    for it in c.get("items", []):
+                        it["id"] = "st_" + it["id"]
+            study["updatedAt"] = "2026-12-26T10:00:01.000Z"
+
+            st = mac.client.sync([kitchen, study], [], {})
+            self.assertEqual({r["id"] for r in st["rooms"]}, {"kitchen", "study"})
+
+            # Mac Studio reconstructs splat_v1 and attaches it
+            baseline = target(mac.client.state(), "kitchen")
+            splat_v1_id = publish_model(mac.client, "kitchen", baseline, splat_v1, info_v1["sha256"])
+            mac_after_v1 = mac.client.state()
+            phone_rooms = copy.deepcopy(mac_after_v1["rooms"])
+            phone_deleted = {}
+            # iPhone downloads splat_v1 into unified local cache
+            self.assertEqual(mac.client.download(splat_v1_id, phone_cache / f"{splat_v1_id}.splat"), info_v1["sha256"])
+
+            # Verify HEAD /api/media/<id> works and rejects missing ID
+            head_req = Request(f"{mac.client.base}/media/{splat_v1_id}", headers=mac.client._headers(), method="HEAD")
+            with urlopen(head_req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-Content-SHA256"), info_v1["sha256"])
+
+            # Mac Studio goes OFFLINE
+            mac.close()
+
+            # 2. Windows Studio boots brand-new & empty; iPhone connects and auto-syncs kitchen + splat_v1
+            win = LocalServer(win_dir, port=0, code="222222", role="studio")
+            self.addCleanup(win.close)
+            self.assertNotEqual(win.client.state()["nodeId"], mac_node_id)
+            self.assertEqual(win.client.state()["rooms"], [])
+
+            # iPhone checks GET /api/media-ids and uploads missing media preserving exact IDs
+            win_media = win.client.media_ids()
+            self.assertNotIn(frames_id, win_media)
+            self.assertNotIn(splat_v1_id, win_media)
+            self.assertEqual(win.client.upload(phone_cache / f"{frames_id}.zip", "zip", media_id=frames_id), frames_id)
+            self.assertEqual(win.client.upload(phone_cache / f"{splat_v1_id}.splat", "splat", media_id=splat_v1_id), splat_v1_id)
+            # Re-uploading identical content with same ID is idempotent
+            self.assertEqual(win.client.upload(phone_cache / f"{splat_v1_id}.splat", "splat", media_id=splat_v1_id), splat_v1_id)
+            # Uploading DIFFERENT content under an existing ID must fail with 400
+            with self.assertRaises(HTTPError) as ctx:
+                win.client.upload(splat_v2, "splat", media_id=splat_v1_id)
+            self.assertEqual(ctx.exception.code, 400)
+            # Uploading local_* ID must fail with 400
+            with self.assertRaises(HTTPError) as ctx2:
+                win.client.upload(splat_v2, "splat", media_id="local_bad")
+            self.assertEqual(ctx2.exception.code, 400)
+
+            win_synced = win.client.sync(phone_rooms, [], phone_deleted)
+            self.assertEqual({r["id"] for r in win_synced["rooms"]}, {"kitchen", "study"})
+            win_kitchen = next(r for r in win_synced["rooms"] if r["id"] == "kitchen")
+            self.assertEqual(win_kitchen["splat"], splat_v1_id)
+            rev_after_first = win_synced["revision"]
+
+            # Idempotent second sync does not bump revision
+            win_synced_2 = win.client.sync(phone_rooms, [], phone_deleted)
+            self.assertEqual(win_synced_2["revision"], rev_after_first)
+
+            # 3. Concurrent independent updates:
+            # Windows Studio reconstructs newer splat_v2 while iPhone edits kitchen name & deletes study offline!
+            time.sleep(0.02)
+            win_base = target(win.client.state(), "kitchen")
+            splat_v2_id = publish_model(win.client, "kitchen", win_base, splat_v2, info_v2["sha256"])
+
+            for r in phone_rooms:
+                if r["id"] == "kitchen":
+                    r["name"] = "我的厨房"
+                    r["updatedAt"] = "2099-01-01T00:00:00.000Z"
+            phone_rooms = [r for r in phone_rooms if r["id"] != "study"]
+            phone_deleted["study"] = "2099-01-01T00:00:00.000Z"
+
+            merged_win = win.client.sync(phone_rooms, [], phone_deleted)
+            self.assertEqual([r["id"] for r in merged_win["rooms"]], ["kitchen"])
+            self.assertEqual(merged_win["rooms"][0]["name"], "我的厨房")
+            self.assertEqual(merged_win["rooms"][0]["splat"], splat_v2_id)
+            self.assertIn("study", merged_win["deletedRooms"])
+
+            # 4. Optional NAS boots empty; Windows Studio runs sync-peer to push everything to NAS
+            nas = LocalServer(nas_dir, port=0, code="333333", role="nas")
+            self.addCleanup(nas.close)
+            self.assertEqual(nas.client.state()["role"], "nas")
+
+            sync_events = []
+            execute({
+                "action": "sync-peer",
+                "local_home": str(win_dir),
+                "address": f"http://127.0.0.1:{nas.http.server_port}",
+                "code": "333333",
+            }, sync_events.append)
+            self.assertEqual(sync_events[-1]["stage"], "synced")
+            self.assertGreaterEqual(sync_events[-1]["uploaded"], 2)  # frames + splat_v2
+            nas_state = nas.client.state()
+            self.assertEqual([r["id"] for r in nas_state["rooms"]], ["kitchen"])
+            self.assertEqual(nas_state["rooms"][0]["name"], "我的厨房")
+            self.assertEqual(nas_state["rooms"][0]["splat"], splat_v2_id)
+
+            # 5. Mac Studio comes back online (still has stale splat_v1 and deleted study);
+            # sync_with_peer from NAS (or iPhone) converges Mac Studio without resurrecting study!
+            mac2 = LocalServer(mac_dir, port=0, code="111111", role="studio")
+            self.addCleanup(mac2.close)
+            self.assertEqual(mac2.client.state()["nodeId"], mac_node_id)
+            self.assertEqual({r["id"] for r in mac2.client.state()["rooms"]}, {"kitchen", "study"})
+
+            res = sync_with_peer(mac_dir, f"http://127.0.0.1:{nas.http.server_port}", "333333")
+            self.assertEqual(res["rooms"], 1)
+            mac2_final = mac2.client.state()
+            self.assertEqual([r["id"] for r in mac2_final["rooms"]], ["kitchen"])
+            self.assertEqual(mac2_final["rooms"][0]["name"], "我的厨房")
+            self.assertEqual(mac2_final["rooms"][0]["splat"], splat_v2_id)
+            self.assertIn("study", mac2_final["deletedRooms"])
+            # Mac Studio also now has splat_v2 file locally!
+            self.assertEqual(mac2.client.download(splat_v2_id, root / "mac_v2.splat"), info_v2["sha256"])
 
 
 if __name__ == "__main__":

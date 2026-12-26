@@ -231,7 +231,30 @@ namespace Studio
             if(string.IsNullOrWhiteSpace(Code.Password)) {Problem("请输入家庭服务的配对码。");return;}
             nas.Host=Address.Text.Trim().TrimEnd('/');
             nas.Token=Code.Password;
-            await LoadRooms();
+            await SyncPeerAsync(reloadAfter: true);
+        }
+        async void SyncPeer(object sender,RoutedEventArgs e) => await SyncPeerAsync(reloadAfter: true);
+        async Task SyncPeerAsync(bool reloadAfter)
+        {
+            if(busy || string.IsNullOrEmpty(nas.Host) || string.IsNullOrEmpty(nas.Token)) return;
+            Begin("正在与 NAS / 云端双向同步");
+            try {
+                using(var engine=new Engine(new {action="sync-peer",address=nas.Host,code=nas.Token})) {
+                    Json r;
+                    while((r=await engine.Read())!=null) {
+                        string stage=(string)r["stage"];
+                        if(stage=="syncing") {
+                            string detail=r.ContainsKey("detail") ? (string)r["detail"] : "";
+                            Stage.Text=detail=="upload" ? "正在上传房间与实景到 NAS" : detail=="download" ? "正在从 NAS 拉取房间与实景" : "正在比对家庭状态";
+                        } else if(stage=="synced") {
+                            break;
+                        }
+                    }
+                }
+            } catch(Exception ex) { End(); Resume(); Problem(ex.Message); return; }
+            End();
+            await PollLocalServerAsync();
+            if(reloadAfter) await LoadRooms();
         }
         async void ReadUsb(object sender,RoutedEventArgs e)
         {
@@ -370,9 +393,10 @@ namespace Studio
         {
             bool share=current==phone;
             RoomTitle.Text=share?"局域网手机与房间":"选择要重建的房间";
-            PairHint.Text=share?(bonjourActive?"iPhone 打开 iRoom 点击发现的本机卡片完成配对（配对后永久记住），同步后房间会自动出现。":"在 iPhone 上输入下方地址和配对码，同步后房间会自动出现。"):current.Host;
+            PairHint.Text=share?(bonjourActive?"iPhone 打开 iRoom 即可自动发现并连接本机（支持多台 Studio / NAS 自动同步，不丢数据）。":"在 iPhone 上输入下方地址和配对码，同步后房间会自动出现。"):current.Host;
             PairInfo.Visibility=When(share);
             ResetCodeBtn.Visibility=When(share);
+            SyncPeerBtn.Visibility=When(current==nas);
             Disconnect.Content=share?"关闭共享":"断开连接";
             RoomList.Children.Clear();
             if(!(current.Rooms?.Length>0))

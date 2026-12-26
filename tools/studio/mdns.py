@@ -72,6 +72,18 @@ def _pack_rr(name: str, rtype: int, rclass: int, ttl: int, rdata: bytes) -> byte
     return _encode_name(name) + struct.pack("!HHIH", rtype, rclass, ttl, len(rdata)) + rdata
 
 
+def _pack_txt(txt: dict[str, str] | None) -> bytes:
+    if not txt:
+        return b"\x00"
+    out = bytearray()
+    for key, value in sorted(txt.items()):
+        entry = f"{key}={value}".encode("utf-8")[:255]
+        if entry:
+            out.append(len(entry))
+            out.extend(entry)
+    return bytes(out) if out else b"\x00"
+
+
 def build_response_packet(
     instance_name: str,
     host_fqdn: str,
@@ -79,6 +91,7 @@ def build_response_packet(
     ipv4_list: list[str],
     ttl: int = 120,
     include_meta: bool = False,
+    txt: dict[str, str] | None = None,
 ) -> bytes:
     """Build an RFC 6762 mDNS response packet advertising `_iroom._tcp.local.`."""
     service_fqdn = f"{instance_name}.{SERVICE_TYPE}"
@@ -95,8 +108,7 @@ def build_response_packet(
             struct.pack("!HHH", 0, 0, int(port)) + _encode_name(host_fqdn),
         )
     )
-    # Empty TXT record (RFC 6763 requires a single 0-length byte)
-    answers.append(_pack_rr(service_fqdn, TYPE_TXT, CLASS_FLUSH, ttl, b"\x00"))
+    answers.append(_pack_rr(service_fqdn, TYPE_TXT, CLASS_FLUSH, ttl, _pack_txt(txt)))
     for ip in ipv4_list:
         try:
             packed_ip = socket.inet_aton(ip)
@@ -156,7 +168,13 @@ def lan_ipv4_addresses() -> list[str]:
 class MdnsAdvertiser:
     """Background mDNS responder broadcasting `_iroom._tcp.local.` to LAN iPhones."""
 
-    def __init__(self, instance_name: str, port: int, ipv4_list: list[str] | None = None):
+    def __init__(
+        self,
+        instance_name: str,
+        port: int,
+        ipv4_list: list[str] | None = None,
+        txt: dict[str, str] | None = None,
+    ):
         clean_name = instance_name.replace(".", "-").strip() or "iRoom Studio"
         self.instance_name = clean_name
         host_base = socket.gethostname().split(".")[0] or "iroom-studio"
@@ -164,6 +182,7 @@ class MdnsAdvertiser:
         self.service_fqdn = f"{self.instance_name}.{SERVICE_TYPE}".lower()
         self.port = int(port)
         self.ipv4_list = list(ipv4_list) if ipv4_list is not None else lan_ipv4_addresses()
+        self.txt = dict(txt) if txt else {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._socks: list[socket.socket] = []
@@ -196,20 +215,40 @@ class MdnsAdvertiser:
         socks.append(sock)
         return socks
 
-    def _send_multicast(self, packet: bytes):
+    def _send_multicast_per_interface(self, ttl: int = 120, include_meta: bool = False):
         if not self._socks:
             return
         sock = self._socks[0]
         if self.ipv4_list:
             for ip in self.ipv4_list:
+                # Advertise ONLY this interface's IP on its subnet so LAN iPhones never
+                # receive virtual adapter IPs (WSL / VMware / Hyper-V) as the primary A record.
+                pkt = build_response_packet(
+                    self.instance_name,
+                    self.host_fqdn,
+                    self.port,
+                    [ip],
+                    ttl=ttl,
+                    include_meta=include_meta,
+                    txt=self.txt,
+                )
                 try:
                     sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
-                    sock.sendto(packet, (MDNS_ADDR, MDNS_PORT))
+                    sock.sendto(pkt, (MDNS_ADDR, MDNS_PORT))
                 except OSError:
                     continue
         else:
+            pkt = build_response_packet(
+                self.instance_name,
+                self.host_fqdn,
+                self.port,
+                [],
+                ttl=ttl,
+                include_meta=include_meta,
+                txt=self.txt,
+            )
             try:
-                sock.sendto(packet, (MDNS_ADDR, MDNS_PORT))
+                sock.sendto(pkt, (MDNS_ADDR, MDNS_PORT))
             except OSError:
                 pass
 
@@ -226,11 +265,10 @@ class MdnsAdvertiser:
 
     def _serve(self):
         # Initial RFC 6762 burst announcements
-        pkt = build_response_packet(self.instance_name, self.host_fqdn, self.port, self.ipv4_list, ttl=120)
         for _ in range(3):
             if self._stop.is_set():
                 return
-            self._send_multicast(pkt)
+            self._send_multicast_per_interface(ttl=120)
             if self._stop.wait(1.0):
                 return
 
@@ -240,8 +278,8 @@ class MdnsAdvertiser:
             try:
                 data, _ = sock.recvfrom(4096)
             except socket.timeout:
-                if time.monotonic() - last_announce >= 45.0:
-                    self._send_multicast(pkt)
+                if time.monotonic() - last_announce >= 15.0:
+                    self._send_multicast_per_interface(ttl=120)
                     last_announce = time.monotonic()
                 continue
             except OSError:
@@ -255,11 +293,7 @@ class MdnsAdvertiser:
                     matched = True
                     want_meta = want_meta or meta
             if matched:
-                resp = build_response_packet(
-                    self.instance_name, self.host_fqdn, self.port, self.ipv4_list,
-                    ttl=120, include_meta=want_meta,
-                )
-                self._send_multicast(resp)
+                self._send_multicast_per_interface(ttl=120, include_meta=want_meta)
 
     def start(self) -> bool:
         if not self.ipv4_list:
@@ -275,8 +309,7 @@ class MdnsAdvertiser:
     def stop(self):
         self._stop.set()
         if self._socks:
-            goodbye = build_response_packet(self.instance_name, self.host_fqdn, self.port, self.ipv4_list, ttl=0)
-            self._send_multicast(goodbye)
+            self._send_multicast_per_interface(ttl=0)
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
