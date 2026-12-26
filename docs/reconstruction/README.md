@@ -105,8 +105,9 @@
 
 ## 下一轮优先级
 
-1. **打包与真机日常体验**：如需要桌面 `.app` 安装包可运行 `python3 -m tools.studio.build` 打包新版 macOS `iRoom Studio.app`，并在已连接 iPhone 上走一遍完整采集 → Studio 重建 → 发布 → 手机实时漫游。
-2. **后续可选补齐**：恢复 Windows 桌面 RTX 3070 跨平台核对（`torch_e07_trainer.py`）、新采独立留出房间验收及 M1/M2 剩余产品检查项。
+1. **论文预印本推进（V1 Preprint）**：详见 [论文推进计划](paper_plan.md)——完成 4 组无隐私公开场景采集（书架、桌面、茶几、角落多圈）、RTX 3070 Ti 公开基线（`Brush 0.3.0` + `gsplat` 3DGS/2DGS）与 `LPIPS` / 非生成式 OCR 批跑评测，以及英文 LaTeX 撰写与 Zenodo DOI / arXiv 发布。
+2. **打包与真机日常体验**：如需要桌面 `.app` 安装包可运行 `python3 -m tools.studio.build` 打包新版 macOS `iRoom Studio.app`，并在已连接 iPhone 上走一遍完整采集 → Studio 重建 → 发布 → 手机实时漫游。
+3. **后续可选补齐**：新采独立留出房间验收及 M1/M2 剩余产品检查项。
 
 ## 2026-12-25 · E07 真机验证（iPhone 17 Pro Max · Apple A19 Pro GPU）
 
