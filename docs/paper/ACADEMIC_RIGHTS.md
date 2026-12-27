@@ -7,7 +7,7 @@
 ### 1. 著作权与作者归属
 本目录（`docs/paper/`）所含论文手稿（包括但不限于 `main.tex`、`main.pdf`、`refs.bib`、`figures/` 下的全部图表）以及配套的实验与核心算法实现（包括 `tools/experiments/MetalV2Shaders.metal`、`tools/experiments/MetalV2Trainer.swift`、`tools/experiments/RenderV2Views.swift`、`tools/experiments/v2_ablation_mac.py`、`tools/experiments/make_paper_v2_figures.py` 等），均为独立研究者 **Feifei Chen**（ORCID: [0009-0001-3392-415X](https://orcid.org/0009-0001-3392-415X)，联系邮箱：`chen3286822@gmail.com`）的原创学术研究成果。
 
-- **论文题目**：*Band-Limited Adaptive Textured Surfels: Projective PSF Inverse Imaging, Lie-Algebra Pose Deconvolution, and Nyquist-Optimal Rate-Distortion Allocation*
+- **论文题目**：*Band-Limited Adaptive Textured Surfels: Projective PSF Inverse Imaging, Lie-Algebra Pose Deconvolution, and Nyquist-Matched Rate-Distortion Allocation*（初版提交 `8b11e40` 副标题为 *Nyquist-Optimal*）
 - **版权归属**：Copyright © 2026 Feifei Chen. **保留所有权利（All Rights Reserved）。**
 
 ### 2. 公开时间戳与学术优先权记录
@@ -36,7 +36,7 @@
 ### 1. Authorship and Copyright
 The manuscript located in `docs/paper/` (including `main.tex`, `main.pdf`, `refs.bib`, and all figures in `docs/paper/figures/`), together with its accompanying mathematical derivations, experimental protocols, and reference implementation (`tools/experiments/MetalV2Shaders.metal`, `tools/experiments/MetalV2Trainer.swift`, `tools/experiments/RenderV2Views.swift`, `tools/experiments/v2_ablation_mac.py`, `tools/experiments/make_paper_v2_figures.py`), is the original research work of independent researcher **Feifei Chen** (ORCID: [0009-0001-3392-415X](https://orcid.org/0009-0001-3392-415X), Email: `chen3286822@gmail.com`).
 
-- **Title**: *Band-Limited Adaptive Textured Surfels: Projective PSF Inverse Imaging, Lie-Algebra Pose Deconvolution, and Nyquist-Optimal Rate-Distortion Allocation*
+- **Title**: *Band-Limited Adaptive Textured Surfels: Projective PSF Inverse Imaging, Lie-Algebra Pose Deconvolution, and Nyquist-Matched Rate-Distortion Allocation* (initial commit `8b11e40` subtitled *Nyquist-Optimal*)
 - **Copyright**: Copyright © 2026 Feifei Chen. **All Rights Reserved.**
 
 ### 2. Public Disclosure & Priority Record
@@ -65,7 +65,7 @@ Public visibility of this repository does **not** grant an implicit open-source 
 ```bibtex
 @misc{chen2026bandlimited,
   author       = {Feifei Chen},
-  title        = {Band-Limited Adaptive Textured Surfels: Projective PSF Inverse Imaging, Lie-Algebra Pose Deconvolution, and Nyquist-Optimal Rate-Distortion Allocation},
+  title        = {Band-Limited Adaptive Textured Surfels: Projective PSF Inverse Imaging, Lie-Algebra Pose Deconvolution, and Nyquist-Matched Rate-Distortion Allocation},
   year         = {2026},
   howpublished = {Preprint, GitHub repository \url{https://github.com/chen3286822/iRoom} (commit 8b11e40)},
   note         = {ORCID: 0009-0001-3392-415X}

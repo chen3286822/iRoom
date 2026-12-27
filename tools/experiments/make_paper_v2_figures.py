@@ -165,17 +165,18 @@ def make_fig_teaser(v1_root: Path, v2_root: Path, out_path: Path):
 
 
 def make_fig_ablation_ladder(v1_root: Path, v2_root: Path, out_path: Path):
-    """Fig 2: Layered Pillar 1 -> 2 -> 3 visual + quantitative progression on S1_bookshelf."""
+    """Fig 2: Layered Pillar 1 -> 2 -> 3 visual + quantitative progression on S1_bookshelf (100% consistent with Table 3)."""
     scene = "S1_bookshelf"
     view_i = 1
     stages = [
-        ("V1 Base\n(16x16 + Adam)", v1_root / scene / "tex16_stills_jba_42", True),
-        ("+Pillar 1\n(EWA + Adam)", v2_root / scene / "p1_psf_42", False),
-        ("+P1 + P2C\n(+Diag GN)", v2_root / scene / "p1_p2_gn_42", False),
-        ("+P1 + P2\n(+se(3)+Photo)", v2_root / scene / "p1_p2_full_42", False),
-        ("+P1+P2+P3\nCompact 26.5M", v2_root / scene / "p1_p2_p3_hf_full4k_compact_42", False),
-        ("Ours V2 Full\n(P1+2+3, 2500s)", v2_root / scene / "v2_best_2500_42", False),
-        ("Ground Truth\n(1920px Photo)", None, False),
+        ("V1 Base\n(Bilin+Adam)", v1_root / scene / "tex16_stills_jba_42", True),
+        ("+Pillar 1\n(EWA+Adam)", v2_root / scene / "p1_psf_42", False),
+        ("Bilin + P2C\n(Bilin+GN)", v2_root / scene / "p0_bilin_gn_42", False),
+        ("+P1 + P2C\n(EWA+GN)", v2_root / scene / "p1_p2_gn_42", False),
+        ("+P1 + P2\n(+se(3)+Ph)", v2_root / scene / "p1_p2_full_42", False),
+        ("V2 Compact\n(26.5M, s42)", v2_root / scene / "v2_best_compact_42", False),
+        ("V2 Iso\n(2500s, s42)", v2_root / scene / "v2_best_2500_42", False),
+        ("Ground Truth\n(1920px)", None, False),
     ]
 
     # Collect stats
@@ -195,8 +196,8 @@ def make_fig_ablation_ladder(v1_root: Path, v2_root: Path, out_path: Path):
 
     # Layout: top row = 7 tight zoomed crops on the middle book spines (Photoshop -> WOW! Photoshop -> touch)
     # Bottom row = crisp dual-metric bar/line chart (Vision OCR % bars + Edge Width px curve)
-    cw, ch = 330, 290
-    gap = 12
+    cw, ch = 295, 275
+    gap = 10
     pad = 22
     top_h = 62
     chart_h = 330
@@ -205,17 +206,17 @@ def make_fig_ablation_ladder(v1_root: Path, v2_root: Path, out_path: Path):
     canvas = Image.new("RGB", (W, H), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
 
-    f_hdr = _load_font(20, bold=True)
-    f_sub = _load_font(17, bold=True)
-    f_ax = _load_font(18, bold=False)
+    f_hdr = _load_font(19, bold=True)
+    f_sub = _load_font(16, bold=True)
+    f_ax = _load_font(17, bold=False)
     f_title = _load_font(22, bold=True)
 
     for idx, m in enumerate(metrics):
         x0 = pad + idx * (cw + gap)
         y0 = pad + top_h
-        is_hi = idx in (4, 5)
+        is_hi = idx in (5, 6)
         tc = (0, 118, 107) if is_hi else (30, 36, 44)
-        draw.multiline_text((x0 + 8, pad + 4), m["label"], fill=tc, font=f_hdr, spacing=3)
+        draw.multiline_text((x0 + 6, pad + 4), m["label"], fill=tc, font=f_hdr, spacing=3)
         with Image.open(m["img"]) as im:
             im = im.convert("RGB")
             iw, ih = im.size
@@ -225,12 +226,12 @@ def make_fig_ablation_ladder(v1_root: Path, v2_root: Path, out_path: Path):
         canvas.paste(tile, (x0, y0))
         draw.rectangle([x0, y0, x0 + cw - 1, y0 + ch - 1], outline=(0, 118, 107) if is_hi else (200, 206, 214), width=(3 if is_hi else 1))
         btext = f"OCR {m['ocr']:.1f}% | {m['edge']:.2f}px"
-        _draw_badge(draw, x0 + 8, y0 + ch - 36, btext, f_sub, bg=(0, 118, 107) if is_hi else (32, 40, 48))
+        _draw_badge(draw, x0 + 6, y0 + ch - 34, btext, f_sub, bg=(0, 118, 107) if is_hi else (32, 40, 48))
 
     # Bottom quantitative chart (left y-axis: Vision OCR %, right y-axis: 10-90% Edge Width px)
     cx0, cy0 = pad + 88, pad + top_h + ch + 74
     cx1, cy1 = W - pad - 88, H - pad - 42
-    draw.text((cx0, cy0 - 44), "Layered Mathematical Ablation on S1_bookshelf: Vision OCR (%) vs. 10-90% Edge Width (px)", fill=(25, 32, 40), font=f_title)
+    draw.text((cx0, cy0 - 44), "Incremental Ablation & 2x2 Filter-Optimizer Progression on S1_bookshelf (Seed 42)", fill=(25, 32, 40), font=f_title)
     draw.rectangle([cx0, cy0, cx1, cy1], fill=(249, 250, 252), outline=(190, 196, 205), width=2)
 
     # Horizontal grid lines (0, 25, 50, 75, 100% OCR)
@@ -248,11 +249,13 @@ def make_fig_ablation_ladder(v1_root: Path, v2_root: Path, out_path: Path):
     pts_edge = []
     for idx, m in enumerate(metrics):
         xc = cx0 + int((idx + 0.5) * (cx1 - cx0) / len(metrics))
-        bw = 68
+        bw = 62
         bh = int((cy1 - cy0) * (m["ocr"] / 100.0))
-        bar_c = (155, 165, 175) if idx == 6 else ((0, 138, 124) if idx >= 2 else (100, 130, 160))
+        bar_c = (155, 165, 175) if idx == 7 else ((0, 138, 124) if idx >= 3 else (100, 130, 160))
         if idx == 1:
-            bar_c = (195, 140, 70)  # highlight Adam-EWA theorem dip
+            bar_c = (195, 140, 70)  # highlight Adam-EWA dip
+        elif idx == 2:
+            bar_c = (72, 132, 168)  # highlight Bilinear + GN main effect
         draw.rounded_rectangle([xc - bw // 2, cy1 - bh, xc + bw // 2, cy1], radius=5, fill=bar_c)
         val_t = f"{m['ocr']:.1f}%"
         vb = draw.textbbox((0, 0), val_t, font=f_sub)
@@ -317,10 +320,10 @@ def make_fig_rd_and_floaters(v1_root: Path, v2_root: Path, out_path: Path):
     pts = [
         ("Brush 0.3.0 (6.6M, 0%)", 6.6, 0.0, None, None, (140, 146, 154), (-45, -34)),
         ("Plain 3DGS+JBA+4K (21.0M, 0%)", 21.0, 0.0, None, None, (110, 125, 145), (-30, -34)),
-        ("V1 Compact SH0 (34.9M, 54.1%)", 34.9, 54.1, None, None, (190, 125, 55), (-320, 14)),
-        ("V1 Uniform 16x16 (39.0M, 59.0%)", 39.0, 59.0, None, None, (205, 85, 50), (-30, 18)),
-        ("Ours V2 Compact (26.5M, 72.1% 3-seed)", 26.5, 72.1, 62.3, 77.0, (0, 118, 107), (-350, -56)),
-        ("Ours V2 Iso (43.1M, 78.7% med / 88.5% pk)", 43.1, 78.7, 73.8, 86.9, (0, 90, 82), (-405, -78)),
+        ("V1 Compact SH0 (34.9M, 54.1%, s42)", 34.9, 54.1, None, None, (190, 125, 55), (-405, 12)),
+        ("V1 Uniform 16x16 (39.0M, 57.4% 3-seed)", 39.0, 57.4, 54.1, 59.0, (205, 85, 50), (-195, 56)),
+        ("Ours V2 Compact (26.5M, 72.1% 3-seed)", 26.5, 72.1, 62.3, 77.0, (0, 118, 107), (-350, -60)),
+        ("Ours V2 Iso (43.1M, 78.7% 3-seed)", 43.1, 78.7, 73.8, 86.9, (0, 90, 82), (-360, -82)),
     ]
     # Draw V2 Pareto frontier line + 3-seed min-max error bars
     v2_xy = []
@@ -337,13 +340,13 @@ def make_fig_rd_and_floaters(v1_root: Path, v2_root: Path, out_path: Path):
             v2_xy.append((xx, yy))
     for a, b in zip(v2_xy, v2_xy[1:]):
         draw.line([a, b], fill=(0, 118, 107), width=4)
-    # Highlight Pareto dominance arrow from V1 -> V2 Compact (3-seed median)
+    # Highlight Pareto dominance arrow from 3-seed V1 -> 3-seed V2 Compact
     x_v1 = lx0 + int((lx1 - lx0) * (39.0 / 50.0))
-    y_v1 = ly1 - int((ly1 - ly0) * (59.0 / y_max))
+    y_v1 = ly1 - int((ly1 - ly0) * (57.4 / y_max))
     x_c  = lx0 + int((lx1 - lx0) * (26.5 / 50.0))
     y_c  = ly1 - int((ly1 - ly0) * (72.1 / y_max))
     draw.line([x_v1, y_v1, x_c, y_c], fill=(0, 118, 107), width=3)
-    _draw_badge(draw, (x_v1 + x_c) // 2 + 12, (y_v1 + y_c) // 2 - 22, "-32% Size, +13.1% OCR", f_ax, bg=(0, 118, 107))
+    _draw_badge(draw, (x_v1 + x_c) // 2 + 12, (y_v1 + y_c) // 2 - 22, "-32.1% Size, +14.7% OCR", f_ax, bg=(0, 118, 107))
     for name, sz, ocr, lo, hi, col, (dx, dy) in pts:
         xx = lx0 + int((lx1 - lx0) * (sz / 50.0))
         yy = ly1 - int((ly1 - ly0) * (ocr / y_max))
@@ -365,8 +368,8 @@ def make_fig_rd_and_floaters(v1_root: Path, v2_root: Path, out_path: Path):
     grid_items = [
         ("Brush 0.3.0 Floater Map", v1_root / "S3_sideboard/brush_hd_42/floater1.png", "Float 47.0% | Z 54.9mm", (195, 55, 45)),
         ("w/o LiDAR Priors Floater Map", v1_root / "S3_sideboard/e07_no_lidar_42/floater1.png", "Float 33.2% | Z 41.0mm", (195, 110, 40)),
-        ("Ours LiDAR-Constrained Floater Map", v1_root / "S3_sideboard/tex16_stills_jba_42/floater1.png", "Float 3.0% (-15x vs Brush)", (0, 118, 107)),
-        ("Ours V2 Compact Rendered ROI (25.5M)", v2_root / "S3_sideboard/v2_best_compact_42/roi_aligned1.png", "AlPSNR 20.4dB | EdgeW 6.20px", (0, 118, 107)),
+        ("LiDAR Free-Space Floater Map", v1_root / "S3_sideboard/tex16_stills_jba_42/floater1.png", "Float 3.19% V2 med (-15x vs Brush)", (0, 118, 107)),
+        ("Ours V2 Compact Rendered ROI (25.5M)", v2_root / "S3_sideboard/v2_best_compact_42/roi_aligned1.png", "AlPSNR 20.35dB | EdgeW 6.20px", (0, 118, 107)),
     ]
     for idx, (title, pth, badge, col) in enumerate(grid_items):
         gx = rx0 + (idx % 2) * (pw + 22)

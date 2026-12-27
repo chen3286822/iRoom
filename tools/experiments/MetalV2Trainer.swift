@@ -337,6 +337,7 @@ struct TrainConfig {
     var outPly = ""
     var outTex = ""
     var statsJson = ""
+    var diagOut = ""
     var steps = 1500
     var seed: UInt64 = 42
     var shDegree: UInt32 = 3
@@ -464,6 +465,8 @@ final class MetalTrainer {
     var texelOwnerBuf: MTLBuffer!
     var surfelDiagBuf: MTLBuffer!
     var viewGradBuf: MTLBuffer!
+    var preRdEnergies: [Double] = []
+    var allocResSnap: [Int] = []
 
     // Densification stats
     var grad2dAccumBuf: MTLBuffer!
@@ -1348,7 +1351,7 @@ final class MetalTrainer {
 
     // Pillar 3 helper: run GPU diagnostic pass computing per-surfel (hfErrEnergy, maxNyquist)
     // Scans ALL RGB-D views + ALL 4K stills (tiling full-4K stills cleanly for 100% coverage!)
-    func runSurfelDiagPass(views: [LoadedView], activeSh: UInt32, cfg: TrainConfig, scratchCropBuf: MTLBuffer? = nil, scratchDummyDepth: MTLBuffer? = nil, scratchDummyMask: MTLBuffer? = nil) -> Int {
+    func runSurfelDiagPass(views: [LoadedView], activeSh: UInt32, cfg: TrainConfig, scratchCropBuf: MTLBuffer? = nil, scratchDummyDepth: MTLBuffer? = nil, scratchDummyMask: MTLBuffer? = nil, evalWithTex: Bool = false, viewMatsOverride: [simd_float4x4]? = nil) -> Int {
         let n = numSplats
         memset(surfelDiagBuf.contents(), 0, n * 16)
 
@@ -1364,10 +1367,13 @@ final class MetalTrainer {
                 numSplats: UInt32(n), shDegree: activeSh,
                 depthLambda: 0, freeLambda: 0, normalLambda: 0, surfNormalLambda: 0,
                 ssimWeight: 0, scaleFlatLambda: 0, scaleMaxLambda: 0, scaleMaxThresh: 0.1,
-                useEdgeWeight: 0, normalEdgeMin: 0, texRes: 16, texWeight: 0.0, tightLambda: 0, padTight: 0,
-                psfFilter: 0, psfSigmaPx: cfg.psfSigmaPx, psfRecVar: cfg.psfRecVar, psfThresh: cfg.psfThresh,
+                useEdgeWeight: 0, normalEdgeMin: 0,
+                texRes: evalWithTex ? (adaptiveTexActive ? 0 : UInt32(cfg.texRes)) : 16,
+                texWeight: evalWithTex ? 1.0 : 0.0, tightLambda: 0, padTight: 0,
+                psfFilter: evalWithTex ? cfg.psfFilter : 0, psfSigmaPx: cfg.psfSigmaPx, psfRecVar: cfg.psfRecVar, psfThresh: cfg.psfThresh,
                 photoGain: SIMD4<Float>(1, 1, 1, 0), photoBias: SIMD4<Float>(0, 0, 0, 0),
-                poseOptActive: 0, gnCharbEps: cfg.gnCharbEps, adaptiveTex: 1, opacBinLambda: 0.0
+                poseOptActive: 0, gnCharbEps: cfg.gnCharbEps,
+                adaptiveTex: evalWithTex ? (adaptiveTexActive ? 1 : 0) : 1, opacBinLambda: 0.0
             )
             do {
                 let cmd = queue.makeCommandBuffer()!
@@ -1462,8 +1468,9 @@ final class MetalTrainer {
             cmd.waitUntilCompleted()
         }
 
-        for view in views {
+        for (vIdx, view) in views.enumerated() {
             let m = view.meta
+            let vm = viewMatsOverride?[vIdx] ?? view.viewMat
             if let fs = view.fullStill, let cropBuf = scratchCropBuf, let dB = scratchDummyDepth, let mB = scratchDummyMask {
                 // Tile full 4K still across 4x3 grid (100% spatial coverage!)
                 let nx = max(1, (fs.width + fs.cropW - 1) / fs.cropW)
@@ -1473,11 +1480,11 @@ final class MetalTrainer {
                     for tx in 0..<nx {
                         let x0 = (nx > 1) ? ((tx * (fs.width - fs.cropW)) / (nx - 1)) : 0
                         sliceFullStillCrop(src: fs, x0: x0, y0: y0, dstRgbEdge: cropBuf)
-                        diagSingle(viewMat: view.viewMat, w: fs.cropW, h: fs.cropH, fx: m.fx, fy: m.fy, cx: m.cx - Float(x0), cy: m.cy - Float(y0), rgbBuf: cropBuf, dBuf: dB, mBuf: mB)
+                        diagSingle(viewMat: vm, w: fs.cropW, h: fs.cropH, fx: m.fx, fy: m.fy, cx: m.cx - Float(x0), cy: m.cy - Float(y0), rgbBuf: cropBuf, dBuf: dB, mBuf: mB)
                     }
                 }
             } else {
-                diagSingle(viewMat: view.viewMat, w: m.w, h: m.h, fx: m.fx, fy: m.fy, cx: m.cx, cy: m.cy, rgbBuf: view.rgbEdgeBuf, dBuf: view.depthBuf, mBuf: view.maskBuf)
+                diagSingle(viewMat: vm, w: m.w, h: m.h, fx: m.fx, fy: m.fy, cx: m.cx, cy: m.cy, rgbBuf: view.rgbEdgeBuf, dBuf: view.depthBuf, mBuf: view.maskBuf)
             }
         }
         return totalPasses
@@ -1643,6 +1650,8 @@ final class MetalTrainer {
             if evalLambda(mid).bytes > budgetBytes { lo = mid } else { hi = mid }
         }
         let allocRes = evalLambda(hi).chosen
+        self.preRdEnergies = energies
+        self.allocResSnap = allocRes
 
         // Build packed TexMeta + texelOwner and allocate compact texture buffers
         var hist: [Int: Int] = [0: 0, 4: 0, 8: 0, 16: 0, 32: 0]
@@ -2561,6 +2570,11 @@ func runTrain(_ cfg: TrainConfig) throws {
 
     var lastRgbLoss: Float = 0
     var lastGeomLoss: Float = 0
+    var diagStillGrad: [Double] = [], diagRgbdGrad: [Double] = []
+    var diagStillHess: [Double] = [], diagRgbdHess: [Double] = []
+    var diagStillStep: [Double] = [], diagRgbdStep: [Double] = []
+    var diagStillObs: [Double] = [], diagRgbdObs: [Double] = []
+    var diagTexBefore: [Float] = []
 
     for step in 1...cfg.steps {
         let vIdx = nextViewIdx(step: step)
@@ -2671,7 +2685,61 @@ func runTrain(_ cfg: TrainConfig) throws {
         let res = trainer.forwardAndBackward(view: activeView, uniforms: u, runBackward: true)
         lastRgbLoss = Float(res.rgbLoss)
         lastGeomLoss = Float(res.geomLoss)
+        let sampleDiag = (!cfg.diagOut.isEmpty && inStage2 && (step == cfg.texStart + 10 || step % 10 == 0))
+        let activeTexelsNow = trainer.adaptiveTexActive ? trainer.totalAdaptiveTexels : (trainer.numSplats * trainer.texRes * trainer.texRes)
+        if sampleDiag && activeTexelsNow > 0 {
+            let cnt = activeTexelsNow * 3
+            if diagTexBefore.count != cnt { diagTexBefore = [Float](repeating: 0, count: cnt) }
+            let tPtr = trainer.texBuf.contents().assumingMemoryBound(to: Float.self)
+            diagTexBefore.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress!.update(from: tPtr, count: cnt)
+            }
+        }
         trainer.stepAdam(step: step, cfg: cfg, viewPixels: activeW * activeH)
+        if sampleDiag && activeTexelsNow > 0 {
+            let gPtr = trainer.gTexBuf.contents().assumingMemoryBound(to: Float.self)
+            let hPtr = trainer.hTexCurBuf.contents().assumingMemoryBound(to: Float.self)
+            let tPtr = trainer.texBuf.contents().assumingMemoryBound(to: Float.self)
+            let scaleHW3 = Double(3 * max(1, activeW * activeH))
+            var gNorms: [Double] = []
+            var hVals: [Double] = []
+            var dNorms: [Double] = []
+            gNorms.reserveCapacity(4096)
+            hVals.reserveCapacity(4096)
+            dNorms.reserveCapacity(4096)
+            for q in 0..<activeTexelsNow {
+                let gx = Double(gPtr[3*q]), gy = Double(gPtr[3*q+1]), gz = Double(gPtr[3*q+2])
+                let hVal = gnNow ? Double(hPtr[q]) : 0.0
+                let gMag = sqrt(gx*gx + gy*gy + gz*gz)
+                let observed = gnNow ? (hVal > 0.0) : (gMag > 0.0)
+                if !observed { continue }
+                gNorms.append(scaleHW3 * gMag)
+                if gnNow { hVals.append(scaleHW3 * hVal) }
+                let dx = Double(tPtr[3*q] - diagTexBefore[3*q])
+                let dy = Double(tPtr[3*q+1] - diagTexBefore[3*q+1])
+                let dz = Double(tPtr[3*q+2] - diagTexBefore[3*q+2])
+                dNorms.append(sqrt(dx*dx + dy*dy + dz*dz))
+            }
+            if !gNorms.isEmpty {
+                gNorms.sort(); dNorms.sort()
+                let gMed = gNorms[gNorms.count / 2]
+                let dMed = dNorms[dNorms.count / 2]
+                let hMed: Double
+                if !hVals.isEmpty {
+                    hVals.sort()
+                    hMed = hVals[hVals.count / 2]
+                } else {
+                    hMed = 0.0
+                }
+                if isStill {
+                    diagStillGrad.append(gMed); diagStillStep.append(dMed); diagStillObs.append(Double(gNorms.count))
+                    if gnNow { diagStillHess.append(hMed) }
+                } else {
+                    diagRgbdGrad.append(gMed); diagRgbdStep.append(dMed); diagRgbdObs.append(Double(gNorms.count))
+                    if gnNow { diagRgbdHess.append(hMed) }
+                }
+            }
+        }
 
         // Pillar 2A & 2B: Update per-capture se(3) pose & affine photometry with trust region & zero-mean gauge anchor
         if poseNow != 0 || photoNow {
@@ -2759,6 +2827,78 @@ func runTrain(_ cfg: TrainConfig) throws {
     }
 
     // Final prune of invisible splats before export
+    if !cfg.diagOut.isEmpty {
+        func medOf(_ xs: [Double]) -> Double {
+            if xs.isEmpty { return 0.0 }
+            let s = xs.sorted()
+            return s[s.count / 2]
+        }
+        let sGrad = medOf(diagStillGrad), rGrad = medOf(diagRgbdGrad)
+        let sHess = medOf(diagStillHess), rHess = medOf(diagRgbdHess)
+        let sStep = medOf(diagStillStep), rStep = medOf(diagRgbdStep)
+        var diagPayload: [String: Any] = [
+            "psf_filter": cfg.psfFilter,
+            "gn_tex": cfg.gnTex,
+            "adaptive_rd": cfg.adaptiveRd,
+            "still_samples": diagStillGrad.count,
+            "rgbd_samples": diagRgbdGrad.count,
+            "still_grad_med": sGrad,
+            "rgbd_grad_med": rGrad,
+            "grad_ratio_4k_over_rgbd": rGrad > 0 ? (sGrad / rGrad) : 0.0,
+            "still_hess_med": sHess,
+            "rgbd_hess_med": rHess,
+            "hess_ratio_4k_over_rgbd": rHess > 0 ? (sHess / rHess) : 0.0,
+            "still_step_med": sStep,
+            "rgbd_step_med": rStep,
+            "step_ratio_4k_over_rgbd": rStep > 0 ? (sStep / rStep) : 0.0,
+            "still_obs_texels_med": medOf(diagStillObs),
+            "rgbd_obs_texels_med": medOf(diagRgbdObs)
+        ]
+        if trainer.adaptiveTexActive && !trainer.preRdEnergies.isEmpty && trainer.preRdEnergies.count == trainer.numSplats {
+            let curViewMats: [simd_float4x4] = views.indices.map { idx in
+                (cfg.poseOpt != 0) ? captures[viewCapIdx[idx]].curView : views[idx].viewMat
+            }
+            _ = trainer.runSurfelDiagPass(
+                views: views, activeSh: cfg.shDegree, cfg: cfg,
+                scratchCropBuf: scratchCropBuf, scratchDummyDepth: scratchDummyDepth, scratchDummyMask: scratchDummyMask,
+                evalWithTex: true, viewMatsOverride: curViewMats
+            )
+            let diagP = trainer.surfelDiagBuf.contents().assumingMemoryBound(to: SurfelDiagCPU.self)
+            var rdTiers: [[String: Any]] = []
+            for r in [0, 4, 8, 16, 32] {
+                var cnt = 0
+                var sumPre = 0.0, sumPost = 0.0
+                var ratios: [Double] = []
+                for k in 0..<trainer.numSplats {
+                    if trainer.allocResSnap[k] != r { continue }
+                    let pre = trainer.preRdEnergies[k]
+                    let post = diagP[k].errEnergy.isFinite ? max(0.0, Double(diagP[k].errEnergy)) : 0.0
+                    cnt += 1
+                    sumPre += pre
+                    sumPost += post
+                    if pre > 1e-4 {
+                        ratios.append(post / pre)
+                    }
+                }
+                ratios.sort()
+                let medRatio = ratios.isEmpty ? 0.0 : ratios[ratios.count / 2]
+                let modelFactor = (r == 0) ? 1.0 : (1.0 / (1.0 + pow(Double(r) / 4.0, 2.0)))
+                rdTiers.append([
+                    "res": r,
+                    "count": cnt,
+                    "sum_pre": sumPre,
+                    "sum_post": sumPost,
+                    "sum_ratio": sumPre > 0 ? (sumPost / sumPre) : 0.0,
+                    "median_ratio": medRatio,
+                    "surrogate_factor": modelFactor
+                ])
+            }
+            diagPayload["rd_distortion_tiers"] = rdTiers
+        }
+        let dData = try JSONSerialization.data(withJSONObject: diagPayload, options: [.prettyPrinted])
+        try dData.write(to: URL(fileURLWithPath: cfg.diagOut))
+    }
+
     let opcP = trainer.opacBuf.contents().assumingMemoryBound(to: Float.self)
     var validCount = 0
     for i in 0..<trainer.numSplats {
@@ -2809,6 +2949,7 @@ while i < args.count {
     case "--out": cfg.outPly = args[i+1]; i += 2
     case "--out-tex": cfg.outTex = args[i+1]; i += 2
     case "--stats": cfg.statsJson = args[i+1]; i += 2
+    case "--diag-out": cfg.diagOut = args[i+1]; i += 2
     case "--steps": cfg.steps = Int(args[i+1])!; i += 2
     case "--seed": cfg.seed = UInt64(args[i+1])!; i += 2
     case "--sh-degree": cfg.shDegree = UInt32(args[i+1])!; i += 2

@@ -52,6 +52,17 @@ V2_ARMS = {
         rd_budget_mib=0.0,
         steps=1500,
     ),
+    "p0_bilin_gn": dict(
+        label="V1 Bilinear + Pillar 2C (Diagonal Gauss-Newton Texels, no EWA)",
+        tex_res=16,
+        psf_filter=0,
+        pose_opt=0,
+        photo_affine=0,
+        gn_tex=1,
+        adaptive_rd=0,
+        rd_budget_mib=0.0,
+        steps=1500,
+    ),
     "p1_p2_gn": dict(
         label="V1 + Pillar 1 + Pillar 2C (Diagonal Gauss-Newton Texels)",
         tex_res=16,
@@ -433,6 +444,7 @@ def train_and_eval_v2_arm(
     out_arm_dir: Path,
     bins: tuple[Path, Path, Path, Path],
     steps_override: int | None = None,
+    diag_out: Path | None = None,
 ) -> dict:
     trainer_bin, render_bin, shader_copy, ocr_bin = bins
     out_arm_dir.mkdir(parents=True, exist_ok=True)
@@ -508,6 +520,8 @@ def train_and_eval_v2_arm(
         ]:
             if k_cfg in arm_cfg:
                 cmd.extend([cli_flag, str(arm_cfg[k_cfg])])
+        if diag_out is not None:
+            cmd.extend(["--diag-out", str(diag_out)])
         t0 = time.time()
         with (out_arm_dir / "train.log").open("w") as logf:
             subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT, check=True)
