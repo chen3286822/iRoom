@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from tools.experiments.paper_eval_mac import (
     build_leak_free_split,
     export_latex_tables,
     measure_ruler_scale_mm,
+    score_ocr_text,
 )
 from tools.studio.scan import pack
 
@@ -76,6 +78,16 @@ class PaperEvalMacAndSwiftTests(unittest.TestCase):
         res_empty = measure_ruler_scale_mm(z_zero, (270.0, 240.0), (320.0, 240.0), (fx, fy, cx, cy), true_mm=100.0)
         self.assertIsNone(res_empty["pred_mm"])
         self.assertIsNone(res_empty["abs_err_mm"])
+
+    def test_score_ocr_text_phrase_mode(self):
+        gt = "氟比洛芬凝胶贴膏|FlurbiprofenCataplasms"
+        self.assertEqual(score_ocr_text("", gt), 0.0)
+        # Extra true surrounding text should not penalize target phrases
+        noisy = "其他包装小字 氟比洛芬凝胶贴膏 Flurbiprofen Cataplasms 更多说明文字"
+        self.assertAlmostEqual(score_ocr_text(noisy, gt), 1.0, places=5)
+        # Missing one of two phrases reduces score proportionally
+        partial = "氟比洛芬凝胶贴膏"
+        self.assertLess(score_ocr_text(partial, gt), 0.4)
 
     def test_frozen_scene_pose_alignment_recovers_rigid_shift(self):
         # Create a rich multi-frequency textured plane at z = 1.0 m so SIFT finds abundant keypoints
@@ -187,6 +199,10 @@ import Foundation
         let syncedJSON = #"{"stage":"synced","rooms":3,"revision":7,"uploaded":2,"downloaded":1,"peer_node":"Win3070","peer_role":"studio"}"#.data(using: .utf8)!
         let e2 = try JSONDecoder().decode(StudioEvent.self, from: syncedJSON)
         precondition(e2.stage == "synced" && e2.rooms == nil && e2.syncedRooms == 3 && e2.uploaded == 2 && e2.downloaded == 1 && e2.peer_node == "Win3070")
+
+        let prepJSON = #"{"stage":"prepare","detail":"ba_map","message":"正在执行全局闭环对齐（已对齐 40 / 180 张）","progress":0.55}"#.data(using: .utf8)!
+        let e3 = try JSONDecoder().decode(StudioEvent.self, from: prepJSON)
+        precondition(e3.stage == "prepare" && e3.detail == "ba_map" && e3.message?.contains("40 / 180") == true && abs((e3.progress ?? 0) - 0.55) < 1e-6)
         print("StudioEvent OK")
     }
 }
@@ -209,6 +225,46 @@ import Foundation
             )
             out = subprocess.check_output([str(binary)], text=True)
             self.assertIn("StudioEvent OK", out)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and os.environ.get("IROOM_RUN_GPU_TESTS") == "1",
+        "macOS Metal GPU required (set IROOM_RUN_GPU_TESTS=1)",
+    )
+    def test_metal_v2_gradcheck_passes_all_108(self):
+        with tempfile.TemporaryDirectory() as td:
+            v2_trainer = Path(td) / "v2_trainer"
+            subprocess.run(
+                [
+                    "xcrun",
+                    "swiftc",
+                    "-O",
+                    str(ROOT / "tools/experiments/MetalV2Trainer.swift"),
+                    "-o",
+                    str(v2_trainer),
+                ],
+                check=True,
+            )
+            out = subprocess.check_output(
+                [
+                    str(v2_trainer),
+                    "--mode",
+                    "gradcheck",
+                    "--shader",
+                    str(ROOT / "tools/experiments/MetalV2Shaders.metal"),
+                ],
+                text=True,
+            )
+            self.assertNotIn("FAIL", out)
+            for tag in (
+                "GRADCHECK PASSED (58/58)",
+                "TEX GRADCHECK PASSED (12/12)",
+                "PSF-EWA GRADCHECK PASSED (15/15)",
+                "POSE-SE3 GRADCHECK PASSED (6/6)",
+                "PHOTO GRADCHECK PASSED (6/6)",
+                "GN HESSIAN CHECK PASSED",
+                "P3-ADAPT GRADCHECK PASSED (11/11)",
+            ):
+                self.assertIn(tag, out)
 
 
 if __name__ == "__main__":

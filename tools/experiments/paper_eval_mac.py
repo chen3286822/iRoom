@@ -193,10 +193,15 @@ def build_leak_free_split(
         if len(candidates) <= max_train:
             train_list = list(candidates)
         else:
-            # Uniform coverage across entire trajectory while prioritizing frames with 4K stills
-            idx = np.linspace(0, len(candidates) - 1, max_train)
-            picked = sorted({candidates[int(round(x))] for x in idx})
-            train_list = picked
+            # Uniform coverage across entire trajectory while always retaining safe 4K still frames
+            still_cands = [i for i in candidates if "still" in rows[i]]
+            picked_set = set(still_cands[: max(0, max_train // 2)])
+            need = max(0, max_train - len(picked_set))
+            rem = [i for i in candidates if i not in picked_set]
+            if need > 0 and rem:
+                idx = np.linspace(0, len(rem) - 1, min(need, len(rem)))
+                picked_set.update(rem[int(round(x))] for x in idx)
+            train_list = sorted(picked_set)
 
         train_set = set(train_list)
         unused_list = [i for i in candidates if i not in train_set]
@@ -254,6 +259,7 @@ def build_leak_free_split(
 
     plan = dict(
         scan=str(scan_path.name),
+        sha256=scan_sha,
         scan_sha256=scan_sha,
         total_frames=n,
         train=train_list,
@@ -262,6 +268,7 @@ def build_leak_free_split(
         unused=unused_list,
         seed=seed,
         points3d_count=int(len(all_pts)),
+        cloud_sha256=ply_sha,
         points3d_sha256=ply_sha,
     )
     (out_dir / "split.json").write_text(json.dumps(plan, indent=2, ensure_ascii=False))
@@ -483,6 +490,43 @@ def _render_views_metal(
     return out
 
 
+def _norm_ocr_alnum(text: str) -> str:
+    return "".join(ch.upper() for ch in text if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+
+
+def _semi_global_edit_distance(ref: str, pred: str) -> int:
+    """Minimum Levenshtein distance between `ref` and any contiguous substring of `pred`."""
+    m, n = len(ref), len(pred)
+    if m == 0:
+        return 0
+    if n == 0:
+        return m
+    prev = [0] * (n + 1)
+    for i in range(1, m + 1):
+        curr = [i] + [0] * n
+        rc = ref[i - 1]
+        for j in range(1, n + 1):
+            cost = 0 if rc == pred[j - 1] else 1
+            curr[j] = min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+        prev = curr
+    return min(prev)
+
+
+def score_ocr_text(pred: str, gt_text: str) -> float:
+    """Character accuracy in [0, 1]. Supports `|`-separated target phrases for multi-line ROIs."""
+    if "|" not in gt_text:
+        return char_accuracy(pred, gt_text)
+    phrases = [_norm_ocr_alnum(p) for p in gt_text.split("|") if _norm_ocr_alnum(p)]
+    if not phrases:
+        return 0.0
+    p_norm = _norm_ocr_alnum(pred)
+    if not p_norm:
+        return 0.0
+    total_chars = sum(len(x) for x in phrases)
+    total_ed = sum(min(len(x), _semi_global_edit_distance(x, p_norm)) for x in phrases)
+    return max(0.0, 1.0 - total_ed / max(1, total_chars))
+
+
 def _default_roi(w: int, h: int) -> list[int]:
     cw = ((w // 3) // 8) * 8
     ch = ((h // 3) // 8) * 8
@@ -636,8 +680,8 @@ def evaluate_paper_model(
 
             ocr_raw_str = ocr_map.get(str(tmp / f"ocr_raw_{i}.png"), "")
             ocr_al_str = ocr_map.get(str(tmp / f"ocr_al_{i}.png"), "")
-            ocr_raw_acc = char_accuracy(ocr_raw_str, gt_text) * 100.0 if gt_text else None
-            ocr_al_acc = char_accuracy(ocr_al_str, gt_text) * 100.0 if gt_text else None
+            ocr_raw_acc = score_ocr_text(ocr_raw_str, gt_text) * 100.0 if gt_text else None
+            ocr_al_acc = score_ocr_text(ocr_al_str, gt_text) * 100.0 if gt_text else None
 
             # Optional physical ruler scale error (mm) on S2 desk_manual
             ruler_errs = []

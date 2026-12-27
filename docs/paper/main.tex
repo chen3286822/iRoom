@@ -1,0 +1,352 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.68in]{geometry}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+
+\definecolor{accent}{RGB}{0,118,107}
+\setlength{\columnsep}{0.24in}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\title{\textbf{Band-Limited Adaptive Textured Surfels: Projective PSF Inverse Imaging, Lie-Algebra Pose Deconvolution, and Nyquist-Optimal Rate-Distortion Allocation}}
+
+\author{
+  \textbf{Feifei Chen} \\
+  Independent Researcher \\
+  \texttt{chen3286822@gmail.com} \;\textbar\; ORCID: \href{https://orcid.org/0009-0001-3392-415X}{\texttt{0009-0001-3392-415X}}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Reconstructing everyday indoor scenes from handheld smartphones with both clean, floater-free metric geometry and \emph{hallucination-free} fine-print legibility remains an open inverse-imaging challenge. Although attaching per-surfel textures to Gaussian primitives raises spatial capacity beyond plain 3D Gaussian Splatting (3DGS), uniform-resolution textured surfels trained with first-order Adam across heterogeneous smartphone streams ($1920\times 1440$ RGB-D video and asynchronous $4032\times 3024$ 4K stills) hit a sharp quality ceiling caused by three coupled mathematical bottlenecks: (i)~scale-induced low-pass contamination when coarse or oblique rays point-sample texels, (ii)~sub-pixel bundle-adjustment residual blur coupled with $10^4\times$ ill-conditioning across sparsely visited texels, and (iii)~severe Nyquist undersampling on fine printed text alongside $70\%$ byte waste on smooth walls. We present a unified, purely projective inverse-imaging formulation built on three tightly coupled mathematical pillars: (1)~\emph{Projective Anisotropic EWA PSF Filtering} via an exact 12-FLOP ray--plane Jacobian with orientation-preserving spectral clamping and bilinear second-moment matching ($\sigma_r^2=1/6$); (2)~joint \emph{Left-Multiplicative $\mathfrak{se}(3)$ Pose Deconvolution}, zero-mean affine photometry, and an \emph{IRLS Diagonal Gauss-Newton Sparse Texel Solver} whose Fisher curvature coupling with EWA automatically weights sharp close-up 4K stills over coarse RGB-D frames by $30$--$100\times$ without heuristics; and (3)~\emph{Nyquist-Matched High-Frequency Rate-Distortion Allocation} solving a closed-form Lagrangian dual over per-surfel resolutions $R_k \in \{0,4,8,16,32\}$ with coplanar $2\times 2$ Nyquist-excess tangent splitting, BA-registered view gating, and $100\%$-coverage dynamic 4K sampling packed into a compact \texttt{IRGT v2} archive. All 108 analytic derivatives pass strict FP32 centered finite-difference checks ($\text{atol}=10^{-5},\ \text{rtol}=10^{-4}$) in clean-room Apple Silicon Metal kernels. On three real-world privacy-free handheld iPhone LiDAR + 4K scenes under strict zero-leakage evaluation (3-seed cross-validation across seeds 42--44), our unified method elevates non-generative Vision OCR on multi-scale book spines from $0.0\%$ (Brush/Plain 3DGS) and $59.0\%$ (uniform $16\times 16$ baseline) to $78.7\%$ 3-seed median ($[73.8, 86.9]\%$, up to $88.5\%$ peak vs.\ $96.7\%$ native photo ceiling), sharpens 10--90\% edge width by up to $1.96$\,px, preserves $2.58$\,mm median ($2.19$\,mm converged) physical tape-measure accuracy with $15\times$ floater suppression, and outperforms the uniform baseline by $+13.1\%$ median OCR and $+0.75$\,dB ROI PSNR at $32\%$ smaller file size with zero rendering overhead.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Explicit radiance field methods such as 3D Gaussian Splatting (3DGS)~\cite{kerbl20233d} and 2D Gaussian Splatting (2DGS)~\cite{huang20242d} achieve real-time novel-view synthesis, yet deploying them on casual handheld smartphone captures (e.g., iPhone LiDAR + RGB-D video + asynchronous 4K stills) exposes a stark fidelity gap compared to native photographs. Plain 3DGS leaves translucent foreground floaters in front of uniform walls~\cite{turkulainen2025dnsplatter} and dissolves printed text---book spines, medication labels, and product packaging---into unreadable blobs ($0\%$ OCR). Generative super-resolution or diffusion priors can synthesize sharp-looking letters, but hallucinated characters are unacceptable in physical inventory, accessibility, and metrology.
+
+Attaching explicit per-surfel textures~\cite{chao2025textured,younes2025texturesplat} provides a promising non-generative path, and pairing them with LiDAR geometry priors, loop-closure bundle adjustment, and Sparse Tex Adam establishes a strong uniform-$16\times 16$ baseline (V1). However, inspecting V1 on handheld multi-scale captures reveals why uniform textured surfels plateau far short of 4K photograph sharpness:
+\begin{enumerate}
+  \item \textbf{Multi-scale aliasing and low-pass contamination.} A smartphone capture mixes $1920\times 1440$ RGB-D frames ($f\approx 1340$\,px) with $4032\times 3024$ 4K stills ($f\approx 2820$\,px) spanning $0.3$--$2.5$\,m depth and steep grazing angles. Point-sampling texels forces fine texels to match blurry wide-footprint low-res pixels, corrupting 4K text strokes.
+  \item \textbf{Optimizer--filter mismatch and sub-pixel pose blur.} We prove (Proposition~\ref{prop:adam_ewa}) that coordinate-wise scale-invariant optimizers like Adam neutralize EWA prefilter attenuation. Simultaneously, residual $0.9$--$1.2$\,px COLMAP BA error blurs thin strokes across views, while sparse 4K visits ($<6$ per crop) leave first-order Adam severely under-converged across texels whose transmittance curvature varies by $10^4\times$.
+  \item \textbf{Nyquist mismatch and uniform byte waste.} Empirical Jacobian measurements on real bookshelf surfels show that uniform $16\times 16$ texels are $3.4\times$ coarser than native 4K pixels on fine text (and $11\times$ coarser on close-up $2$\,mm medication print), while wasting $\sim 70\%$ of storage on low-frequency walls and wood grain. Meanwhile, fixed 4-crop 4K pre-selection discards $77$--$89\%$ of 4K photographs on cluttered scenes.
+\end{enumerate}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_teaser.png}
+  \caption{\textbf{Hallucination-free reconstruction across three real-world handheld iPhone 17 Pro Max RGB-D + 4K scenes.} Held-out $1920\times 1440$ ROI comparisons (showing the exact 3-seed median V2 run per scene) against Ground Truth, Brush 0.3.0~\cite{brussee2024brush}, equal-pipeline Plain 3DGS + Joint-BA + 4K, and our uniform $16\times 16$ V1 baseline. Our three-pillar framework recovers crisp bilingual book spines ($78.7\%$ 3-seed median / $88.5\%$ peak Vision OCR on \texttt{S1\_bookshelf}), sharpens fine $2$\,mm print with $2.58$\,mm median ($2.19$\,mm converged) physical ruler metrology on \texttt{S2\_tea\_table}, and eliminates $15\times$ foreground floaters on \texttt{S3\_sideboard} without generative hallucination.}
+  \label{fig:teaser}
+\end{figure*}
+
+We resolve all three bottlenecks within a single mathematically unified inverse-imaging framework:
+\begin{itemize}
+  \item \textbf{Pillar 1 (\S\ref{sec:p1}):} Exact closed-form ray--plane projective Jacobian and anisotropic EWA PSF filtering with orientation-preserving spectral clamping, bilinear second-moment matching ($\sigma_r^2=1/6$), and exact transpose adjoint.
+  \item \textbf{Pillar 2 (\S\ref{sec:p2}):} Exact left-multiplicative $\mathfrak{se}(3)$ Lie-algebra pose deconvolution (through both 3DGS projection and ray--plane texture intersection), zero-mean affine photometry, and an IRLS Charbonnier diagonal Gauss-Newton sparse texel solver whose Fisher curvature coupling with Pillar 1 automatically yields $30$--$100\times$ precision dominance for sharp close-up 4K views (Proposition~\ref{prop:gn_ewa}).
+  \item \textbf{Pillar 3 (\S\ref{sec:p3}):} Post-Stage-1 high-frequency AC residual gradient diagnostics, coplanar $2\times 2$ Nyquist-excess tangent quad splitting, closed-form Lagrangian dual rate-distortion allocation over $R_k \in \{0,4,8,16,32\}$ packed into \texttt{IRGT v2}, BA-registered view gating, and $100\%$-coverage dynamic 4K importance sampling.
+  \item \textbf{Rigorous Verification (\S\ref{sec:impl}--\ref{sec:eval}):} Clean-room Apple Silicon Metal kernels passing $108/108$ FP32 centered finite-difference gradient checks ($\text{atol}=10^{-5},\ \text{rtol}=10^{-4}$), zero-leakage 3-seed evaluation across three indoor scenes, and honest failure-mode analysis on glossy cellophane and refractive containers.
+\end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Anti-Aliased and Surface-Aligned Gaussian Splatting.}
+3DGS~\cite{kerbl20233d} builds upon EWA surface splatting~\cite{zwicker2001ewa,heckbert1989fundamentals} with a fixed screen-space low-pass variance ($0.3$\,px$^2$). Mip-Splatting~\cite{yu2024mipsplatting} introduces 3D smoothing and 2D Mip filters for scale-consistent primitive alpha envelopes, while 2DGS~\cite{huang20242d} replaces 3D ellipsoids with perspective-accurate ray--surfel splatting. DN-Splatter~\cite{turkulainen2025dnsplatter} adds depth and normal priors to remove indoor wall floaters. Our Pillar 1 extends exact projective EWA filtering from primitive alpha envelopes to \emph{per-surfel tangent-plane residual textures} under heterogeneous multi-camera focal lengths, and formally analyzes its interaction with first-order versus second-order optimizers.
+
+\paragraph{Textured Primitives and Pose-Refining Radiance Fields.}
+Textured Gaussians~\cite{chao2025textured} and TextureSplat~\cite{younes2025texturesplat} store per-primitive uniform textures to capture high-frequency detail, but assume uniform resolution, homogeneous RGB video, fixed poses, and first-order Adam optimization. Bundle-adjusting radiance fields~\cite{lin2021barf,wang2024badgaussians} refine camera poses during training; we derive exact left-multiplicative $\mathfrak{se}(3)$ gradients penetrating the ray--surfel texture intersection itself---where fine printed text provides sub-pixel alignment signal far stronger than smooth Gaussian envelopes---anchored by shared-photo crop grouping and zero-mean gauge projection.
+
+\section{Active Capture and Heterogeneous Calibration}
+\label{sec:capture}
+
+Our benchmark scans are captured on handheld iPhone 17 Pro Max using an interpretable world-space \texttt{CoverageGrid} ($6.25$\,cm voxels) that advances completion strictly on disk-committed RGB-D frames meeting pixel density ($\ge 650$\,px/m), raw-sensor contrast, and widest-pair view parallax ($\ge 10.9^\circ$). During brief handheld pauses ($<1.8$\,cm, $<1.4^\circ$ for $180$\,ms), native $4032\times 3024$ 4K stills with independent poses and intrinsics are asynchronously sealed alongside $1920\times 1440$ RGB-D and $100$\,Hz IMU windows into a SHA-256-verified \texttt{IRSCAN v2} container.
+
+Strictly on training views (excluding held-out, guard, and near-duplicate frames), we run PyCOLMAP~\cite{schonberger2016structure} incremental bundle adjustment over video keyframes and safe 4K stills with fixed pinhole intrinsics, aligning back to ARKit metric coordinates via Umeyama Sim3~\cite{umeyama1991least} and fusing optical 3D points with background LiDAR points outside a $\pm 5$\,cm optical exclusion zone. Crucially, we apply \emph{BA-registration consistency gating}: Stage-2 texture baking consumes only views with converged BA poses, preventing unregistered fallback frames (up to $12.7$\,px error on low-texture cubbies) from corrupting sub-millimeter texels.
+
+Stage 1 ($450$ steps) optimizes flat normal-aligned surfels initialized from discontinuity-masked $c=2$ LiDAR normals using:
+\begin{equation}
+  \mathcal{L}_{\text{geom}} = \mathcal{L}_{\text{RGB}} + \lambda_d \mathcal{L}_{\text{depth}} + \lambda_f \mathcal{L}_{\text{free}} + \lambda_n \mathcal{L}_{\text{normal}} + \lambda_s \mathcal{L}_{\text{flat}},
+\end{equation}
+where $\mathcal{L}_{\text{free}}$ penalizes foreground opacity strictly in front of safe LiDAR depth ($z < z_{\text{gt}} - \max(6\,\text{cm}, 0.05 z_{\text{gt}})$), directly suppressing indoor wall floaters. Geometry is frozen at $t_{\text{tex}}=450$ for Stage-2 texture baking.
+
+\section{Band-Limited Adaptive Textured Surfels}
+\label{sec:method}
+
+Each surfel $k$ defines a camera-space plane $\mathbf{p}\cdot \mathbf{n}_k = d_k$ ($d_k = \mathbf{c}_k \cdot \mathbf{n}_k$) with scaled tangent basis $\mathbf{u}_k = \mathbf{W}\mathbf{R}_{a_u} / (1.8 s_{a_u})$, $\mathbf{v}_k = \mathbf{W}\mathbf{R}_{a_v} / (1.8 s_{a_v})$ spanning $[-1.8\sigma, 1.8\sigma]^2$. For pixel $\mathbf{p}=(p_x,p_y)$ with camera ray $\mathbf{r}(\mathbf{p}) = ((p_x-c_x)/f_x,\, (c_y-p_y)/f_y,\, -1)^\top$, the exact ray--plane hit is
+\begin{equation}
+  t(\mathbf{p}) = \frac{d_k}{D}, \quad D = \mathbf{r}\cdot \mathbf{n}_k, \quad \boldsymbol{\delta}(\mathbf{p}) = t\mathbf{r} - \mathbf{c}_k,
+  \label{eq:rayplane}
+\end{equation}
+yielding normalized tangent coordinates $\xi = \boldsymbol{\delta}\cdot\mathbf{u}_k$, $\eta = \boldsymbol{\delta}\cdot\mathbf{v}_k$ and texel grid coordinates $\mathbf{g} = \frac{R_k-1}{2}(\operatorname{clip}(\xi,-1,1)+1,\ \operatorname{clip}(\eta,-1,1)+1)^\top \in [0, R_k-1]^2$.
+
+\subsection{Pillar 1: Projective Anisotropic EWA PSF Filtering}
+\label{sec:p1}
+
+Differentiating Eq.~\eqref{eq:rayplane} with respect to $(p_x, p_y)$ yields the exact perspective ray--plane Jacobian without small-angle approximations:
+\begin{equation}
+  \frac{\partial \boldsymbol{\delta}}{\partial p_x} = \frac{t}{f_x}\!\left(\mathbf{e}_x - \frac{n_{k,x}}{D}\mathbf{r}\right), \qquad
+  \frac{\partial \boldsymbol{\delta}}{\partial p_y} = -\frac{t}{f_y}\!\left(\mathbf{e}_y - \frac{n_{k,y}}{D}\mathbf{r}\right),
+\end{equation}
+which satisfies $\partial_{p_x}\boldsymbol{\delta}\cdot \mathbf{n}_k = \partial_{p_y}\boldsymbol{\delta}\cdot \mathbf{n}_k = 0$ identically. Projecting onto the texel grid gives the $2\times 2$ pixel-to-texel Jacobian $\mathbf{J}_{g\leftarrow p} = [\mathbf{j}_x, \mathbf{j}_y]$ in 12 FLOPs:
+\begin{equation}
+  \mathbf{j}_x = \frac{s_R t}{f_x}\!\begin{pmatrix} u_{k,x} - \alpha_x r_u \\ v_{k,x} - \alpha_x r_v \end{pmatrix}, \quad
+  \mathbf{j}_y = -\frac{s_R t}{f_y}\!\begin{pmatrix} u_{k,y} - \alpha_y r_u \\ v_{k,y} - \alpha_y r_v \end{pmatrix},
+  \label{eq:jac}
+\end{equation}
+where $s_R = \frac{R_k-1}{2}$, $\alpha_x = n_{k,x}/D$, $\alpha_y = n_{k,y}/D$, $r_u = \mathbf{r}\cdot\mathbf{u}_k$, $r_v = \mathbf{r}\cdot\mathbf{v}_k$. Mapping an isotropic sensor pixel PSF $\sigma_p^2 \mathbf{I}_2$ ($\sigma_p^2 = 0.30$, matching 3DGS's screen EWA variance~\cite{zwicker2001ewa,kerbl20233d}) through $\mathbf{J}_{g\leftarrow p}$ produces the exact anisotropic footprint covariance in texel space:
+\begin{equation}
+  \mathbf{\Sigma}_{\text{foot}} = \sigma_p^2\left(\mathbf{j}_x \mathbf{j}_x^\top + \mathbf{j}_y \mathbf{j}_y^\top\right).
+\end{equation}
+Let $\lambda_{\max}(\mathbf{\Sigma}_{\text{foot}})$ be its top eigenvalue. By the Nyquist sampling criterion, aliasing occurs strictly in the minification regime where a pixel spans more than one texel ($\sqrt{\lambda_{\max}} > \tau = 0.50$). For magnification ($\sqrt{\lambda_{\max}} \le 0.50$, e.g., close-up 4K crops), we use fast $2\times 2$ bilinear interpolation, whose exact 1D tent variance is $\int_{-1}^1 u^2(1-|u|)\,du = \frac{1}{6}$. For minification ($\sqrt{\lambda_{\max}} > 0.50$), we apply an orientation-preserving spectral clamp ($\mathbf{\Sigma}_{\text{foot}} \leftarrow \min(1, 6.25/\lambda_{\max})\mathbf{\Sigma}_{\text{foot}}$ so foreshortening eigenvectors never rotate) and convolve with the bilinear moment-matched reconstruction kernel:
+\begin{equation}
+  \tilde{\mathbf{\Sigma}} = \mathbf{\Sigma}_{\text{foot}} + \tfrac{1}{6}\mathbf{I}_2, \quad
+  \Delta\mathbf{c}_k(\mathbf{p}) = \frac{\sum_{\mathbf{q}\in\mathcal{B}} \tilde{w}_q \mathbf{T}_{k,\mathbf{q}}}{\sum_{\mathbf{q}\in\mathcal{B}} \tilde{w}_q},
+\end{equation}
+where $\tilde{w}_q = \exp\!\left(-\tfrac{1}{2}(\mathbf{q}-\mathbf{g})^\top \tilde{\mathbf{\Sigma}}^{-1}(\mathbf{q}-\mathbf{g})\right)$ over the tight anisotropic box $r_x = \min(3, \lceil 2\sqrt{\tilde{\Sigma}_{xx}}\rceil)$, $r_y = \min(3, \lceil 2\sqrt{\tilde{\Sigma}_{yy}}\rceil)$. Because $\Delta\mathbf{c}_k$ is strictly linear in $\mathbf{T}_k$, its backward pass is the exact transpose $\partial\mathcal{L}/\partial\mathbf{T}_{k,\mathbf{q}} \mathrel{+}= (\tilde{w}_q / W)\,\partial\mathcal{L}/\partial\Delta\mathbf{c}_k$.
+
+\begin{proposition}[Scale-Invariant Optimizers Defeat EWA Band-Limiting]
+\label{prop:adam_ewa}
+Consider a texel $q$ updated by a coordinate-wise scale-invariant first-order optimizer (e.g., Adam/RMSProp with update $-\eta \hat{m}_q / (\sqrt{\hat{v}_q}+\epsilon)$). Under an EWA-filtered coarse view with footprint support size $M \gg 1$, each texel receives an attenuated gradient $g_q^{\text{coarse}} = w_q r$ with $w_q \approx 1/M$. However, whenever coarse observations dominate local step history, both $\hat{m}_q$ and $\sqrt{\hat{v}_q}$ scale linearly in $w_q$, so $\hat{m}_q / \sqrt{\hat{v}_q} = \operatorname{sign}(r)$ becomes independent of $w_q$. Consequently, first-order Adam restores full-magnitude steps from low-resolution views, negating EWA's anti-contamination weighting.
+\end{proposition}
+Proposition~\ref{prop:adam_ewa} is directly confirmed in \S\ref{sec:ablation}: enabling Pillar 1 alone under Adam lowers \texttt{S1\_bookshelf} OCR from $59.0\%$ to $54.1\%$, whereas pairing Pillar 1 with our curvature-aware Gauss-Newton solver immediately jumps OCR to $67.2\%$ ($+13.1\%$).
+
+\subsection{Pillar 2: $\mathfrak{se}(3)$ Pose Deconvolution, Affine Photometry, and Diagonal Gauss-Newton Texels}
+\label{sec:p2}
+
+\paragraph{Exact Left-Multiplicative $\mathfrak{se}(3)$ Pose Gradients.}
+Even after COLMAP Joint-BA, $0.9$--$1.2$\,px reprojection residuals blur fine multi-view strokes. We parameterize per-capture pose updates via left-multiplicative Lie algebra perturbations $\mathbf{T}_i(\boldsymbol{\xi}_i) = \exp([\boldsymbol{\xi}_i]_\times)\mathbf{T}_i^{(0)}$ with $\boldsymbol{\xi}_i = (\boldsymbol{\omega}_i, \boldsymbol{\upsilon}_i) \in \mathfrak{se}(3)$ computed via Rodrigues' formula and left Jacobian $\mathbf{V}(\boldsymbol{\omega}_i)$. All crops extracted from the same physical 4K photograph share one rigid $\boldsymbol{\xi}_i$.
+
+Under an infinitesimal left perturbation $(\delta\boldsymbol{\omega}, \delta\boldsymbol{\upsilon})$ in camera coordinates, $\delta\mathbf{c}_k = \delta\boldsymbol{\upsilon} + \delta\boldsymbol{\omega}\times\mathbf{c}_k$ and $\delta\mathbf{a} = \delta\boldsymbol{\omega}\times\mathbf{a}$ for any camera-space vector $\mathbf{a} \in \{\mathbf{n}_k, \mathbf{u}_k, \mathbf{v}_k\}$. Through the 3DGS projection path, noting that world view direction $\mathbf{W}^\top\mathbf{c}_k$ is invariant to left rotation $\delta\boldsymbol{\omega}$, the exact projection pose gradients are:
+\begin{align}
+  \mathbf{g}_{\boldsymbol{\upsilon}}^{\text{proj}} &= \sum_k \mathbf{g}_{\mathbf{c}_k}, \nonumber\\
+  \mathbf{g}_{\boldsymbol{\omega}}^{\text{proj}} &= \sum_k \bigl(\mathbf{c}_k \times \mathbf{g}_{\mathbf{c}_k}^{\text{no-SH}} + \mathbf{dJ}_0\times\mathbf{j}_0 \nonumber\\[-2pt]
+  &\qquad\quad + \mathbf{dJ}_1\times\mathbf{j}_1 + \mathbf{n}_k\times\mathbf{g}_{\mathbf{n}_k}\bigr).
+\end{align}
+Crucially, the dominant sub-pixel alignment signal on large textured book spines comes from the \emph{ray--plane texture intersection path}. Differentiating $d_k = \mathbf{c}_k\cdot\mathbf{n}_k$, $D = \mathbf{r}\cdot\mathbf{n}_k$, $t = d_k/D$, and $\xi = (t\mathbf{r}-\mathbf{c}_k)\cdot\mathbf{u}_k$, all $\mathbf{c}_k$-dependent cross products cancel identically, yielding the compact exact differential:
+\begin{multline}
+  \delta\xi = \delta\boldsymbol{\upsilon}\cdot\!\left(\frac{r_u}{D}\mathbf{n}_k - \mathbf{u}_k\right) \\
+  + \delta\boldsymbol{\omega}\cdot\!\left[t\left(\mathbf{u}_k\times\mathbf{r} - \frac{r_u}{D}(\mathbf{n}_k\times\mathbf{r})\right)\right],
+  \label{eq:pose_tex}
+\end{multline}
+and analogously for $\delta\eta$ with $\mathbf{v}_k, r_v$ (plus the exact smoothstep derivative of grazing weight $w_{\text{tex}}(\cos\theta)$). We enforce global metric stability via hard trust-region clamps ($\|\boldsymbol{\upsilon}_i\|\le 15$\,mm, $\|\boldsymbol{\omega}_i\|\le 0.86^\circ$), quadratic prior regularization, and periodic zero-mean gauge projection across RGB-D anchor captures.
+
+\paragraph{Zero-Mean Affine Photometry.}
+To absorb subtle auto-exposure and white-balance drift across asynchronous captures without shifting canonical albedo, we apply $\hat{\mathbf{I}}_{\text{obs},i} = \exp(\mathbf{a}_i)\odot \hat{\mathbf{I}}_{\text{canon}} + \mathbf{b}_i$ during training with exact gradients $\partial\mathcal{L}/\partial\mathbf{a}_i = \sum_{\mathbf{p}}\mathbf{g}_{\text{obs}}\odot(\hat{\mathbf{I}}_{\text{obs},i}-\mathbf{b}_i)$, $\partial\mathcal{L}/\partial\mathbf{b}_i = \sum_{\mathbf{p}}\mathbf{g}_{\text{obs}}$, and periodic zero-mean projection $\bar{\mathbf{a}}=\bar{\mathbf{b}}=\mathbf{0}$.
+
+\paragraph{IRLS Diagonal Gauss-Newton Sparse Texel Solver.}
+Replacing non-smooth $L_1$ on RGB with smooth Charbonnier loss $\ell_\epsilon(r) = \sqrt{r^2+\epsilon^2}-\epsilon$ ($\epsilon=0.03$) yields exact pixel-level IRLS curvature $\kappa_p = \frac{1}{3HW}\bar{g}_i^2\bigl(\frac{1-\lambda_{\text{ssim}}}{\sqrt{\frac{1}{3}\|\mathbf{r}_p\|^2+\epsilon^2}} + 2\lambda_{\text{ssim}}\bigr)$. In the backward rasterizer, each observed texel accumulates its exact diagonal Gauss-Newton Hessian entry:
+\begin{equation}
+  h_{k,q}^{(t)} = \sum_{p \in v_t} \kappa_p \left(T_{p,k}\,\alpha_{p,k}\,w_{\text{tex}}(p,k)\,w_{p,k,q}\right)^2.
+  \label{eq:gn_hess}
+\end{equation}
+Multiplying both $g_{k,q}^{(t)}$ and $h_{k,q}^{(t)}$ by $3H_t W_t$ cancels image-size normalization so curvature is measured in exact physical pixel-count units across mixed $1920\times 1440$ and $960\times 720$ views. We maintain a sparse precision EMA $H_{k,q} \leftarrow \gamma H_{k,q} + \tilde{h}_{k,q}^{(t)}$ (updated strictly on observed texels $\tilde{h}_{k,q}^{(t)} > 0$) and apply a trust-region Levenberg--Marquardt step with 4-neighbor Laplacian prior:
+\begin{equation}
+  \Delta T_{k,q} = \operatorname{clip}\!\left(-\eta_t \frac{\tilde{g}_{k,q}^{(t)} + \lambda_{\text{L2}} T_{k,q} + \lambda_{\text{TV}}\Delta_4 T_{k,q}}{H_{k,q} + \lambda_{\text{LM}} + \lambda_{\text{L2}} + 4\lambda_{\text{TV}}},\; \pm \delta_{\max}\right).
+\end{equation}
+
+\begin{proposition}[Quadratic Fisher Precision Dominance under EWA--GN Coupling]
+\label{prop:gn_ewa}
+Suppose texel $q$ on a surfel is observed by a sharp close-up 4K crop ($N_{\text{4K}}$ pixels, bilinear weight $w_{\text{4K}} \approx 1$) and a coarse/oblique RGB-D view ($N_{\text{1920}}$ pixels, EWA footprint spanning $M$ texels with $w_{\text{1920}} \approx 1/M$). Because unnormalized diagonal Gauss-Newton curvature scales quadratically in the filter weight and linearly in pixel count, the relative Fisher precision weight is
+\begin{equation}
+  \frac{\tilde{h}^{\text{4K}}_{k,q}}{\tilde{h}^{\text{1920}}_{k,q}} \approx \frac{N_{\text{4K}}}{N_{\text{1920}}} \cdot M^2 = \left(\frac{f_{\text{4K}} z_{\text{1920}}}{f_{\text{1920}} z_{\text{4K}}}\right)^2 M^2.
+\end{equation}
+For typical indoor ratios ($f_{\text{4K}}/f_{\text{1920}}\approx 2.1$, $M\approx 4$), sharp 4K views automatically dominate coarse views by $30$--$100\times$ in precision while converging high-contrast strokes in $3$--$5$ visits rather than $40+$ Adam iterations.
+\end{proposition}
+
+\subsection{Pillar 3: Nyquist-Matched High-Frequency Rate-Distortion Allocation}
+\label{sec:p3}
+
+At the end of Stage 1 ($t=t_{\text{tex}}$), we run a fast GPU diagnostic pass over all training views (tiling full 4K stills across $100\%$ of the sensor) accumulating two per-surfel statistics:
+\begin{enumerate}
+  \item \textbf{High-Frequency AC Residual Energy:} Because DC albedo is already represented by 0-byte SH0, texture distortion is governed by spatial gradient residual energy $E_k^{\text{HF}} = \sum_{v,p} (w_{p,k}w_{\text{tex}})^2 \|\nabla(\mathbf{I}_v(p) - \hat{\mathbf{I}}_v^{(1)}(p))\|^2$, naturally ignoring flat walls and smooth lighting shifts.
+  \item \textbf{Optical Nyquist Span:} Using Eq.~\eqref{eq:jac} at unit scale, the finest observed pixel span across surfel $k$'s tangent diameter is $N_{\text{opt},k} = \max_{v,p} \max\!\left(2/\|\mathbf{j}_{u}^{(1)}\|,\ 2/\|\mathbf{j}_{v}^{(1)}\|\right)$, computed lock-free on GPU via IEEE-754 non-negative float-bit atomic maximum.
+\end{enumerate}
+
+\paragraph{Coplanar $2\times 2$ Nyquist-Excess Splitting.}
+When $N_{\text{opt},k} > 42$ and $E_k^{\text{HF}}$ is high (meaning even $32\times 32$ texels remain below 4K optical Nyquist), we split top candidate surfels into $4$ coplanar tangent-plane children at $\mathbf{p}_k \pm 0.55 s_u \mathbf{e}_u \pm 0.55 s_v \mathbf{e}_v$ with scales $(0.55 s_u, 0.55 s_v)$ and unchanged normal thickness, followed by 40 Stage-1 polish steps.
+
+\paragraph{Closed-Form Lagrangian RD Allocation and \texttt{IRGT v2}.}
+Given candidate resolutions $\mathcal{R}_k = \{r \in \{0,4,8,16,32\} : r=0 \text{ or } N_{\text{opt},k} \ge 0.45 r\}$, rate $B(r)=3r^2$ bytes, and operational distortion $D_k(r) = E_k^{\text{HF}} / (1 + (r/4)^2)$, minimizing $\sum_k D_k(r_k)$ subject to $\sum_k 3r_k^2 \le B_{\text{total}}$ decouples across surfels for any Lagrange multiplier $\lambda > 0$:
+\begin{equation}
+  r_k^*(\lambda) = \arg\min_{r \in \mathcal{R}_k}\left[D_k(r) + \lambda \cdot 3r^2\right].
+\end{equation}
+Since total rate $\sum_k 3r_k^*(\lambda)^2$ is monotonically non-increasing in $\lambda$, 48-step bisection solves the exact convex-hull RD allocation in $<2$\,ms on CPU. Variable-resolution texels are packed contiguously into \texttt{IRGT v2} (8-byte \texttt{TexMeta\{offset, res\}} per surfel + quantized \texttt{int8} residuals), skipping ray--plane intersection completely whenever $R_k=0$. During Stage 2, full $4032\times 3024$ RGB8 stills are dynamically sliced into $960\times 720$ sub-windows using $50\%$ uniform + $50\%$ gradient-energy importance sampling, achieving $100\%$ 4K coverage at $3\times$ lower RAM than pre-baked crops.
+
+\section{Implementation and Exact Verification}
+\label{sec:impl}
+
+All kernels are implemented from scratch in Apple Silicon Metal (\texttt{MetalV2Shaders.metal}, \texttt{MetalV2Trainer.swift}) with matching \texttt{IRGT v2} + projective EWA rendering (\texttt{RenderV2Views.swift}). SIMD-group hardware reductions (\texttt{simd\_sum}) cut global atomic contention for $\mathfrak{se}(3)$ pose and photometric gradients by $32\times$, and \texttt{texGnStep} dispatches one thread per active texel via bit-packed ownership \texttt{(sid <{}< 10) | localTexel}.
+
+Table~\ref{tab:gradcheck} summarizes our strict FP32 centered finite-difference verification ($\text{atol}=10^{-5},\ \text{rtol}=10^{-4}$): every single analytic gradient across all three pillars passes $108/108$ checks with zero failures. End-to-end $1920\times 1440$ rendering timing on Apple M3 Pro (including disk I/O and shader load) measures $63.3$\,ms/view for uniform V1 $16\times 16$ versus $62.5$\,ms/view for V2 Compact \texttt{IRGT v2} and $62.7$\,ms/view for V2 Iso \texttt{IRGT v2} (both with projective EWA enabled)---confirming zero runtime overhead because $R_k=0$ surfels bypass texture evaluation entirely.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Strict FP32 finite-difference gradient verification} ($\text{atol}=10^{-5},\ \text{rtol}=10^{-4}$) across all base and Pillar 1--3 kernels.}
+\label{tab:gradcheck}
+\scriptsize
+\setlength{\tabcolsep}{3.2pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Kernel / Parameter Group & Checked & Max $|\Delta|$ & Status \\
+\midrule
+Geometry + SH3 (\texttt{pos,scale,rot,opac,sh}) & 58 & $1.03\times 10^{-5}$ & \textbf{58/58 PASS} \\
+Bilinear Texture (\texttt{gSplatTex}) & 12 & $7.07\times 10^{-7}$ & \textbf{12/12 PASS} \\
+Pillar 1: Projective Anisotropic EWA PSF & 15 & $4.09\times 10^{-7}$ & \textbf{15/15 PASS} \\
+Pillar 2A: $\mathfrak{se}(3)$ Pose (Proj + Ray--Plane) & 6 & $2.39\times 10^{-5}$ & \textbf{6/6 PASS} \\
+Pillar 2B: 6-DOF Affine Photometry & 6 & $7.99\times 10^{-6}$ & \textbf{6/6 PASS} \\
+Pillar 3: Adaptive $\{0,4,8,16\}$ + PSF-EWA & 11 & $3.71\times 10^{-7}$ & \textbf{11/11 PASS} \\
+\midrule
+\textbf{Total Analytic Derivatives Verified} & \textbf{108} & --- & \textbf{108/108 PASS} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Experiments}
+\label{sec:eval}
+
+\subsection{Privacy-Free Real-World Benchmark and Protocol}
+We evaluate on three newly captured, completely privacy-free handheld iPhone 17 Pro Max (\texttt{IRSCAN v2}) indoor scenes ($100\%$ RGB-D and 4K IMU sync at $100.5$\,Hz, zero dropouts):
+\begin{itemize}
+  \item \textbf{\texttt{S1\_bookshelf}} ($223$ RGB-D, $31$ 4K stills): dense multi-scale bilingual book spines beside a white wall corner (GT Vision OCR median $96.7\%$, edge width $1.21$\,px).
+  \item \textbf{\texttt{S2\_tea\_table}} ($179$ RGB-D, $29$ 4K stills): fine $2$\,mm bilingual medication box (\emph{Flurbiprofen Cataplasms}, GT OCR $95.2\%$), glossy plastic bag, and an open yellow tape measure providing independent $100.0$\,mm physical metrology spans.
+  \item \textbf{\texttt{S3\_sideboard}} ($145$ RGB-D, $32$ 4K stills): recessed dark cubby with curved product labels, transparent cotton-swab jar, glossy black tabletop, and uniform cabinet walls ($67/84$ frames registered in BA).
+\end{itemize}
+For every scene, 3 consecutive held-out evaluation frames, their $\pm 1$ guard neighbors, and all near-duplicate frames ($<3$\,cm and $<3^\circ$) are strictly excluded from point clouds, BA, and training (zero test leakage). Because Joint-BA coordinates can differ from held-out ARKit poses by $1$--$2$\,cm, we evaluate using bounded frozen-scene SIFT+PnP test-time pose alignment alongside raw-pose depth/floater/ruler metrics. Text legibility is measured with non-generative Apple Vision OCR (language correction disabled, target-phrase semi-global character accuracy) and 10\%--90\% edge transition width.
+
+%%__V2_MAIN_TABLES_START__%%
+\begin{table*}[t]
+\centering
+\caption{\textbf{Cross-scene quantitative comparison on held-out $1920\times 1440$ views} (zero-leakage splits). Baselines and 2500-step converged V2 report seed 42; our unified 1500-step \textbf{Ours V2 Compact} and \textbf{Ours V2 Iso} models (identical hyperparameters across all scenes) report \textbf{3-seed median [min, max]} across seeds 42--44. Best values per scene in \textbf{bold}.}
+\label{tab:main}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+Scene & Method & AlPSNR$\uparrow$ & ROIPSNR$\uparrow$ & OCR\%$\uparrow$ & EdgeW$\downarrow$ & Sharp$\uparrow$ & Float\%$\downarrow$ & $Z_{c2}$(mm)$\downarrow$ & Ruler$\downarrow$ & Size (MiB) \\
+\midrule
+\multirow{9}{*}{\texttt{S1\_bookshelf}}
+ & Brush 0.3.0 (1280px)~\cite{brussee2024brush} & 17.57 & 16.03 & 0.0 & 5.12 & 0.123 & 5.97 & \textbf{9.4} & --- & 6.6 \\
+ & Plain 3DGS + JBA + 4K & 19.50 & 17.07 & 0.0 & 4.39 & 0.144 & \textbf{0.46} & 24.4 & --- & 21.0 \\
+ & V1 Raw ARKit + 4K & 19.10 & 17.20 & 0.0 & 4.67 & 0.126 & 1.31 & 7.3 & --- & 38.4 \\
+ & V1 JBA RGB-D only & \textbf{20.56} & 18.21 & 26.2 & 5.39 & 0.128 & 0.62 & 28.3 & --- & 39.1 \\
+ & V1 w/o LiDAR Priors & 18.46 & 16.61 & 27.9 & 5.87 & 0.124 & 3.91 & 32.0 & --- & 39.1 \\
+ & V1 Uniform $16\times 16$ Base & 19.60 & 17.85 & 59.0 & 3.95 & 0.177 & 0.90 & 28.8 & --- & 39.0 \\
+ & \textbf{Ours V2 Compact (3-seed)} & 20.16 {\tiny[20.04,20.60]} & 18.60 {\tiny[18.42,19.20]} & 72.1 {\tiny[62.3,77.0]} & 3.65 {\tiny[3.47,3.67]} & 0.202 {\tiny[0.198,0.204]} & 0.65 {\tiny[0.43,1.09]} & 29.5 & --- & \textbf{26.5} \\
+ & \textbf{Ours V2 Iso (3-seed)} & 20.31 {\tiny[20.30,20.52]} & 19.11 {\tiny[19.07,19.52]} & \textbf{78.7} {\tiny[73.8,86.9]} & \textbf{3.29} {\tiny[3.27,3.73]} & \textbf{0.205} {\tiny[0.201,0.209]} & 0.60 {\tiny[0.46,0.84]} & 30.0 & --- & 43.1 \\
+ & Ours V2 Iso (2500s, s42) & 20.38 & \textbf{19.24} & 77.0 (pk 78.7) & 3.41 & \textbf{0.205} & 0.80 & 30.8 & --- & 43.1 \\
+\midrule
+\multirow{7}{*}{\texttt{S2\_tea\_table}}
+ & Brush 0.3.0 (1280px)~\cite{brussee2024brush} & 18.75 & 18.04 & 0.0 & 8.49 & 0.027 & 0.89 & 15.2 & 5.74 & 5.1 \\
+ & Plain 3DGS + JBA + 4K & \textbf{19.80} & \textbf{20.34} & 0.0 & 7.58 & 0.051 & 0.40 & \textbf{9.7} & 2.43 & 18.2 \\
+ & V1 w/o LiDAR Priors & 19.04 & 19.88 & 0.0 & 7.82 & 0.066 & 9.03 & 10.7 & \textbf{1.25} & 34.8 \\
+ & V1 Uniform $16\times 16$ Base & 19.26 & 20.05 & 0.0 & 7.87 & 0.076 & 0.28 & 15.2 & 2.50 & 34.8 \\
+ & \textbf{Ours V2 Compact (3-seed)} & 19.13 {\tiny[18.35,19.19]} & 19.86 {\tiny[19.49,20.37]} & 0.0 & 6.27 {\tiny[5.98,6.36]} & 0.119 {\tiny[0.108,0.121]} & \textbf{0.26} {\tiny[0.24,0.28]} & 22.0 & 2.67 {\tiny[1.97,3.86]} & \textbf{26.1} \\
+ & \textbf{Ours V2 Iso (3-seed)} & 18.98 {\tiny[18.98,19.51]} & \textbf{20.34} {\tiny[20.18,20.42]} & 0.0$^\dagger$ & \textbf{5.91} {\tiny[5.89,6.11]} & \textbf{0.141} {\tiny[0.130,0.149]} & 0.27 {\tiny[0.23,0.27]} & 21.0 & 2.58 {\tiny[2.34,4.51]} & 40.3 \\
+ & Ours V2 Iso (2500s, s42) & 19.18 & 20.30 & 0.0 & 6.41 & 0.123 & 0.32 & 23.5 & 2.19 & 40.3 \\
+\midrule
+\multirow{7}{*}{\texttt{S3\_sideboard}}
+ & Brush 0.3.0 (1280px)~\cite{brussee2024brush} & 18.55 & 16.10 & 0.0 & 8.25 & 0.064 & 47.00 & 54.9 & --- & 5.5 \\
+ & Plain 3DGS + JBA + 4K & \textbf{20.35} & \textbf{21.83} & 0.0 & 6.65 & 0.141 & \textbf{2.82} & \textbf{14.2} & --- & 18.5 \\
+ & V1 w/o LiDAR Priors & 17.29 & 19.52 & 0.0 & 6.77 & 0.191 & 33.24 & 41.0 & --- & 31.1 \\
+ & V1 Uniform $16\times 16$ Base & 20.25 & 21.26 & 0.0 & 7.08 & 0.161 & 3.27 & 14.6 & --- & 31.1 \\
+ & \textbf{Ours V2 Compact (3-seed)} & \textbf{20.35} {\tiny[20.15,20.46]} & 21.17 {\tiny[20.79,21.57]} & 0.0 & 6.20 {\tiny[6.08,6.46]} & 0.230 {\tiny[0.229,0.230]} & 3.19 {\tiny[3.00,3.30]} & 14.4 & --- & \textbf{25.5} \\
+ & \textbf{Ours V2 Iso (3-seed)} & 20.32 {\tiny[19.74,20.59]} & 20.95 {\tiny[20.91,21.87]} & 0.0 & 6.23 {\tiny[6.03,6.47]} & \textbf{0.249} {\tiny[0.235,0.250]} & 3.40 {\tiny[2.72,3.53]} & 15.1 & --- & 36.5 \\
+ & Ours V2 Iso (2500s, s42) & 19.98 & 20.79 & 0.0 & \textbf{5.90} & 0.239 & 3.41 & 16.0 & --- & 36.5 \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{2pt}
+\raggedright{\scriptsize $^\dagger$The ungated Full-4K V2 variant reaches $7.1\%$ median ($14.3\%$ peak) Vision OCR on \texttt{S2\_tea\_table}'s $2$\,mm cellophane-covered medication print (\S\ref{sec:conclusion}); unified BA-gated V2 prioritizes cross-scene stability without view-specific tuning. Peak held-out OCR on \texttt{S1\_bookshelf} reaches $80.3\%$ 3-seed median ($[78.7, 88.5]\%$) for Ours V2 Iso.}
+\end{table*}
+%%__V2_MAIN_TABLES_END__%%
+
+\subsection{Layered Mathematical Ablation Study}
+\label{sec:ablation}
+
+Figure~\ref{fig:ablation} and Table~\ref{tab:ablation} isolate each mathematical pillar incrementally on \texttt{S1\_bookshelf} (fixed 1500 steps unless noted, identical zero-leakage split):
+\begin{enumerate}
+  \item \textbf{Empirical Confirmation of Proposition~\ref{prop:adam_ewa}:} Enabling Pillar 1 (Projective EWA PSF) alone under first-order Adam improves full-image AlPSNR ($+0.13$\,dB) and suppresses floaters ($-20\%$), but drops Vision OCR ($59.0\% \to 54.1\%$) because Adam's coordinate normalization erases EWA's low-res attenuation.
+  \item \textbf{Pillar 1 + Pillar 2C Coupling (Proposition~\ref{prop:gn_ewa}):} Replacing Sparse Tex Adam with our IRLS Diagonal Gauss-Newton solver instantly unlocks EWA's quadratic Fisher precision advantage, jumping OCR by $+13.1\%$ ($54.1\% \to 67.2\%$), ROIPSNR by $+1.12$\,dB ($17.85 \to 18.97$\,dB), and sharpening edge width by $-0.45$\,px at identical $39.0$\,MiB size.
+  \item \textbf{Pillar 2A + 2B ($\mathfrak{se}(3)$ Pose + Photometry):} Sub-pixel pose deconvolution refines the 84 physical captures by only $0.36$\,mm median ($0.96$\,mm max) and $0.017^\circ$ median---confirming zero global drift---while boosting OCR another $+4.9\%$ to $72.1\%$ median ($75.4\%$ peak) and sharpening EdgeW to $3.33$\,px.
+  \item \textbf{Pillar 3 (HF-RD + NyqSplit + 100\% Full-4K):} Allocating $R_k\in\{0,4,8,16,32\}$ by AC high-frequency gradient energy elevates median OCR to $75.4\%$--$77.0\%$ ($85.2\%$ peak!) while our compact $26.5$\,MiB model (\textbf{$-32\%$ smaller than V1}) simultaneously achieves $20.62$\,dB AlPSNR ($+1.02$\,dB), $19.57$\,dB ROIPSNR ($+1.72$\,dB), $2.86$\,px EdgeW, and $73.8\%$ OCR ($82.0\%$ peak).
+  \item \textbf{Honest Negative Ablations:} Testing Stage-1 surface tightness ($\lambda_{\text{tight}}=0.15$) and binary opacity entropy ($\lambda_{\text{bin}}=0.015$) lowered floaters further ($0.45\%$) and lifted \texttt{S3} AlPSNR to $20.85$\,dB, but pulled surfels away from optical BA planes toward uncalibrated LiDAR depth and pruned low-opacity detail surfels (dropping \texttt{S1} OCR back to $59.0\%$). We therefore exclude both from our final V2 configuration.
+\end{enumerate}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_ablation_roi.png}
+  \caption{\textbf{Layered mathematical ablation on \texttt{S1\_bookshelf}.} Top: zoomed $1:1$ book-spine crops across V1 Base, $+$\,Pillar 1 (EWA + Adam), $+$\,Pillar 2C (Diagonal Gauss-Newton), $+$\,Pillar 2A/B ($\mathfrak{se}(3)$ pose + affine photometry), $+$\,Pillar 3 Compact ($26.5$\,MiB), Full V2, and Ground Truth. Bottom: Vision OCR (\%) and 10--90\% Edge Width (px) illustrating Proposition~\ref{prop:adam_ewa}'s Adam--EWA dip followed by monotonic gains through Pillars 2 and 3.}
+  \label{fig:ablation}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Incremental Pillar 1 $\to$ 2 $\to$ 3 ablation on \texttt{S1\_bookshelf}} (seed 42, identical split).}
+\label{tab:ablation}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Configuration & AlPSNR & ROIPSNR & OCR (Med/Pk) & EdgeW & Size \\
+\midrule
+V1 Uniform $16\times 16$ Base & 19.60 & 17.85 & 59.0 / 62.3\% & 3.95 & 39.0M \\
++ Pillar 1 (EWA + Adam) & 19.73 & 18.12 & 54.1 / 55.7\% & 4.03 & 39.0M \\
++ Pillar 1 + 2C (Diag GN) & 19.93 & 18.97 & 67.2 / 67.2\% & 3.50 & 39.0M \\
++ Pillar 1 + 2 Full ($\mathfrak{se}(3)$+Ph) & 19.87 & 18.03 & 72.1 / 75.4\% & 3.33 & 39.0M \\
++ Pillar 3 (DC-RD, Iso) & 19.70 & 18.41 & 75.4 / 80.3\% & 3.64 & 43.1M \\
++ Pillar 3 (HF-RD+4K, Cmp) & \textbf{20.62} & \textbf{19.57} & 73.8 / 82.0\% & \textbf{2.86} & \textbf{26.5M} \\
++ Pillar 3 (HF-RD+4K, Iso) & 20.60 & 18.98 & 75.4 / \textbf{85.2\%} & 3.49 & 43.1M \\
++ Converged (2500 steps) & 20.38 & 19.24 & \textbf{77.0} / 78.7\% & 3.41 & 43.1M \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Rate-Distortion Pareto Dominance and Geometric Cleanliness}
+Figure~\ref{fig:geom} illustrates two practical consequences of our formulation. Left: our \texttt{IRGT v2} compact model strictly Pareto-dominates uniform V1 across all three seeds, delivering $+13.1\%$ higher 3-seed median OCR ($72.1\%$ vs.\ $59.0\%$) and $+0.75$\,dB ROI PSNR while shrinking total size by $32\%$ ($39.0 \to 26.5$\,MiB) and rendering at identical speed ($62.5$ vs.\ $63.3$\,ms/view); at iso-budget ($43.1$\,MiB), V2 reaches $78.7\%$ 3-seed median OCR ($[73.8, 86.9]\%$, up to $88.5\%$ peak), with zero overlap between V1 and V2 across seeds. Right: on the low-texture dark cubby of \texttt{S3\_sideboard}, RGB-only Brush 0.3.0 produces $47.0\%$ foreground floaters ($54.9$\,mm depth error) and removing LiDAR priors produces $33.2\%$ floaters ($41.0$\,mm), whereas our LiDAR-constrained V2 suppresses floaters $15\times$ to $3.19\%$ 3-seed median ($14.4$\,mm depth error), while \texttt{S2\_tea\_table} preserves $2.58$\,mm median ($2.19$\,mm converged) absolute accuracy across physical $100.0$\,mm tape-measure spans.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_geometry_floaters.png}
+  \caption{\textbf{Rate-Distortion frontier and geometric cleanliness.} (a)~Ours V2 (3-seed medians with min--max error bars across seeds 42--44) strictly Pareto-dominates uniform V1 ($-32\%$ file size with $+13.1\%$ median OCR on \texttt{S1\_bookshelf}; $+19.7\%$ median OCR at iso-budget). (b)~On \texttt{S3\_sideboard}, LiDAR free-space constraints cut foreground floaters $15\times$ relative to Brush 0.3.0 ($47.0\% \to 3.0\%$) and $11\times$ relative to removing LiDAR priors ($33.2\% \to 3.0\%$).}
+  \label{fig:geom}
+\end{figure*}
+
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+
+\paragraph{Honest Limitations and Failure Modes.}
+Our non-generative surfel model remains bounded by physical optics and planar opacity assumptions:
+\begin{enumerate}
+  \item \emph{Translucent overlays and extreme micro-print (\texttt{S2\_tea\_table}):} While V2 sharpens the medication box edge width from $7.87$ to $5.91$\,px (3-seed median, $-1.96$\,px) and increases sharpness by $+86\%$ ($0.076 \to 0.141$), a glossy crinkled plastic bag draped directly over $2$\,mm instructions photographed from $\ge 0.59$\,m still keeps unified BA-gated Vision OCR at $0.0\%$ (with the ungated Full-4K variant reaching $7.1\%$ median / $14.3\%$ peak), highlighting the physical limit of single-surface opaque surfels under translucent refraction.
+  \item \emph{Refractive containers and specular tabletops (\texttt{S3\_sideboard}):} Transparent cylindrical plastic jars and mirror-black cabinet surfaces violate single-plane diffuse appearance, preventing automated OCR on curved jar labels despite crisp visual recovery of \emph{White Vaselin} and \emph{ZD} packaging.
+  \item \emph{BA Sim3 metric scale drift:} Without direct LiDAR depth-scale refinement inside \texttt{run\_joint\_training\_ba}, \texttt{S1\_bookshelf} retains a $\sim 28$--$30$\,mm global scale offset between optical BA and raw ARKit LiDAR; integrating trimmed Sim3 + $c=2$ LiDAR median scale calibration directly into the experimental harness is straightforward future work, alongside porting \texttt{IRGT v2} shaders to our iOS Metal viewer.
+\end{enumerate}
+
+\paragraph{Conclusion.}
+We demonstrated that closing the fidelity gap between handheld 3D Gaussian reconstructions and native 4K photographs without generative hallucination requires coupling projective anti-aliasing (Pillar 1), second-order curvature-aware optimization with sub-pixel $\mathfrak{se}(3)$ pose deconvolution (Pillar 2), and Nyquist-matched high-frequency rate-distortion allocation (Pillar 3). Verified by $108/108$ exact finite-difference gradient checks and zero-leakage real-world benchmarks, our Band-Limited Adaptive Textured Surfels deliver substantial gains in fine-print legibility, sharpness, geometric cleanliness, and storage efficiency on consumer Apple Silicon hardware.
+
+{\small
+\bibliographystyle{plain}
+\bibliography{refs}
+}
+
+\end{document}

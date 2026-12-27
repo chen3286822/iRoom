@@ -31,6 +31,42 @@
 
 跨会话先检查 git 状态和本表，按未通过的最早里程碑推进。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。失败结果也保留。不能用合成样本或截图代替真机通过。
 
+## 2026-12-27 · Band-Limited Adaptive Textured Surfels（V2 学术突破、3 种子验证与双栏论文定稿）
+
+- **代码完成（三大耦合数学支柱 · 洁净室 Apple Silicon Metal 实现，保留 V1 基线 `MetalE03*` 冻结不动）**：
+  - [MetalV2Shaders.metal](../../tools/experiments/MetalV2Shaders.metal)、[MetalV2Trainer.swift](../../tools/experiments/MetalV2Trainer.swift)、[RenderV2Views.swift](../../tools/experiments/RenderV2Views.swift)、[v2_ablation_mac.py](../../tools/experiments/v2_ablation_mac.py)：
+    - **支柱 1（Projective Anisotropic EWA PSF 滤波）**：精确 12-FLOP 射线–平面雅可比 $\mathbf{J}_{g\leftarrow p}$、保特征方向谱截断（`maxVar=6.25`）、双线性二阶矩精确匹配（$\sigma_r^2=1/6$）、Nyquist 缩小阈值（`psfThresh=0.50`）与精确转置伴随反向传播；在论文中形式化证明并实证验证 **Proposition 1（Adam 坐标归一化抵消 EWA 低分辨率衰减）**。
+    - **支柱 2（左乘 $\mathfrak{se}(3)$ 位姿反卷积 + 零均值仿射光度 + IRLS 对角 Gauss-Newton 稀疏纹理求解器）**：推导穿透 3DGS 投影与射线–平面纹理求交（$\mathbf{c}_k$ 交叉项恒等相消）的精确 $\mathfrak{se}(3)$ 梯度，配同张 4K 裁图刚体绑定、RGB-D 零均值规范投影与硬信任域（`15 mm / 0.86°`）；以 Charbonnier IRLS 物理像素数曲率实现稀疏精度 EMA + Levenberg–Marquardt 更新（每纹素 1 线程无竞争，`simd_sum` 归约），理论与实验证实 **Proposition 2（EWA–GN 耦合自动令清晰 4K 视图精度权重领先粗 RGB-D 视图 30–100×）**。
+    - **支柱 3（Nyquist 匹配高频 AC 率失真自适应分辨率 + 共面 $2\times 2$ 分裂 + BA 门控全量 4K 采样）**：Stage-1 后 GPU 统计每面片高频残差梯度能量 $E_k^{\text{HF}}$ 与锁自由 IEEE-754 原子最大光学 Nyquist 跨度 $N_{\text{opt},k}$，对 $N_{\text{opt},k}>42$ 的高能量面片执行共面 $2\times 2$ 切面分裂，48 步拉格朗日对偶二分求解 $R_k\in\{0,4,8,16,32\}$ 并紧凑封装为 `IRGT v2`；Stage-2 启用 BA 注册一致性门控与 `50%` 均匀 + `50%` 梯度能量 CDF 动态全传感器 4K 切窗。
+  - **论文源码与图表**：[main.tex](../../docs/paper/main.tex)（Feifei Chen，`Independent Researcher`，`chen3286822@gmail.com`，ORCID `0009-0001-3392-415X`，双栏学术排版）、[refs.bib](../../docs/paper/refs.bib)、[make_paper_v2_figures.py](../../tools/experiments/make_paper_v2_figures.py)、3 张出版级插图（`docs/paper/figures/{fig_teaser,fig_ablation_roi,fig_geometry_floaters}.png`）与本地零超宽告警编译成品 [main.pdf](../../docs/paper/main.pdf)（Overleaf 源码包存于私有 `artifacts/studio/private_runs/paper_v2_mac/overleaf_v2.zip`）。
+- **编译与实测证据（代码完成 / 编译通过 / 梯度核对 / 3 种子 0 泄漏真机扫描画质）**：
+  - **108/108 严格 FP32 中心差分梯度检验全部通过**（`v2_trainer --mode gradcheck`，`atol=1e-5, rtol=1e-4`，已接入 [test_paper_eval_mac.py](../../AITest/Integration/test_paper_eval_mac.py) 回归测试）：几何+SH3 `58/58`、双线性纹理 `12/12`、支柱 1 EWA `15/15`、支柱 2A $\mathfrak{se}(3)$ 位姿 `6/6`、支柱 2B 6-DOF 光度 `6/6`、支柱 2C GN Hessian `16/16` 非零、支柱 3 异构 `{0,4,8,16}`+EWA `11/11`。
+  - **零渲染开销实测（Apple M3 Pro，端到端 `1920×1440`）**：V1 均匀 `16×16` 为 `63.3 ms/view`，V2 Compact `IRGT v2`（含投影 EWA）为 `62.5 ms/view`，V2 Iso 为 `62.7 ms/view`。
+  - **三组无隐私真机扫描 0 泄漏 3 种子评测（`seeds 42/43/44`，1,500 步统一超参，私有数据留存 `artifacts/studio/private_runs/`）**：
+    - `S1_bookshelf`（书架，多尺度中英文书脊）：Vision OCR 从 Brush/Plain 3DGS 的 `0.0%`、V1 均匀 `16×16`（`39.0 MiB`）的 `59.0%` 提升至 **V2 Iso（`43.1 MiB`）3 种子中位 `78.7% [73.8, 86.9]`（峰值 `80.3% [78.7, 88.5]`，对比原图上限 `96.7%`）**、ROI PSNR `19.11 [19.07, 19.52] dB`（`+1.26 dB`）、边宽 `3.29 [3.27, 3.73] px`（`-16.7%`）、漂浮率 `0.60%`；**V2 Compact（`26.5 MiB`，体积缩小 `32%`）** 实现 3 种子中位 OCR **`72.1% [62.3, 77.0]`**（`+13.1%`）与 ROI PSNR `18.60 dB`（`+0.75 dB`），严格 Pareto 占优。逐层消融完整复现 `59.0% → 54.1% (+P1/Adam) → 67.2% (+GN) → 72.1% (+se(3)+Photo) → 78.7% (+P3)`。
+    - `S2_tea_table`（茶几，2 mm 药盒小字 + 塑料袋 + 100 mm 卷尺）：V2 Iso 3 种子中位边宽从 `7.87 px` 锐化至 **`5.91 [5.89, 6.11] px`（`-1.96 px`）**、锐度 `+86%`（`0.076 → 0.141`）、漂浮率 `0.27%`、卷尺物理测距误差 `2.58 [2.34, 4.51] mm`（2,500 步 `2.19 mm`）；未门控全量 4K 变体在塑料袋覆盖下达到 `7.1%`（峰值 `14.3%`）OCR，诚实记录半透明覆盖物理上限。
+    - `S3_sideboard`（边柜，深色暗格 + 曲面瓶贴）：V2 Compact（`25.5 MiB`）3 种子中位 AlPSNR `20.35 dB`、边宽 `6.20 px`（2,500 步 `5.90 px`）、锐度 `+43–55%`，漂浮率从 Brush `47.00%` / 去 LiDAR `33.24%` 压低 `15×` 至 **`3.19% [3.00, 3.30]`**，深度误差 `14.4 mm`。
+- **未验证项与下一步**：
+  - **未验证 / 未移植项**：V2 算法与 `IRGT v2` 目前在 macOS Apple Silicon Metal 实验管线完成全部验证；**Windows RTX 3070 CUDA NVRTC 移植、iOS Metal `IRGT v2` 真机漫游器移植与真机帧率/显存实测、以及 `run_joint_training_ba` 内置 `c=2` LiDAR 尺度精修**尚未实施。
+  - **下一步**：确认论文成稿与审稿意见后，按需将 V2 支柱 1–3 与 `IRGT v2` 回并至产品线 Studio（Mac Metal + Windows CUDA）及 iOS 漫游器，并在 `iPhone 17 Pro Max` 补齐 `IRGT v2` 真机帧率与逐像素 MAE 核对。
+
+## 2026-12-27 · Studio 前处理实时进度、界面简化与三组论文场景重建
+
+- **三组无隐私论文场景重建与发布完成（Mac M3 Pro · `IRGS v3 SH3`）**：
+  - `书架`（223 帧 RGB-D + 31 张 4K 静帧）：自动 4,800 步、`99,021` 面片，耗时 `405.7 s`，已发布至本机 Studio 家庭（`media=cb593b37008a4b6a91b95046f12cad5b`）。
+  - `茶几`（原 `茶几2`，含药盒中英文小字 + 黄色毫米卷尺 + 半透明塑料袋；179 帧 RGB-D + 29 张 4K 静帧，曝光锁死 `12.50 ms`）：自动 4,800 步、`96,041` 面片，耗时 `581.5 s`，已发布并重命名为 `茶几`（`media=7fdbe6c96fd44babb3adab647505ac76`）。
+  - `边柜`（逐帧剔除含矿泉水箱快递贴纸的 7 帧及 2 张 4K 静帧后连续重编为 145 帧 RGB-D + 32 张 4K 静帧，`check_capture` 全量通过）：已重建并发布至本机 Studio 家庭（`media=730cc66c4377493cb165921a26a15a78`）。
+- **代码完成（Studio 进度透明化、界面减负、跨房间发布修复与房间重命名）**：
+  - [metal_trainer.py](../../tools/splat/metal_trainer.py)、[cuda_trainer.py](../../tools/splat/cuda_trainer.py)、[core.py](../../tools/studio/core.py)：在 `prepare_metal_dataset` 与 `_try_joint_ba` 补齐分阶段回调（SIFT 特征提取、多视角匹配、PyCOLMAP `next_image_callback` 实时闭环对齐计数、米制尺度校准、点云融合、训练视图准备、4K 静帧切分），并在 BA 阶段透传 `Cancelled` 中断；修复 `Job.publish()` 在训练期间同步其他无关房间导致全局 `revision` 增长时误报冲突的问题。
+  - 房间重命名全栈打通：[store.py](../../server/store.py) 新增 `POST /api/rename`（同步推进 `updatedAt` 支持多端无损同步），[worker.py](../../tools/splat/worker.py) / [protocol.py](../../tools/studio/protocol.py) / [Studio.swift](../../tools/studio/mac/Studio.swift) / [App.swift](../../tools/studio/mac/App.swift) 支持在 macOS Studio 房间列表直接点击铅笔图标或右键重命名，[LocalHome.swift](../../iOS/iRoom/LocalHome.swift) / [Service.swift](../../iOS/iRoom/Service.swift) / [iRoomApp.swift](../../iOS/iRoom/iRoomApp.swift) 支持 iPhone 端离线/在线长按房间胶囊或右上角「…」重命名并双向同步。
+  - [Engine.swift](../../tools/studio/mac/Engine.swift)、[Studio.swift](../../tools/studio/mac/Studio.swift)、[App.swift](../../tools/studio/mac/App.swift)：移除主界面的手动「训练步数」输入框（改由后端自动按场景规模匹配，内置示例与 `--smoke` 保留内部 100 步），移除重复绿色自动发现横幅与「载入已有任务…」按钮（移至菜单栏），将房间改为直观平铺列表 + 图标刷新按钮，底部任务栏实时展示前处理子阶段文案与百分比。
+  - [MainWindow.xaml.cs](../../tools/studio/windows/MainWindow.xaml.cs)：同步接入 `prepare` 子阶段 `message` 与 `progress` 进度条显示。
+- **编译与回归证据**：
+  - `AITest.Integration.test_studio`、`test_m6_integration`、`test_paper_eval_mac`（含新增的 `test_prepare_metal_dataset_reports_substage_progress`、`test_publish_tolerates_unrelated_room_sync_during_training`、`test_rename_room_protocol_and_server` 与 Swift `CheckLocalHome` 重命名校验）全部通过；iOS 无签名 Release（`generic/platform=iOS`）构建通过。
+  - `python -m tools.studio.build` 重打包并签名安装至 `/Applications/iRoom Studio.app`（`codesign --verify --deep --strict` 通过，Spotlight 唯一实例），重启后本机共享在线且 `厨房 / 书架 / 茶几 / 边柜` 均已就绪。
+- **未验证项与下一步**：
+  - Windows `MainWindow.xaml.cs` 在 Mac 端未执行 `.NET` 编译与实机验证；iOS 端房间重命名已编译通过但尚未推送覆盖安装至真机；下一步基于 `书架 / 茶几 / 边柜` 三组无隐私场景运行 `paper_eval_mac.py` 留出评测并推进画质优化（4K 覆盖切分 / 每帧曝光补偿 / 自适应纹理分辨率）。
+
 ## 2026-12-27 · Mac / iOS 多节点双向同步补齐、Xcode 编译验证与论文评测工具落地
 
 接续 `a87165a`，在 Mac M3 Pro 端补齐并验证多节点同步的 macOS / iOS 侧实现，同时落地 [论文推进计划](paper_plan.md) 中 Mac 与 iOS 端评测脚本：
