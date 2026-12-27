@@ -78,7 +78,7 @@
 | 阶段 | 目标与交付物 | 当前状态 |
 |---|---|---|
 | **周末 1** | 学术账号初始化 + Windows RTX 3070 Ti 评测环境就绪 + 4 组无隐私公开场景拍摄与 `check_capture` 验包 | **进行中**：ORCID ✅、Overleaf ✅、Zenodo ✅、arXiv 待 12/28 假期恢复后补注 ⏳；Windows 主评测环境（`LPIPS` / `RapidOCR` / `matplotlib` / `scipy` / `Brush 0.3.0` / `NVRTC CUDA`）已就绪并通过冒烟 ✅；4 组场景拍摄待执行 |
-| **周末 2** | 编写统一 Windows 论文评测批跑脚本（含 LPIPS、测试位姿对齐、RapidOCR、Brush & gsplat 基线），在 RTX 3070 Ti 上跑完 4 场景 × 3 种子全部实验 | 待开始 |
+| **周末 2** | 编写统一论文评测批跑脚本（含 LPIPS、冻结场景测试位姿对齐、非生成式 OCR、S2 直尺物理误差、Brush & gsplat 基线及 iPhone 真机基准自动化），跑完 4 场景 × 3 种子全部实验 | **Mac / iOS 脚本已就绪**：[paper_eval_mac.py](../../tools/experiments/paper_eval_mac.py) 与 [run_iphone_bench.py](../../tools/experiments/run_iphone_bench.py) 已完成并通过单测（Windows 侧 `RapidOCR` / `LPIPS` / `gsplat` 批跑与 4 组实拍数据待跑） |
 | **周末 3** | 搭建标准双栏英文 LaTeX 工程（Overleaf 兼容），脚本自动生成高清对比图（Teaser、ROI 放大格、漂浮热图、LiDAR 偏置图）与 LaTeX 表格，完成全文初稿 | 待开始 |
 | **周末 4** | 全文通读润色、逐图隐私复核、整理公开精简代码包 → 发布 **Zenodo（拿正式 DOI）** + 提交 **arXiv（`cs.GR` / `cs.CV`）** 并完成 Endorsement | 待开始 |
 
@@ -96,3 +96,25 @@
 - **`gsplat` 外部基线说明**：
   - 官方 Windows 预编译轮子目前提供 `gsplat 1.5.3+pt24cu124`（对应 PyTorch 2.4 ABI，暂无 `pt26cu124` 预编译轮子，且本机无 MSVC/nvcc 无法源码 JIT 编译）。
   - 为避免降级 `.venv` 中的 `torch 2.6.0+cu124` 影响主程序与 67 项集成测试，主环境保持干净；周末 2 如需补充 `gsplat`（3DGS / 2DGS）官方对比基线，将在独立隔离虚拟环境（如 `.venv-gsplat`，Python 3.10 + `torch 2.4.1+cu124` + 预编译 `gsplat 1.5.3+pt24cu124`）中运行，零编译器依赖且与主环境完全隔离。
+
+---
+
+## 7. Mac M3 Pro 与 iPhone 端评测入口（2026-12-27 已实现）
+
+- **Mac 统一论文评测与 LaTeX 导出**（[paper_eval_mac.py](../../tools/experiments/paper_eval_mac.py)）：
+  ```sh
+  PYTHONPATH=. python -m tools.experiments.paper_eval_mac "$PAPER_OUT" \
+    --scene "S1_bookshelf:$SCAN_S1:$SPEC_S1" \
+    --scene "S2_desk_manual:$SCAN_S2:$SPEC_S2" \
+    --scene "S3_table_objects:$SCAN_S3:$SPEC_S3" \
+    --scene "S4_corner_loop:$SCAN_S4:$SPEC_S4" \
+    --steps 1500 --seeds 42,43,44 --include-brush
+  ```
+  - 自动按 0 泄漏规则生成 `split.json` 与仅训练帧 `conf==2` LiDAR 初始点云；支持 `scene_spec.json` 指定 `roi`、`gt_text`、`rotate_ccw` 及 `S2` 直尺物理测距端点 `rulers`（`[{"frame_index": 0, "p1": [u1, v1], "p2": [u2, v2], "true_mm": 100.0}]`）。
+  - 同时评估原始留出位姿与冻结场景 SIFT+PnP 对齐后位姿，输出 `paper_results.json`、Overleaf 兼容 `tables.tex` 与 `compare.html`。
+- **iPhone 真机原生帧率与逐像素零差核对**（[run_iphone_bench.py](../../tools/experiments/run_iphone_bench.py)）：
+  ```sh
+  PYTHONPATH=. python -m tools.experiments.run_iphone_bench "$IPHONE_BENCH_OUT" \
+    --model "S2_ours:$PAPER_OUT/S2_desk_manual/tex16_stills_jba_42/model_single.splat:$PAPER_OUT/S2_desk_manual/reference_1920/transforms.json"
+  ```
+  - 通过 `xcrun devicectl` 驱动 Debug 版 `DeviceIRGSBenchView`（`IROOM_BENCH_DIR`），自动拉取原生 `1320×2868` GPU/CPU/内存/热状态与 `1920×1440` 留出图，与 Mac `BenchRoaming.swift` 做逐像素 MAE 核对并自动清理手机临时目录。

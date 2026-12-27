@@ -171,6 +171,10 @@ def main():
         cmd += [
             "--add-binary", f"{assets / 'iroom_metal_trainer'}:metal-trainer",
             "--add-data", f"{assets / 'MetalE03Shaders.metal'}:metal-trainer",
+            "--hidden-import", "tools.splat.metal_trainer",
+            "--hidden-import", "tools.studio.mdns",
+            "--collect-binaries", "pycolmap",
+            "--collect-binaries", "numpy",
         ]
     entry = "protocol.py"
     subprocess.run(cmd + [str(repo / "tools/studio" / entry)], check=True, cwd=repo)

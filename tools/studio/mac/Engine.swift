@@ -13,6 +13,7 @@ struct StudioEvent: Decodable {
     var name: String?
     var rooms: [RoomChoice]?
     var all_rooms: [RoomChoice]?
+    var syncedRooms: Int?
     var revision: Int?
     var path: String?
     var frames: Int?
@@ -26,6 +27,50 @@ struct StudioEvent: Decodable {
     var addresses: [String]?
     var node_id: String?
     var role: String?
+    var detail: String?
+    var media: String?
+    var uploaded: Int?
+    var downloaded: Int?
+    var peer_node: String?
+    var peer_role: String?
+
+    enum CodingKeys: String, CodingKey {
+        case stage, message, name, rooms, all_rooms, revision, path, frames, steps, iteration
+        case count, received, total, code, port, addresses, node_id, role
+        case detail, media, uploaded, downloaded, peer_node, peer_role
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stage = try c.decode(String.self, forKey: .stage)
+        message = try c.decodeIfPresent(String.self, forKey: .message)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        if let list = try? c.decodeIfPresent([RoomChoice].self, forKey: .rooms) {
+            rooms = list
+        } else if let num = try? c.decodeIfPresent(Int.self, forKey: .rooms) {
+            syncedRooms = num
+        }
+        all_rooms = try c.decodeIfPresent([RoomChoice].self, forKey: .all_rooms)
+        revision = try c.decodeIfPresent(Int.self, forKey: .revision)
+        path = try c.decodeIfPresent(String.self, forKey: .path)
+        frames = try c.decodeIfPresent(Int.self, forKey: .frames)
+        steps = try c.decodeIfPresent(Int.self, forKey: .steps)
+        iteration = try c.decodeIfPresent(Int.self, forKey: .iteration)
+        count = try c.decodeIfPresent(Int.self, forKey: .count)
+        received = try c.decodeIfPresent(Int.self, forKey: .received)
+        total = try c.decodeIfPresent(Int.self, forKey: .total)
+        code = try c.decodeIfPresent(String.self, forKey: .code)
+        port = try c.decodeIfPresent(Int.self, forKey: .port)
+        addresses = try c.decodeIfPresent([String].self, forKey: .addresses)
+        node_id = try c.decodeIfPresent(String.self, forKey: .node_id)
+        role = try c.decodeIfPresent(String.self, forKey: .role)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        media = try c.decodeIfPresent(String.self, forKey: .media)
+        uploaded = try c.decodeIfPresent(Int.self, forKey: .uploaded)
+        downloaded = try c.decodeIfPresent(Int.self, forKey: .downloaded)
+        peer_node = try c.decodeIfPresent(String.self, forKey: .peer_node)
+        peer_role = try c.decodeIfPresent(String.self, forKey: .peer_role)
+    }
 }
 
 // One private stdin pipe per operation. Closing it cancels training or sharing.

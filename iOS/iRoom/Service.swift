@@ -75,11 +75,17 @@ struct Service {
         return try await decoded(session.data(for: req))
     }
 
+    struct LegacyUnsupported: Error {}
+
     func mediaIds() async throws -> Set<String> {
         struct Response: Decodable { var ids: [String] }
         var req = request("media-ids")
         req.timeoutInterval = 15
-        let result: Response = try await decoded(session.data(for: req))
+        let pair = try await session.data(for: req)
+        if let http = pair.1 as? HTTPURLResponse, http.statusCode == 404 {
+            throw LegacyUnsupported()
+        }
+        let result: Response = try decoded(pair)
         return Set(result.ids)
     }
 
@@ -289,6 +295,7 @@ final class Household: ObservableObject {
     private let monitor = NWPathMonitor()
     private var retry: Task<Void, Never>?
     private var networkWasDown = false
+    private var autoConnecting = false
 
     init() {
         restore()
@@ -417,11 +424,17 @@ final class Household: ObservableObject {
         } else {
             folder = LocalHome.unifiedFolder
         }
-        try await synchronize(api)
-        var stamped = disk
-        stamped.lastSync = Date()
-        try commit(stamped)
-        status = "已连接 \(node.name)"
+        do {
+            try await synchronize(api)
+            var stamped = disk
+            stamped.lastSync = Date()
+            try commit(stamped)
+            status = "已连接 \(node.name)"
+        } catch {
+            online = false
+            status = "已记住 \(node.name)，但首次同步未完成：\(error.localizedDescription)"
+            throw error
+        }
     }
 
     func switchToNode(_ node: PairedNode) async throws {
@@ -502,14 +515,14 @@ final class Household: ObservableObject {
             }
             try Task.checkCancellation()
             guard !local, let api else { throw Notice("本机附件缺失或损坏") }
-            return try await api.download(id, to: file) { [weak self] bytes, size, verified in
+            return try await api.download(id, to: file) { [weak owner = self] bytes, size, verified in
                 Task { @MainActor in
-                    guard let self, self.transferID == token else { return }
-                    if self.total == 0 { self.transferLabel = label + (bytes > 0 ? " · 续传" : " · 下载") }
-                    if !verified { self.legacyServer = true }
-                    self.total = size
-                    self.received = bytes
-                    if bytes == size { self.transferLabel = label + " · 校验" }
+                    guard let owner, owner.transferID == token else { return }
+                    if owner.total == 0 { owner.transferLabel = label + (bytes > 0 ? " · 续传" : " · 下载") }
+                    if !verified { owner.legacyServer = true }
+                    owner.total = size
+                    owner.received = bytes
+                    if bytes == size { owner.transferLabel = label + " · 校验" }
                 }
             }
         }
@@ -646,7 +659,13 @@ final class Household: ObservableObject {
     private func synchronize(_ api: Service) async throws {
         var remote = try await api.state()
         online = true
-        if var remoteMedia = try? await api.mediaIds() {
+        let remoteMediaResult: Set<String>?
+        do {
+            remoteMediaResult = try await api.mediaIds()
+        } catch is Service.LegacyUnsupported {
+            remoteMediaResult = nil
+        }
+        if var remoteMedia = remoteMediaResult {
             // Modern bidirectional multi-node sync path (iPhone <-> Mac/Windows Studio <-> optional NAS)
             var currentRooms = disk.home.rooms
             var promoted = false
@@ -800,7 +819,9 @@ final class Household: ObservableObject {
     }
 
     func handleDiscoveredStudios(_ studios: [DiscoveredStudio]) async {
-        guard !isTest, !online, !busy, pending.isEmpty, !pairedNodes.isEmpty, !studios.isEmpty else { return }
+        guard !isTest, !online, !busy, !autoConnecting, pending.isEmpty, !pairedNodes.isEmpty, !studios.isEmpty else { return }
+        autoConnecting = true
+        defer { autoConnecting = false }
         if paired {
             await reconnect()
             if online { return }

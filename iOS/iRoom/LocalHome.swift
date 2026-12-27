@@ -59,8 +59,8 @@ struct PairingStore: Codable {
     var activeId: String?
 
     var activeNode: PairedNode? {
-        if let activeId, let found = nodes.first(where: { $0.id == activeId }) { return found }
-        return nodes.first
+        guard let activeId else { return nil }
+        return nodes.first(where: { $0.id == activeId })
     }
 
     private static var query: [String: Any] {
@@ -187,7 +187,8 @@ struct LocalHome: Codable {
         try? fm.createDirectory(at: target, withIntermediateDirectories: true)
         if !legacySources.isEmpty {
             var unified = (try? read(target)) ?? LocalHome()
-            legacySources.sort { ($0.1.lastSync ?? .distantPast) < ($1.1.lastSync ?? .distantPast) }
+            // Sort newest first so the most recently synced legacy home wins timestamp ties.
+            legacySources.sort { ($0.1.lastSync ?? .distantPast) > ($1.1.lastSync ?? .distantPast) }
             for (srcFolder, srcHome) in legacySources {
                 unified.absorbLocal(srcHome)
                 // Copy/hardlink cached media files into unified folder without touching legacy folders.
@@ -214,6 +215,11 @@ struct LocalHome: Codable {
         var merged = incTs > locTs ? incoming : local
         let other = incTs > locTs ? local : incoming
 
+        if merged.raw == nil, let raw = other.raw { merged.raw = raw }
+        if merged.usdz == nil, let usdz = other.usdz { merged.usdz = usdz }
+        if merged.structure == nil, let structure = other.structure { merged.structure = structure }
+        if merged.floorAO == nil, let floorAO = other.floorAO { merged.floorAO = floorAO }
+        if merged.floorTexture == nil, let floorTexture = other.floorTexture { merged.floorTexture = floorTexture }
         if merged.frames == nil, let frames = other.frames {
             merged.frames = frames
         }

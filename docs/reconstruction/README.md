@@ -27,9 +27,32 @@
 |M3 数据集与评测|全新采集、固定机位、留出集、连续路径、局部裁图与自动报告|五包开发划分、固定评测视角、局部裁图和自动报告已跑通。无独立留出集|
 |M4 复现和可移植性|原版与基准消融、数值对齐、Mac 和 3070 实测|Mac 侧 E00/E01/E02/E03/E06/E07 及 **iPhone 17 Pro Max 真机 `IRGS v3` 实测**已完成；**Windows RTX 3070 Ti（8 GiB VRAM）NVRTC CUDA 内核已完成 28/28 FP32 核对、70/70 梯度检验、合成 3 种子/满载压测，并在同一份真实 600 帧 + 85 张 4K 静帧厨房扫描上跑通全流程闭环 BA + 4,800 步训练（导出 `IRGS v3 SH3` `82.66 MiB` / `96,735` 面片，与 Mac `96,733` 面片基本一致，8 视角导出回读 PSNR 均值 `27.87 dB`，峰值显存 `1.75 GiB`）**；独立留出房采集与 LPIPS/OCR 验收待补|
 |M5 选型|提交决策记录，写明失败候选、证据、许可和代价|**已完成**。决策记录见 [decisions.md](decisions.md)：正式选定自研洁净室纹理面片内核（macOS Metal + Windows CUDA NVRTC 同口径实现）+ 单文件 `IRGS v3 SH3`|
-|M6 产品集成|单流程、本地离线、导出和 iPhone 漫游回归全部通过|**macOS + iPhone 主路径及 Windows RTX 3070 CUDA 独立 `.exe` 便携包主路径均已跑通**（`Studio` / `core.py` / `protocol.py` / `windows/CloudView.cs` / `windows/MainWindow.xaml.cs` 均已打通 `IRSCAN v2`、单文件 `IRGS v3 SH3`、mDNS 自动发现与独立可双击 `iRoom Studio.exe` `--check-ui`/`--smoke` 冒烟，无 CUDA GPU 时自动退回 Brush 兼容路径；多节点离线双向同步服务端与 Windows 端已回归通过，iOS/macOS Swift 侧本次改动的 Xcode 编译及真机跨 Studio 切换回读待 Mac 端编译实测）|
+|M6 产品集成|单流程、本地离线、导出和 iPhone 漫游回归全部通过|**macOS + iPhone 主路径及 Windows RTX 3070 CUDA 独立 `.exe` 便携包主路径均已跑通**（`Studio` / `core.py` / `protocol.py` / `windows/*` / `mac/*` 均已打通 `IRSCAN v2`、单文件 `IRGS v3 SH3`、mDNS 自动发现、多节点离线双向同步与 `sync-peer`；macOS `iRoom Studio.app` 重打包签名与 iOS 无签名 Release / 签名 Debug 编译均已通过；iPhone 真机跨 Mac/Windows Studio 现场切换与 4 组无隐私公开场景采集待真机实测）|
 
 跨会话先检查 git 状态和本表，按未通过的最早里程碑推进。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。失败结果也保留。不能用合成样本或截图代替真机通过。
+
+## 2026-12-27 · Mac / iOS 多节点双向同步补齐、Xcode 编译验证与论文评测工具落地
+
+接续 `a87165a`，在 Mac M3 Pro 端补齐并验证多节点同步的 macOS / iOS 侧实现，同时落地 [论文推进计划](paper_plan.md) 中 Mac 与 iOS 端评测脚本：
+
+- **代码完成**：
+  - **iOS 统一单家庭与多节点配对加固**（[LocalHome.swift](../../iOS/iRoom/LocalHome.swift)、[Service.swift](../../iOS/iRoom/Service.swift)、[iRoomApp.swift](../../iOS/iRoom/iRoomApp.swift)）：
+    - 修复 `PairingStore.activeNode` 在用户显式断开（`activeId = nil`）后重启误激活首个节点的边界问题；修复历史分地址目录迁移排序，使最近同步目录在时间戳并列时胜出，并在 `mergeRoom` 保留全部非空附件字段（`raw/usdz/structure/floorAO/floorTexture/frames/splat`）。
+    - 修复 `Service.swift` `pair()` 首次同步失败时 `online` 未回落、`synchronize()` 仅在 HTTP `404` 退回旧服务端路径（避免瞬断/鉴权失败静默退级）、`handleDiscoveredStudios()` 并发重入防抖，以及消除 `api.download` 的 `#ImplicitStrongCapture` 编译告警。
+    - `HomeView` 离线状态卡新增已配对局域网设备一键重连入口；新增 Swift 单测 [CheckLocalHome.swift](../../AITest/Integration/CheckLocalHome.swift) 覆盖 `PairingStore`、独立 `updatedAt`/`splatUpdatedAt` 合并、删除墓碑防复活与非破坏性迁移。
+  - **macOS Studio 对端双向同步补齐**（[Engine.swift](../../tools/studio/mac/Engine.swift)、[Studio.swift](../../tools/studio/mac/Studio.swift)、[App.swift](../../tools/studio/mac/App.swift)、[build.py](../../tools/studio/build.py)）：
+    - `Engine.swift` 为 `StudioEvent` 增加 `sync-peer` 字段与自定义 `Decodable`，同时兼容 `rooms` 返回数组与 `synced` 返回房间总数整数。
+    - `Studio.swift` 与 `App.swift` 对齐 Windows Studio 补齐 `sync-peer` 双向同步（连接外部 Windows Studio / NAS 自动与本机家庭无损合并并展示上传/下载进度、支持「与本机双向同步」与「切回本机共享」）；`build.py` 为 macOS PyInstaller 显式声明 `tools.studio.mdns`、`tools.splat.metal_trainer` 及 `pycolmap`/`numpy` 二进制收集。
+    - 修复 macOS 27 SwiftUI `.sheet` 内漫游白屏（[SplatView.swift](../../iOS/iRoom/SplatView.swift)）：为 macOS `SplatMTKContainer` 启用 `wantsLayer = true` 并在 `setup`/`viewDidMoveToWindow`/`viewDidChangeBackingProperties`/`layout` 同步 `CAMetalLayer.contentsScale = backingScaleFactor`（解决 `.sheet` 下 `contentsScale = 0` 导致 WindowServer 合成白屏问题），异步加载模型期间亦正常清屏提交。
+  - **Mac & iOS 论文预印本评测工具**（[paper_eval_mac.py](../../tools/experiments/paper_eval_mac.py)、[run_iphone_bench.py](../../tools/experiments/run_iphone_bench.py)、[test_paper_eval_mac.py](../../AITest/Integration/test_paper_eval_mac.py)）：
+    - `paper_eval_mac.py` 支持从任意新采 `.iroomscan` 自动生成 0 泄漏 `split.json` 与仅训练帧 `conf==2` LiDAR 初始点云，批跑 V1 论文全部 7 组对比/消融方案 × 3 种子（打包单文件 `IRGS v3`），同时输出**原始留出位姿**与**冻结场景测试期 SIFT+PnP 位姿对齐**两套指标（含可选 `LPIPS`、关闭语言纠错的 Apple Vision OCR、10%–90% 边宽、漂浮率、深度/平面残差、**S2 直尺物理尺度误差 mm**）以及 Overleaf 兼容 `tables.tex` 与 `compare.html`。
+    - `run_iphone_bench.py` 封装 `xcrun devicectl` 自动化 Mac → iPhone `DeviceIRGSBenchView` 真机基准闭环（推送 `IRGS v3`/漫游路径、拉取原生帧率/内存/热状态与 `1920×1440` 渲染图、与 Mac `BenchRoaming` 逐像素核对 MAE、跑 Vision OCR 并自动清理手机临时基准目录）。
+- **编译与自动化回归证据**：
+  - **iOS 编译通过**：`CheckCoverage.swift`、`CheckMotion.swift`、`CheckLocalHome.swift` 全部通过；iOS 无签名 Release（`generic/platform=iOS`）与签名 Debug（已连接 `iPhone 17 Pro Max`）均 `BUILD SUCCEEDED`，改动文件 0 告警。
+  - **macOS Studio 重打包与安装通过**：`python -m tools.studio.build` 产出并签名安装至 `/Applications/iRoom Studio.app`（`codesign --verify --deep --strict` 通过，已清理构建目录重复 `.app`，Spotlight 唯一实例）；冻结 `StudioCore` 实测 `share` 正确输出 `node_id`/`role="studio"`，`sync-peer` 与模拟 NAS 节点双向收敛通过。
+  - **全量集成测试通过**：开启 `IROOM_RUN_GPU_TESTS=1 IROOM_GPU_TEST=1`，`AITest/Integration` **74 项全部通过（71 ok，3 项跳过：Windows CUDA PyTorch 与 opt-in Chromium WebGL）**，含新增 6 项 `test_paper_eval_mac.py`（0 泄漏划分、S2 直尺测距、冻结场景刚体位姿对齐、LaTeX 表导出、iOS `CheckLocalHome` 与 macOS `StudioEvent` 解码）。
+- **未通过 / 待真机确认项与下一步**：
+  - 本轮未向已连接 iPhone 推送覆盖安装（保护手机现有数据）；**iPhone 真机跨 Mac / Windows Studio 现场切换同步**与 **4 组无隐私公开场景（`S1..S4`）真机拍摄 + 正式论文批跑/真机帧率回读**待用户确认后推进。
 
 ## 2026-12-26 · 多节点统一家庭离线双向同步与多设备记忆配对改造
 

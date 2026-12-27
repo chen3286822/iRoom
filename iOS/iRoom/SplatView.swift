@@ -95,12 +95,32 @@ final class SplatMTKContainer: SplatHostView, MTKViewDelegate {
         device = MTLCreateSystemDefaultDevice()
         queue = device?.makeCommandQueue()
         super.init(frame: .zero)
+        wantsLayer = true
         setup(splatURL)
+    }
+
+    private func syncMetalScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if scale > 0 {
+            layer?.contentsScale = scale
+            mtkView.layer?.contentsScale = scale
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncMetalScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncMetalScale()
     }
 
     override func layout() {
         super.layout()
         mtkView.frame = bounds
+        syncMetalScale()
     }
     #else
     init(rooms: [Room], splatURL: URL, state: WalkCameraState) {
@@ -138,6 +158,7 @@ final class SplatMTKContainer: SplatHostView, MTKViewDelegate {
         mtkView.device = device
         // 采用屏幕原生倍率，便于对照同一机位的高清细节。
         #if os(macOS)
+        mtkView.autoresizingMask = [.width, .height]
         if checkDraw { mtkView.framebufferOnly = false }
         #else
         mtkView.contentScaleFactor = UIScreen.main.scale
@@ -150,6 +171,9 @@ final class SplatMTKContainer: SplatHostView, MTKViewDelegate {
         mtkView.enableSetNeedsDisplay = false
         mtkView.delegate = self
         addSubview(mtkView)
+        #if os(macOS)
+        syncMetalScale()
+        #endif
 
         buildPipeline()
         loadSplat(from: splatURL)
@@ -839,10 +863,16 @@ final class SplatMTKContainer: SplatHostView, MTKViewDelegate {
         stepMovement()
         guard let drawable = view.currentDrawable,
               let rpd = view.currentRenderPassDescriptor,
-              let queue, let pipeline,
-              let splatBuffer, orderBuffers.count == 2, splatCount > 0,
+              let queue,
               let cmd = queue.makeCommandBuffer(),
               let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        guard let pipeline,
+              let splatBuffer, orderBuffers.count == 2, splatCount > 0 else {
+            enc.endEncoding()
+            cmd.present(drawable)
+            cmd.commit()
+            return
+        }
 
         let vw = Float(max(1, view.drawableSize.width))
         let vh = Float(max(1, view.drawableSize.height))

@@ -217,18 +217,37 @@ struct MainView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "iphone.radiowaves.left.and.right").foregroundStyle(.green)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("已开启自动发现，iPhone 打开 iRoom 即可发现本机").font(.subheadline.weight(.medium))
-                        Text("首次配对码：\(share.code ?? "")（配对后永久记住）").font(.caption).foregroundStyle(.secondary)
+                        Text("已开启自动发现，iPhone 打开 iRoom 即可自动发现并连接本机").font(.subheadline.weight(.medium))
+                        Text("配对码：\(share.code ?? "")（支持多台 Mac / Windows Studio 与 NAS 离线双向同步）").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
             }
+            if studio.isExternalPeer {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前已连接到外部节点").font(.subheadline.weight(.medium))
+                        Text(studio.address).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("与本机双向同步") { studio.syncPeer(reloadAfter: true) }
+                        .disabled(studio.busy)
+                    if studio.sharing != nil {
+                        Button("切回本机共享") { studio.switchToLocalShare() }
+                            .disabled(studio.busy)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            }
             if studio.rooms.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("等待手机同步房间…").font(.headline)
-                    Text("在 iPhone 上点击顶部发现的本机卡片完成配对，或点击「发送到 Mac 重建」后，房间会自动出现在这里。")
+                    Text("在 iPhone 上点击顶部发现的本机卡片完成配对，同步后房间会自动出现在这里；也可在下方连接其他 Studio 或 NAS 双向同步。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 .padding(16)
@@ -243,19 +262,24 @@ struct MainView: View {
                 Toggle("重建完成后自动推送回手机", isOn: $studio.autoPublish)
                 HStack {
                     Button("刷新房间") { studio.connect() }
+                    if studio.isExternalPeer {
+                        Button("与本机双向同步") { studio.syncPeer(reloadAfter: true) }
+                    }
                     Button("载入已有任务…") { studio.loadJob() }
                 }
             }
-            DisclosureGroup("连接其他电脑或 NAS", isExpanded: $showManualServer) {
+            DisclosureGroup("连接其他电脑（Windows / Mac Studio）或 NAS", isExpanded: $showManualServer) {
                 VStack(alignment: .leading, spacing: 10) {
                     TextField("服务地址，例如 http://主机名.local:8765", text: Binding(
                         get: { studio.address }, set: { studio.disconnect(); studio.address = $0 }))
                     HStack {
                         SecureField("配对码", text: Binding(
                             get: { studio.code }, set: { studio.disconnect(); studio.code = $0 }))
-                        Button("连接并读取房间") { studio.connect() }
+                        Button("连接并双向同步") { studio.syncPeer(reloadAfter: true) }
                             .disabled(studio.code.isEmpty || studio.address.isEmpty)
                     }
+                    Text("将本机家庭的房间、高清扫描与已重建实景与对端节点无损双向合并。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }.padding(.top, 8)
             }
             .font(.callout)

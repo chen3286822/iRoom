@@ -310,12 +310,47 @@ struct HomeView: View {
 
     @ViewBuilder
     private var studioStatusCards: some View {
+        let matchedKnownPeer: (DiscoveredStudio, PairedNode)? = {
+            for studio in discovery.studios {
+                if let node = house.pairedNodes.first(where: {
+                    (studio.nodeId != nil && $0.id == studio.nodeId) || $0.address == studio.address
+                }) {
+                    return (studio, node)
+                }
+            }
+            return nil
+        }()
         let unpairedPeer = discovery.studios.first { studio in
             !house.pairedNodes.contains { node in
                 (studio.nodeId != nil && node.id == studio.nodeId) || node.address == studio.address
             }
         }
-        if !house.online, let peer = unpairedPeer {
+        if !house.online && !house.busy, let (peer, saved) = matchedKnownPeer {
+            Button {
+                Task {
+                    var updated = saved
+                    updated.address = peer.address
+                    do {
+                        try await house.switchToNode(updated)
+                        await house.reconnect()
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: peer.role == "nas" ? "externaldrive.connected.to.line.below" : "desktopcomputer").foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("局域网发现已配对的「\(peer.name)」（\(peer.roleLabel)）").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        Text("点此一键重连并双向同步家庭与实景").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "arrow.triangle.2.circlepath").font(.caption.weight(.semibold)).foregroundStyle(.tint)
+                }
+                .padding(14)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+            }
+        } else if !house.online, let peer = unpairedPeer {
             Button {
                 pairSuggestedAddress = peer.address
                 pairing = true

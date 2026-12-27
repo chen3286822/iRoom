@@ -55,6 +55,7 @@ struct ResultItem: Identifiable {
     private var poller: Task<Void, Never>?
     private var publication: [String: Any]?
     private var connected: [String: Any] = [:]
+    private var pendingReloadAfterSync = false
     let runs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("iRoomStudio/runs", isDirectory: true)
 
@@ -66,6 +67,10 @@ struct ResultItem: Identifiable {
     var localServerAddress: String? {
         guard let port = sharing?.port else { return nil }
         return "http://127.0.0.1:\(port)"
+    }
+    var isExternalPeer: Bool {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !trimmed.hasPrefix("http://127.0.0.1:")
     }
     var publishableRooms: [RoomChoice] {
         if !allRooms.isEmpty { return allRooms }
@@ -116,9 +121,34 @@ struct ResultItem: Identifiable {
 
     func connect() {
         disconnect()
-        connected = ["address": address.trimmingCharacters(in: .whitespacesAndNewlines),
+        connected = ["address": address.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")),
                      "code": code.trimmingCharacters(in: .whitespacesAndNewlines)]
         run("rooms", connected)
+    }
+
+    func syncPeer(reloadAfter: Bool = true) {
+        let addr = address.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let token = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !addr.isEmpty, !token.isEmpty else {
+            failure = "请填写对端 Studio 或 NAS 的服务地址与配对码。"
+            return
+        }
+        guard !busy else { return }
+        disconnect()
+        address = addr
+        code = token
+        connected = ["address": addr, "code": token]
+        pendingReloadAfterSync = reloadAfter
+        run("sync-peer", connected)
+    }
+
+    func switchToLocalShare() {
+        guard !busy, let localAddr = localServerAddress, let localCode = sharing?.code else { return }
+        disconnect()
+        address = localAddr
+        code = localCode
+        connected = ["address": localAddr, "code": localCode]
+        Task { await pollLocalServer() }
     }
 
     func reconstruct(reopen: URL? = nil) {
@@ -315,7 +345,7 @@ struct ResultItem: Identifiable {
         progress = nil
         started = Date()
         stage = ["rooms": "正在读取房间", "publish": "正在核对房间版本",
-                 "reopen": "正在验证已有结果"][operation] ?? "准备重建"
+                 "reopen": "正在验证已有结果", "sync-peer": "正在与对端双向同步家庭状态"][operation] ?? "准备重建"
         var request = params
         request["action"] = operation
         do {
@@ -323,11 +353,19 @@ struct ResultItem: Identifiable {
                 self?.handle(item, params)
             }, finished: { [weak self] error in
                 guard let self else { return }
+                let finishedAction = self.action
+                let shouldReload = self.pendingReloadAfterSync
+                self.pendingReloadAfterSync = false
                 task = nil
                 action = ""
                 if let error {
                     failure = error
                     stage = "操作未完成"
+                } else if finishedAction == "sync-peer" {
+                    Task { await self.pollLocalServer() }
+                    if shouldReload {
+                        self.connect()
+                    }
                 }
                 refreshHistory()
             })
@@ -371,6 +409,22 @@ struct ResultItem: Identifiable {
             progress = 1
             stage = event.stage == "published" ? "已发布到房间" : "重建完成"
         case "publishing": stage = "正在发布并回读校验"
+        case "syncing":
+            if event.detail == "upload" {
+                stage = "正在上传房间与实景到对端…"
+            } else if event.detail == "download" {
+                stage = "正在从对端拉取房间与实景…"
+            } else {
+                stage = "正在比对本机与对端家庭状态…"
+            }
+            progress = nil
+        case "synced":
+            let up = event.uploaded ?? 0
+            let down = event.downloaded ?? 0
+            let totalRooms = event.syncedRooms ?? 0
+            let peer = event.peer_node ?? "对端"
+            stage = "已与 \(peer) 完成双向同步（上传 \(up) / 下载 \(down)，共 \(totalRooms) 个房间）"
+            progress = 1
         case "cancelled": stage = "已取消，已生成的文件保留在任务目录"
         default: break
         }
