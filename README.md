@@ -6,6 +6,8 @@ iPhone 扫描房间，在配对的 Mac 保存场景和家具库存。App 与 Web
 
 [开发交接：iPhone 本地优先、NAS 断点续传与 Mac Studio](docs/local-first-studio.md)
 
+> **学术著作权与引用声明 / Academic Rights & Citation Notice**：`docs/paper/` 下的研究论文预印稿（*Band-Limited Adaptive Textured Surfels*，作者 Feifei Chen，ORCID `0009-0001-3392-415X`）及配套实验算法代码均受著作权保护，**保留所有权利（All Rights Reserved）**，仅允许非商业学术审阅与规范引用。详见 [docs/paper/ACADEMIC_RIGHTS.md](docs/paper/ACADEMIC_RIGHTS.md) 与 [CITATION.cff](CITATION.cff)。
+
 ## 第一人称漫游
 
 只想体验示例家庭时，在仓库根目录运行 `python3 -m tools.interior.preview`，用同一台电脑的浏览器打开 http://127.0.0.1:3000/ 。这个入口只读，不连接家庭数据库。

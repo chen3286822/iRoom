@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you reference this research work, manuscript, or accompanying Metal implementation, please cite it using the metadata below. All rights reserved by the author for the manuscript and figures (see docs/paper/ACADEMIC_RIGHTS.md)."
+title: "iRoom & Band-Limited Adaptive Textured Surfels"
+type: software
+authors:
+  - family-names: "Chen"
+    given-names: "Feifei"
+    email: "chen3286822@gmail.com"
+    orcid: "https://orcid.org/0009-0001-3392-415X"
+repository-code: "https://github.com/chen3286822/iRoom"
+url: "https://github.com/chen3286822/iRoom"
+commit: "8b11e40ef4414cde5da78332d88542aadd023c5e"
+date-released: "2026-12-27"
+preferred-citation:
+  type: unpublished
+  title: "Band-Limited Adaptive Textured Surfels: Projective PSF Inverse Imaging, Lie-Algebra Pose Deconvolution, and Nyquist-Optimal Rate-Distortion Allocation"
+  authors:
+    - family-names: "Chen"
+      given-names: "Feifei"
+      email: "chen3286822@gmail.com"
+      orcid: "https://orcid.org/0009-0001-3392-415X"
+  year: 2026
+  url: "https://github.com/chen3286822/iRoom/tree/main/docs/paper"
+  notes: "Preprint; All Rights Reserved. See docs/paper/ACADEMIC_RIGHTS.md."
