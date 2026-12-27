@@ -99,6 +99,14 @@ def execute(request, emit, watch=False):
                 }
             )
             return
+        if action == "rename":
+            new_name = str(request.get("name", "")).strip()
+            if not new_name or len(new_name) > 120:
+                raise ValueError("房间名称不能为空或超过 120 字")
+            rev = state["revision"] if request.get("revision") is None else request["revision"]
+            updated = client.rename_room(request["room"], new_name, rev)
+            emit({"stage": "renamed", "name": new_name, "revision": updated["revision"]})
+            return
         source = (
             Source.for_publish(client, state, request["room"])
             if action == "publish-local"

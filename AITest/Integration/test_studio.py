@@ -253,6 +253,23 @@ class Studio(unittest.TestCase):
         self.assertEqual(events[0]["rooms"][0]["id"], "study")
         self.assertNotIn(server.code, str(events))
 
+    def test_prepare_metal_dataset_reports_substage_progress(self):
+        from tools.splat.metal_trainer import prepare_metal_dataset
+
+        convert_zip(self.archive, self.dest)
+        progress_events = []
+        prepare_metal_dataset(
+            self.dest,
+            self.root / "metal_ds",
+            on_progress=lambda detail, msg, prog=None: progress_events.append((detail, msg, prog)),
+        )
+        details = [d for d, _, _ in progress_events]
+        self.assertIn("cloud", details)
+        self.assertIn("views", details)
+        progs = [p for _, _, p in progress_events if p is not None]
+        self.assertTrue(all(0.0 <= p <= 1.0 for p in progs))
+        self.assertEqual(progs, sorted(progs))
+
     @unittest.skipUnless(os.getenv("IROOM_GPU_TEST"), "Opt-in real GPU")
     def test_real_brush_and_publication(self):
         server = self.household()
@@ -272,3 +289,59 @@ class Studio(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             Job.reopen(job.folder, source)
+
+    def test_publish_tolerates_unrelated_room_sync_during_training(self):
+        server = self.household()
+        client = server.client
+        source = Source.selected(client, client.state(), "study")
+        job = Job(source, self.root, bundled_brush(), 100)
+        # Simulate completed local IRGS v3 model without running GPU training
+        import struct
+        model_bytes = struct.pack("<4sIIIIIII", b"IRGS", 3, 1, 16, 1, 0, 0, 0) + bytes(128 + 768)
+        job.model.write_bytes(model_bytes)
+        digest = hashlib.sha256(model_bytes).hexdigest()
+        job.event("complete", mode="irgs3", count=1, tex_res=16, sha256=digest)
+
+        # Sync an unrelated second room (bumps home revision while 'study' frames/splat are untouched)
+        other = sample("living", "客厅")
+        client.sync([other], [], {})
+        self.assertGreater(client.state()["revision"], source.baseline[0])
+
+        job.publish()
+        self.assertEqual(job.info["stage"], "published")
+        updated = next(r for r in client.state()["rooms"] if r["id"] == "study")
+        self.assertEqual(updated["splat"], job.info["media"])
+
+    def test_rename_room_protocol_and_server(self):
+        server = self.household()
+        client = server.client
+        st = client.state()
+        events = []
+        execute(
+            {
+                "action": "rename",
+                "address": client.base[:-4],
+                "code": server.code,
+                "room": "study",
+                "name": "茶几",
+                "revision": st["revision"],
+            },
+            events.append,
+        )
+        self.assertEqual(events[0]["stage"], "renamed")
+        self.assertEqual(events[0]["name"], "茶几")
+        new_state = client.state()
+        self.assertEqual(new_state["rooms"][0]["name"], "茶几")
+        self.assertGreater(new_state["revision"], st["revision"])
+        with self.assertRaises(ValueError):
+            execute(
+                {
+                    "action": "rename",
+                    "address": client.base[:-4],
+                    "code": server.code,
+                    "room": "study",
+                    "name": "   ",
+                    "revision": new_state["revision"],
+                },
+                events.append,
+            )

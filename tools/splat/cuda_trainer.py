@@ -51,6 +51,7 @@ def run_cuda_training(
     steps: int = 1500,
     seed: int = 42,
     check_cancel=None,
+    on_prepare=None,
     on_train_start=None,
     on_progress=None,
     stop_event: threading.Event | None = None,
@@ -61,7 +62,7 @@ def run_cuda_training(
         check_cancel()
 
     cuda_ds = work_dir / "cuda_ds"
-    prep_info = prepare_metal_dataset(dataset_dir, cuda_ds, check_cancel=check_cancel)
+    prep_info = prepare_metal_dataset(dataset_dir, cuda_ds, check_cancel=check_cancel, on_progress=on_prepare)
     if check_cancel:
         check_cancel()
 

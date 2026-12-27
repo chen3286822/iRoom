@@ -354,6 +354,7 @@ class Job:
             unpack(src.archive, archive, self.check)
         self.check()
         self.event("prepare")
+        self.notify({"stage": "prepare", "detail": "unpack", "message": "正在核对照片、深度和相机标定", "progress": 0.04})
         dataset = self.folder / "dataset"
         manifest = convert_zip(archive, dataset)
         data = json.loads(manifest.read_text(encoding="utf8"))
@@ -367,6 +368,12 @@ class Job:
             self._train_cuda(dataset, len(frames))
             return
         self._train_brush(dataset, len(frames))
+
+    def _emit_prepare(self, detail, message, progress=None):
+        ev = {"stage": "prepare", "detail": detail, "message": message}
+        if progress is not None:
+            ev["progress"] = round(max(0.0, min(1.0, float(progress))), 3)
+        self.notify(ev)
 
     def _train_cuda(self, dataset, frame_count):
         from tools.splat.cuda_trainer import run_cuda_training
@@ -385,6 +392,7 @@ class Job:
             steps=self.steps,
             seed=self.info["seed"],
             check_cancel=self.check,
+            on_prepare=self._emit_prepare,
             on_train_start=on_train_start,
             on_progress=on_progress,
             stop_event=self.stop,
@@ -426,6 +434,7 @@ class Job:
             steps=self.steps,
             seed=self.info["seed"],
             check_cancel=self.check,
+            on_prepare=self._emit_prepare,
             on_train_start=on_train_start,
             on_progress=on_progress,
             stop_event=self.stop,
@@ -561,9 +570,12 @@ class Job:
             digest = validate_model(self.model, self.info["count"], self.info["mode"])
             if digest != self.info["sha256"]:
                 raise ValueError("本机模型已变化，请重新训练")
+            latest = target(src.client.state(), src.room)
+            if latest[1:] != src.baseline[1:]:
+                raise ValueError("该房间的扫描或实景在训练期间已更新，本地重建结果已保留，请刷新后再发布")
             self.event("publishing")
             try:
-                media = publish_model(src.client, src.room, src.baseline, self.model, digest)
+                media = publish_model(src.client, src.room, latest, self.model, digest)
             except Exception:
                 self.event("complete")
                 raise

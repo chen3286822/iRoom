@@ -436,12 +436,18 @@ namespace Studio
             string stage=(string)r["stage"];
             if(stage=="folder") { current.Folder=(string)r["path"]; return; }
             Stage.Text=stage switch {
-                "download"=>"正在下载扫描文件", "prepare"=>"正在检查照片", "train"=>"正在重建空间",
+                "download"=>"正在下载扫描文件",
+                "prepare"=>r.ContainsKey("message") && r["message"]!=null ? (string)r["message"] : "正在核对照片与标定",
+                "train"=>"正在重建空间",
                 "convert"=>"正在生成实景", "publishing"=>"正在发布并校验", _=>"正在准备扫描文件"
             };
             stats="";
             Progress.IsIndeterminate=true;
-            if(stage=="train" && r.ContainsKey("iteration")) {
+            if(stage=="prepare" && r.ContainsKey("progress") && r["progress"]!=null) {
+                double ratio=Math.Max(0.0, Math.Min(1.0, Convert.ToDouble(r["progress"])));
+                Progress.IsIndeterminate=false; Progress.Value=100*ratio;
+                stats=$"准备 {ratio:P0}    ·    ";
+            } else if(stage=="train" && r.ContainsKey("iteration")) {
                 double totalSteps=r.ContainsKey("steps") ? Convert.ToDouble(r["steps"]) : Steps;
                 double ratio=Math.Min(1.0, Convert.ToDouble(r["iteration"])/Math.Max(1.0, totalSteps));
                 Progress.IsIndeterminate=false; Progress.Value=100*ratio;

@@ -322,7 +322,7 @@ def _fit_sim3_umeyama(src_arr: np.ndarray, dst_arr: np.ndarray) -> tuple[np.ndar
     return R_sim, s_sim, t_sim
 
 
-def _match_sift_gpu_or_cpu(db_path: Path, td: Path, pycolmap, orig_poses_gl: dict | None = None, is_large_room: bool = False) -> bool:
+def _match_sift_gpu_or_cpu(db_path: Path, td: Path, pycolmap, orig_poses_gl: dict | None = None, is_large_room: bool = False, on_progress=None) -> bool:
     """Exact FP32 CUDA SIFT bidirectional ratio+crosscheck matcher + COLMAP RANSAC verify_matches.
 
     Drops 240-image large-room BA matching on Windows RTX 3070 from ~540s (CPU) to ~20s while
@@ -391,6 +391,8 @@ def _match_sift_gpu_or_cpu(db_path: Path, td: Path, pycolmap, orig_poses_gl: dic
         ratio_sq = 0.8 * 0.8
         with torch.no_grad():
             for i in range(n):
+                if on_progress and (i == 0 or (i + 1) % max(1, n // 10) == 0 or i + 1 == n):
+                    on_progress("ba_match", f"正在匹配多视角特征（{i + 1} / {n}）", 0.30 + 0.16 * (i + 1) / max(1, n))
                 di = descs[i]
                 ni = int(di.shape[0])
                 ai = arange_buf[:ni]
@@ -435,6 +437,8 @@ def _match_sift_gpu_or_cpu(db_path: Path, td: Path, pycolmap, orig_poses_gl: dic
             encoding="utf8",
         )
         if matched_pairs:
+            if on_progress:
+                on_progress("ba_match", "正在几何校验特征匹配", 0.48)
             pycolmap.verify_matches(str(db_path), str(pairs_path))
         return True
     except Exception:
@@ -442,7 +446,15 @@ def _match_sift_gpu_or_cpu(db_path: Path, td: Path, pycolmap, orig_poses_gl: dic
         return False
 
 
-def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int], still_indices: list[int], is_large_room: bool = False) -> tuple[dict, np.ndarray, np.ndarray, dict]:
+def _try_joint_ba(
+    dataset_dir: Path,
+    rows: list[dict],
+    ba_vid_indices: list[int],
+    still_indices: list[int],
+    is_large_room: bool = False,
+    check_cancel=None,
+    on_progress=None,
+) -> tuple[dict, np.ndarray, np.ndarray, dict]:
     """Global Loop-Closure PyCOLMAP BA over dense video keyframes + 4K stills.
 
     Eliminates multi-minute ARKit loop-closure drift (e.g. 295 px -> ~1 px) and aligns
@@ -457,9 +469,14 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
     except Exception:
         return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "no_pycolmap"}
 
+    def _emit(detail: str, message: str, progress: float | None = None):
+        if on_progress:
+            on_progress(detail, message, progress)
+
     C_FLIP = np.diag([1.0, -1.0, -1.0])
     try:
         from tools.splat.refine import _ascii_tempdir
+        n_ba = len(ba_vid_indices) + len(still_indices)
         with _ascii_tempdir(prefix="iroom-jba-") as td_str:
             td = Path(td_str)
             im_dir = td / "images"
@@ -471,6 +488,7 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
             orig_poses_gl = {}
             cam_specs = {}
 
+            _emit("ba_extract", f"正在提取图像特征（共 {n_ba} 张）", 0.10)
             for idx in ba_vid_indices:
                 row = rows[idx]
                 stem = row["photo"]
@@ -494,6 +512,8 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
                 ks = st["intrinsics"]
                 cam_specs[fname] = (int(st["width"]), int(st["height"]), float(ks[0]), float(ks[4]), float(ks[6]), float(ks[7]))
 
+            if check_cancel:
+                check_cancel()
             fe_opts = pycolmap.FeatureExtractionOptions()
             fe_opts.max_image_size = 1600 if is_large_room else 2400
             fe_opts.sift.max_num_features = 3072 if is_large_room else 4096
@@ -503,6 +523,8 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
                 camera_model="PINHOLE",
                 extraction_options=fe_opts,
             )
+            if check_cancel:
+                check_cancel()
             with pycolmap.Database.open(str(db_path)) as db:
                 for img in db.read_all_images():
                     if img.name not in cam_specs:
@@ -514,7 +536,12 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
                     cam.params = np.array([fx, fy, cx, cy], dtype=np.float64)
                     db.update_camera(cam)
 
-            _match_sift_gpu_or_cpu(db_path, td, pycolmap, orig_poses_gl=orig_poses_gl, is_large_room=is_large_room)
+            _emit("ba_match", f"正在匹配多视角特征（{n_ba} 张）", 0.30)
+            _match_sift_gpu_or_cpu(
+                db_path, td, pycolmap, orig_poses_gl=orig_poses_gl, is_large_room=is_large_room, on_progress=on_progress
+            )
+            if check_cancel:
+                check_cancel()
             pipe_opts = pycolmap.IncrementalPipelineOptions()
             pipe_opts.ba_refine_focal_length = False
             pipe_opts.ba_refine_principal_point = False
@@ -522,10 +549,33 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
             if is_large_room:
                 pipe_opts.mapper.init_min_num_inliers = 50
                 pipe_opts.mapper.abs_pose_min_num_inliers = 20
-            recs = pycolmap.incremental_mapping(str(db_path), str(im_dir), str(rec_dir), options=pipe_opts)
+
+            _emit("ba_map", f"正在执行全局闭环对齐（0 / {n_ba} 张）", 0.50)
+            reg_seen = [0]
+            stride = max(2, n_ba // 40)
+
+            def _on_next_image():
+                reg_seen[0] += 1
+                cur = min(reg_seen[0], n_ba)
+                if cur == 1 or cur % stride == 0 or cur == n_ba:
+                    try:
+                        _emit("ba_map", f"正在执行全局闭环对齐（已对齐 {cur} / {n_ba} 张）", 0.50 + 0.22 * (cur / max(1, n_ba)))
+                    except Exception:
+                        pass
+
+            recs = pycolmap.incremental_mapping(
+                str(db_path),
+                str(im_dir),
+                str(rec_dir),
+                options=pipe_opts,
+                next_image_callback=_on_next_image,
+            )
+            if check_cancel:
+                check_cancel()
             if not recs:
                 return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": "mapping_empty"}
             rec = max(recs.values(), key=lambda r: r.num_reg_images())
+            _emit("ba_align", f"正在校准米制尺度（已对齐 {rec.num_reg_images()} 张）", 0.74)
 
             # Collect registered video cameras & verify healthy full-room coverage + low optical reprojection error
             src_c, dst_c = [], []
@@ -623,6 +673,8 @@ def _try_joint_ba(dataset_dir: Path, rows: list[dict], ba_vid_indices: list[int]
                 "optical_points": int(len(ox)),
             }
     except Exception as exc:
+        if type(exc).__name__ == "Cancelled":
+            raise
         return {}, np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8), {"enabled": False, "reason": str(exc)}
 
 
@@ -634,8 +686,12 @@ def _select_training_indices(rows: list[dict], max_frames: int = 96) -> list[int
     return sorted({int(i) for i in np.linspace(0, n - 1, max_frames)})
 
 
-def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 100, check_cancel=None) -> dict:
+def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 100, check_cancel=None, on_progress=None) -> dict:
     """Convert unpacked RGB-D v2 `dataset_dir` into MetalE03Trainer binary dataset."""
+    def _emit(detail: str, message: str, progress: float | None = None):
+        if on_progress:
+            on_progress(detail, message, progress)
+
     metal_ds.mkdir(parents=True, exist_ok=True)
     cap = json.loads((dataset_dir / "capture.json").read_text(encoding="utf8"))
     rows = cap["frames"]
@@ -653,7 +709,13 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 1
 
     # Run Loop-Closure Global BA (eliminates multi-minute ARKit drift & aligns 4K stills)
     ba_poses, opt_xyz, opt_rgb, ba_info = _try_joint_ba(
-        dataset_dir, rows, ba_vid_indices, still_ba_indices, is_large_room=is_large_room
+        dataset_dir,
+        rows,
+        ba_vid_indices,
+        still_ba_indices,
+        is_large_room=is_large_room,
+        check_cancel=check_cancel,
+        on_progress=on_progress,
     )
     if check_cancel:
         check_cancel()
@@ -673,6 +735,7 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 1
         still_indices = []
 
     # Build hole-free initial LiDAR cloud using loop-closed BA poses when BA succeeded!
+    _emit("cloud", "正在融合深度与光学点云", 0.78)
     raw_ply = dataset_dir / "points3d.ply"
     if is_large_room or ba_info.get("enabled") or not raw_ply.is_file():
         lid_ply = metal_ds / "lidar_init.ply"
@@ -693,9 +756,14 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 1
     target_long = 1280 if is_large_room else 1920
 
     views = []
+    n_train = max(1, len(train_indices))
+    view_stride = max(1, n_train // 12)
+    _emit("views", f"正在准备训练视图（0 / {len(train_indices)}）", 0.82)
     for k, idx in enumerate(train_indices):
         if check_cancel:
             check_cancel()
+        if k == 0 or (k + 1) % view_stride == 0 or k + 1 == len(train_indices):
+            _emit("views", f"正在准备训练视图（{k + 1} / {len(train_indices)}）", 0.82 + 0.11 * (k + 1) / n_train)
         row = rows[idx]
         stem = row["photo"]
         z_low, c_low = _load_depth_buffer((dataset_dir / f"depth/{stem}.bin").read_bytes(), row["depthWidth"], row["depthHeight"])
@@ -747,12 +815,14 @@ def prepare_metal_dataset(dataset_dir: Path, metal_ds: Path, max_frames: int = 1
     zero_written = {}
     crops_per_still = 3 if is_large_room else 4
     if ba_info.get("enabled"):
-        for idx in still_indices:
+        n_stills = max(1, len(still_indices))
+        for si, idx in enumerate(still_indices):
             if check_cancel:
                 check_cancel()
             sfname = f"still_{idx:04d}.jpg"
             if sfname not in ba_poses:
                 continue
+            _emit("stills", f"正在切分 4K 高清静帧（{si + 1} / {len(still_indices)}）", 0.93 + 0.06 * (si + 1) / n_stills)
             row = rows[idx]
             stem = row["photo"]
             st = row["still"]
@@ -801,6 +871,7 @@ def run_metal_training(
     steps: int = 1500,
     seed: int = 42,
     check_cancel=None,
+    on_prepare=None,
     on_train_start=None,
     on_progress=None,
     stop_event: threading.Event | None = None,
@@ -812,7 +883,7 @@ def run_metal_training(
         check_cancel()
 
     metal_ds = work_dir / "metal_ds"
-    prep_info = prepare_metal_dataset(dataset_dir, metal_ds, check_cancel=check_cancel)
+    prep_info = prepare_metal_dataset(dataset_dir, metal_ds, check_cancel=check_cancel, on_progress=on_prepare)
     if check_cancel:
         check_cancel()
 

@@ -402,6 +402,26 @@ struct LocalHome: Codable {
             try editLayout(action, fields)
             return
         }
+        if action == "rename" {
+            guard let id = fields["roomId"] as? String,
+                  let rawName = fields["name"] as? String,
+                  let i = home.rooms.firstIndex(where: { $0.id == id }) else {
+                throw Notice("未找到房间")
+            }
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 120 else {
+                throw Notice("房间名称不能为空或超过 120 字")
+            }
+            guard submittedRooms?[id] == nil else {
+                throw Notice("上次上传结果未确认，请先刷新再编辑")
+            }
+            if !groups.contains(home.rooms[i].group), originals[id] == nil {
+                originals[id] = home.rooms[i]
+            }
+            home.rooms[i].name = trimmed
+            home.rooms[i].updatedAt = Self.isoNow()
+            return
+        }
         guard action == "delete", let id = fields["roomId"] as? String,
               let room = home.rooms.first(where: { $0.id == id }) else {
             throw Notice("此操作需要连接服务并完成同步")

@@ -119,6 +119,17 @@ class Client:
         with self.open(req, timeout=30) as r:
             return json.loads(r.read().decode("utf-8"))
 
+    def rename_room(self, room_id: str, name: str, revision: int):
+        body = json.dumps({"revision": revision, "roomId": room_id, "name": name}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base}/rename",
+            data=body,
+            headers=self._headers({"Content-Type": "application/json"}),
+            method="POST",
+        )
+        with self.open(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+
 
 def target(state, room_id):
     room = next((r for r in state["rooms"] if r["id"] == room_id), None)

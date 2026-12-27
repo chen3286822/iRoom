@@ -28,6 +28,7 @@ struct StudioEvent: Decodable {
     var node_id: String?
     var role: String?
     var detail: String?
+    var progress: Double?
     var media: String?
     var uploaded: Int?
     var downloaded: Int?
@@ -37,7 +38,7 @@ struct StudioEvent: Decodable {
     enum CodingKeys: String, CodingKey {
         case stage, message, name, rooms, all_rooms, revision, path, frames, steps, iteration
         case count, received, total, code, port, addresses, node_id, role
-        case detail, media, uploaded, downloaded, peer_node, peer_role
+        case detail, progress, media, uploaded, downloaded, peer_node, peer_role
     }
 
     init(from decoder: Decoder) throws {
@@ -65,6 +66,7 @@ struct StudioEvent: Decodable {
         node_id = try c.decodeIfPresent(String.self, forKey: .node_id)
         role = try c.decodeIfPresent(String.self, forKey: .role)
         detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        progress = try c.decodeIfPresent(Double.self, forKey: .progress)
         media = try c.decodeIfPresent(String.self, forKey: .media)
         uploaded = try c.decodeIfPresent(Int.self, forKey: .uploaded)
         downloaded = try c.decodeIfPresent(Int.self, forKey: .downloaded)

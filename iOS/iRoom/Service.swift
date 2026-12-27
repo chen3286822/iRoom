@@ -899,9 +899,9 @@ final class Household: ObservableObject {
             if paired { Task { await self.reconnect() } }
             return
         }
-        if action == "delete" {
+        if action == "delete" || action == "rename" {
             var next = disk
-            try next.edit("delete", fields)
+            try next.edit(action, fields)
             try commit(next)
             if paired { Task { await self.reconnect() } }
             return

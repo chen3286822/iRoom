@@ -29,7 +29,6 @@ struct ResultItem: Identifiable {
 @MainActor final class Studio: ObservableObject {
     @Published var tab = SourceTab.remote
     @Published var archive: URL?
-    @Published var steps = 1500
     @Published var address = ""
     @Published var code = ""
     @Published var rooms: [RoomChoice] = []
@@ -56,6 +55,7 @@ struct ResultItem: Identifiable {
     private var publication: [String: Any]?
     private var connected: [String: Any] = [:]
     private var pendingReloadAfterSync = false
+    private var customSteps: Int?
     let runs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("iRoomStudio/runs", isDirectory: true)
 
@@ -109,7 +109,7 @@ struct ResultItem: Identifiable {
         reset()
         tab = .local
         archive = url
-        steps = demo ? 100 : 1500
+        customSteps = demo ? 100 : nil
     }
 
     func choose() {
@@ -151,10 +151,39 @@ struct ResultItem: Identifiable {
         Task { await pollLocalServer() }
     }
 
+    func refreshRooms() {
+        guard !busy else { return }
+        if isExternalPeer {
+            connect()
+        } else {
+            Task { await pollLocalServer() }
+        }
+    }
+
+    func renameRoom(_ target: RoomChoice, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120 else {
+            failure = "房间名称不能为空或超过 120 字。"
+            return
+        }
+        guard trimmed != target.name else { return }
+        guard !busy, !connected.isEmpty else { return }
+        var request = connected
+        request["room"] = target.id
+        request["name"] = trimmed
+        if let revision {
+            request["revision"] = revision
+        }
+        run("rename", request)
+    }
+
     func reconstruct(reopen: URL? = nil) {
         var request: [String: Any] = [:]
         if tab == .local, let archive {
             request["archive"] = archive.path
+            if let customSteps {
+                request["steps"] = customSteps
+            }
         } else if tab == .remote, let revision, let room {
             request = connected
             request["room"] = room.id
@@ -164,7 +193,6 @@ struct ResultItem: Identifiable {
             }
         } else { return }
         reset()
-        request["steps"] = steps
         if let reopen {
             folder = reopen
             request["folder"] = reopen.path
@@ -345,7 +373,8 @@ struct ResultItem: Identifiable {
         progress = nil
         started = Date()
         stage = ["rooms": "正在读取房间", "publish": "正在核对房间版本",
-                 "reopen": "正在验证已有结果", "sync-peer": "正在与对端双向同步家庭状态"][operation] ?? "准备重建"
+                 "reopen": "正在验证已有结果", "sync-peer": "正在与对端双向同步家庭状态",
+                 "rename": "正在重命名房间"][operation] ?? "准备重建"
         var request = params
         request["action"] = operation
         do {
@@ -365,6 +394,12 @@ struct ResultItem: Identifiable {
                     Task { await self.pollLocalServer() }
                     if shouldReload {
                         self.connect()
+                    }
+                } else if finishedAction == "rename" {
+                    if self.isExternalPeer {
+                        self.connect()
+                    } else {
+                        Task { await self.pollLocalServer() }
                     }
                 }
                 refreshHistory()
@@ -392,13 +427,15 @@ struct ResultItem: Identifiable {
                 progress = Double(received) / Double(total)
             }
         case "prepare":
-            stage = "正在核对照片、深度和相机标定"
-            progress = nil
+            stage = event.message ?? "正在核对照片、深度和相机标定"
+            progress = event.progress
         case "train":
             stage = "正在重建 · \(event.frames ?? 0) 帧"
             if let i = event.iteration, let total = event.steps, total > 0 {
                 progress = Double(i) / Double(total)
                 stage += " · \(i) / \(total) 步"
+            } else {
+                progress = nil
             }
         case "convert":
             stage = "正在导出和验证实景"
@@ -425,6 +462,9 @@ struct ResultItem: Identifiable {
             let peer = event.peer_node ?? "对端"
             stage = "已与 \(peer) 完成双向同步（上传 \(up) / 下载 \(down)，共 \(totalRooms) 个房间）"
             progress = 1
+        case "renamed":
+            if let rev = event.revision { revision = rev }
+            stage = event.name.map { "已重命名为「\($0)」" } ?? "已重命名"
         case "cancelled": stage = "已取消，已生成的文件保留在任务目录"
         default: break
         }

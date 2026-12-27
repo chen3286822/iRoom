@@ -262,6 +262,8 @@ struct HomeView: View {
     @State private var uploading = false
     @State private var deleting = false
     @State private var roomToDelete: Room?
+    @State private var roomToRename: Room?
+    @State private var renameDraft = ""
     @State private var displayMode: RoomDisplayMode = .wireframe
     @State private var error: String?
 
@@ -540,6 +542,13 @@ struct HomeView: View {
             Button("AI 拼合房间", systemImage: "square.on.square") { stitching = true }
                 .disabled(!house.canManage || isShowingExample || groupCount < 2)
             Divider()
+            Button("重命名当前房间", systemImage: "pencil") {
+                if let room {
+                    renameDraft = room.name
+                    roomToRename = room
+                }
+            }
+            .disabled(isShowingExample || room == nil || whole || !house.pending.isEmpty || uploading || deleting)
             Button("删除当前房间", systemImage: "trash", role: .destructive) {
                 roomToDelete = room
             }
@@ -697,6 +706,23 @@ struct HomeView: View {
                     if let room { LayoutView(room: room, home: home) }
                 }
                 .alert(
+                    "重命名房间",
+                    isPresented: Binding(
+                        get: { roomToRename != nil },
+                        set: { if !$0 { roomToRename = nil } }
+                    ),
+                    presenting: roomToRename
+                ) { target in
+                    TextField("房间名称", text: $renameDraft)
+                    Button("取消", role: .cancel) { roomToRename = nil }
+                    Button("保存") {
+                        let draft = renameDraft
+                        renameRoom(target, to: draft)
+                    }
+                } message: { target in
+                    Text("修改「\(target.name)」的名称，同步后其他设备也会更新。")
+                }
+                .alert(
                     "删除房间？",
                     isPresented: Binding(
                         get: { roomToDelete != nil },
@@ -802,6 +828,11 @@ struct HomeView: View {
                             .tint(current.id == r.id && !whole ? Color.accentColor : Color.secondary)
                             .contextMenu {
                                 if !isShowingExample {
+                                    Button("重命名「\(r.name)」", systemImage: "pencil") {
+                                        renameDraft = r.name
+                                        roomToRename = r
+                                    }
+                                    .disabled(!house.pending.isEmpty || uploading || deleting)
                                     Button("删除「\(r.name)」", systemImage: "trash", role: .destructive) {
                                         roomToDelete = r
                                     }
@@ -861,6 +892,19 @@ struct HomeView: View {
 
     private func refresh() async {
         do { try await house.refresh() } catch { self.error = error.localizedDescription }
+    }
+
+    private func renameRoom(_ target: Room, to newName: String) {
+        roomToRename = nil
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != target.name else { return }
+        Task {
+            do {
+                try await house.update("rename", ["roomId": target.id, "name": trimmed], revision: home.revision)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 
     private func deleteRoom(_ target: Room) {

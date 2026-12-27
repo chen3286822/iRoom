@@ -17,6 +17,7 @@ struct StudioApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("打开扫描文件…") { model.choose() }.keyboardShortcut("o").disabled(model.busy)
+                Button("载入已有任务…") { model.loadJob() }.disabled(model.busy || model.tab != .remote)
             }
         }
     }
@@ -31,6 +32,8 @@ struct MainView: View {
     @State private var showPicker = false
     @State private var pushItem: ResultItem?
     @State private var pushRoomID = ""
+    @State private var renameTarget: RoomChoice?
+    @State private var renameDraft = ""
     @State private var showManualServer = false
 
     var body: some View {
@@ -50,11 +53,9 @@ struct MainView: View {
                 if studio.tab == .history { history }
                 else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 22) {
+                        VStack(alignment: .leading, spacing: 20) {
                             if studio.tab == .local { localSource }
                             else { remoteSource }
-                            Divider()
-                            settings
                         }
                         .padding(28)
                         .disabled(studio.busy)
@@ -98,6 +99,21 @@ struct MainView: View {
         .alert("操作未完成", isPresented: Binding(get: { studio.failure != nil }, set: { if !$0 { studio.failure = nil } })) {
             Button("好") { studio.failure = nil }
         } message: { Text(studio.failure ?? "") }
+        .alert(
+            "重命名房间",
+            isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } }),
+            presenting: renameTarget
+        ) { target in
+            TextField("房间名称", text: $renameDraft)
+            Button("取消", role: .cancel) { renameTarget = nil }
+            Button("保存") {
+                let draft = renameDraft
+                renameTarget = nil
+                studio.renameRoom(target, to: draft)
+            }
+        } message: { target in
+            Text("修改「\(target.name)」的名称，并同步到已连接的设备。")
+        }
         .confirmationDialog("允许局域网设备访问本机家庭？", isPresented: $confirmShare, titleVisibility: .visible) {
             Button("开启共享") { studio.toggleShare() }
         } message: { Text("持有码的设备可读写本机家庭。HTTP 传输未加密，请只在可信网络使用。") }
@@ -198,7 +214,7 @@ struct MainView: View {
                         studio.pick(demo, demo: true)
                     }
                 }
-                Text("合成客厅 · 100 步").font(.caption).foregroundStyle(.secondary)
+                Text("内置合成客厅示例").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("如何从 iPhone 导入？") { showPicker.toggle() }
                     .buttonStyle(.link)
@@ -211,75 +227,112 @@ struct MainView: View {
     }
 
     private var remoteSource: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("局域网手机与房间").font(.title2.bold())
-            if let share = studio.sharing {
-                HStack(spacing: 10) {
-                    Image(systemName: "iphone.radiowaves.left.and.right").foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("已开启自动发现，iPhone 打开 iRoom 即可自动发现并连接本机").font(.subheadline.weight(.medium))
-                        Text("配对码：\(share.code ?? "")（支持多台 Mac / Windows Studio 与 NAS 离线双向同步）").font(.caption).foregroundStyle(.secondary)
-                    }
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("局域网房间").font(.title2.bold())
+                Spacer()
+                Button { studio.refreshRooms() } label: {
+                    Image(systemName: "arrow.clockwise")
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                .buttonStyle(.borderless)
+                .help("刷新房间")
             }
             if studio.isExternalPeer {
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("当前已连接到外部节点").font(.subheadline.weight(.medium))
-                        Text(studio.address).font(.caption).foregroundStyle(.secondary)
-                    }
+                    Text(studio.address).font(.subheadline).lineLimit(1).truncationMode(.middle)
                     Spacer()
-                    Button("与本机双向同步") { studio.syncPeer(reloadAfter: true) }
-                        .disabled(studio.busy)
+                    Button("双向同步") { studio.syncPeer(reloadAfter: true) }
+                        .controlSize(.small).disabled(studio.busy)
                     if studio.sharing != nil {
-                        Button("切回本机共享") { studio.switchToLocalShare() }
-                            .disabled(studio.busy)
+                        Button("切回本机") { studio.switchToLocalShare() }
+                            .controlSize(.small).disabled(studio.busy)
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             }
             if studio.rooms.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("等待手机同步房间…").font(.headline)
-                    Text("在 iPhone 上点击顶部发现的本机卡片完成配对，同步后房间会自动出现在这里；也可在下方连接其他 Studio 或 NAS 双向同步。")
+                    Text("等待手机同步房间").font(.headline)
+                    Text("在 iPhone 打开 iRoom 并配对左侧配对码，同步后房间会自动显示在这里。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
             } else {
-                Picker("房间", selection: $studio.roomID) {
+                VStack(spacing: 8) {
                     ForEach(studio.rooms) { room in
-                        Text(room.name + (room.splat == nil ? " · 待重建" : " · 已有实景")).tag(room.id)
+                        let selected = studio.roomID == room.id
+                        Button {
+                            if studio.roomID != room.id {
+                                studio.roomID = room.id
+                                studio.reset()
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+                                Text(room.name)
+                                    .font(.body.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text(room.splat == nil ? "待重建" : "已有实景")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(room.splat == nil ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        (room.splat == nil ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.12)),
+                                        in: Capsule()
+                                    )
+                                Button {
+                                    renameDraft = room.name
+                                    renameTarget = room
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("重命名房间")
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                selected ? Color.accentColor.opacity(0.09) : Color.primary.opacity(0.03),
+                                in: RoundedRectangle(cornerRadius: 10)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(selected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("重命名…") {
+                                renameDraft = room.name
+                                renameTarget = room
+                            }
+                        }
                     }
-                }.onChange(of: studio.roomID) { _, _ in studio.reset() }
-                Toggle("重建完成后自动推送回手机", isOn: $studio.autoPublish)
-                HStack {
-                    Button("刷新房间") { studio.connect() }
-                    if studio.isExternalPeer {
-                        Button("与本机双向同步") { studio.syncPeer(reloadAfter: true) }
-                    }
-                    Button("载入已有任务…") { studio.loadJob() }
                 }
+                Toggle("完成后自动推送回手机", isOn: $studio.autoPublish)
+                    .font(.callout)
             }
-            DisclosureGroup("连接其他电脑（Windows / Mac Studio）或 NAS", isExpanded: $showManualServer) {
+            DisclosureGroup("连接其他电脑或 NAS", isExpanded: $showManualServer) {
                 VStack(alignment: .leading, spacing: 10) {
-                    TextField("服务地址，例如 http://主机名.local:8765", text: Binding(
+                    TextField("地址，例如 http://192.168.1.10:8765", text: Binding(
                         get: { studio.address }, set: { studio.disconnect(); studio.address = $0 }))
                     HStack {
                         SecureField("配对码", text: Binding(
                             get: { studio.code }, set: { studio.disconnect(); studio.code = $0 }))
-                        Button("连接并双向同步") { studio.syncPeer(reloadAfter: true) }
+                        Button("连接并同步") { studio.syncPeer(reloadAfter: true) }
                             .disabled(studio.code.isEmpty || studio.address.isEmpty)
                     }
-                    Text("将本机家庭的房间、高清扫描与已重建实景与对端节点无损双向合并。")
-                        .font(.caption).foregroundStyle(.secondary)
                 }.padding(.top, 8)
             }
             .font(.callout)
@@ -287,26 +340,17 @@ struct MainView: View {
         }.textFieldStyle(.roundedBorder).controlSize(.large)
     }
 
-    private var settings: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("训练步数").font(.headline)
-                Spacer()
-                TextField("100 – 100000", value: $studio.steps, format: .number.grouping(.never))
-                    .textFieldStyle(.roundedBorder).frame(width: 104).multilineTextAlignment(.trailing)
-                Stepper("步数", value: $studio.steps, in: 100...100000, step: 100).labelsHidden()
-            }
-            Text("常规重建默认 1,500 步（约 3 分钟）。100 步适合快速检查能否导入和渲染。")
-                .foregroundStyle(.secondary).font(.callout)
-        }
-    }
-
     private var taskBar: some View {
         VStack(alignment: .leading, spacing: 12) {
             if studio.busy {
-                HStack {
+                HStack(spacing: 10) {
                     Text(studio.stage)
                     Spacer()
+                    if let p = studio.progress {
+                        Text("\(Int((p * 100).rounded()))%")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                     Text(studio.started, style: .timer).monospacedDigit()
                 }
                 ProgressView(value: studio.progress).progressViewStyle(.linear)
@@ -330,7 +374,7 @@ struct MainView: View {
                 } else {
                     Button("开始重建") { studio.reconstruct() }
                         .buttonStyle(.borderedProminent).controlSize(.large)
-                        .disabled(!studio.ready || studio.busy || !(100...100000).contains(studio.steps))
+                        .disabled(!studio.ready || studio.busy)
                 }
             }
         }.padding(22).background(.bar)
@@ -342,7 +386,7 @@ struct MainView: View {
                 Image(systemName: "cube.transparent").font(.title).foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(item.job.name ?? item.id.lastPathComponent).font(.headline)
-                    Text("\(item.job.frames ?? 0) 帧 · \(item.job.steps ?? 0) 步 · \(item.job.count ?? 0) 个高斯点")
+                    Text("\(item.job.frames ?? 0) 帧 · \(item.job.count ?? 0) 个面片")
                         .foregroundStyle(.secondary)
                     Text(item.id.lastPathComponent).font(.caption).foregroundStyle(.tertiary)
                 }

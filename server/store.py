@@ -306,6 +306,11 @@ class Store:
                 state["layouts"] = [p for p in plans if p["roomId"] != data["roomId"]]
                 deleted[target_room["id"]] = now
                 state["deletedRooms"] = deleted
+            elif action == "rename":
+                target_room = by_id(rooms, data["roomId"])
+                target_room["name"] = text(data.get("name"))
+                target_room["updatedAt"] = now
+                validate_rooms(rooms, self.media, rooms)
             elif action == "splat":
                 target = by_id(rooms, data["roomId"])
                 splat_id = identifier(data["splat"])

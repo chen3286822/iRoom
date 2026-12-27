@@ -99,6 +99,10 @@ struct CheckLocalHome {
             makeRoom(id: "kitchen", name: "厨房", frames: "f1", splat: "s1", updatedAt: "2026-12-26T10:00:00.000Z", splatUpdatedAt: "2026-12-26T10:00:00.000Z"),
             makeRoom(id: "study", name: "书房", frames: "f2", splat: nil, updatedAt: "2026-12-26T10:00:00.000Z")
         ]
+        try! local.edit("rename", ["roomId": "kitchen", "name": "  厨房主区  "])
+        check(local.home.rooms[0].name == "厨房主区", "Rename updates room name and trims whitespace")
+        check((local.home.rooms[0].updatedAt ?? "") > "2026-12-26T10:00:00.000Z", "Rename bumps updatedAt for bidirectional sync")
+
         try! local.edit("delete", ["roomId": "study"])
         check(local.home.rooms.count == 1, "Deleted room removed locally")
         check(local.deletedRooms?["study"] != nil, "Tombstone recorded for deleted room")
