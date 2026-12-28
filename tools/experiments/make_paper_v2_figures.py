@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 from statistics import median
 
-import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -290,6 +289,37 @@ def make_fig_ablation_ladder(v1_root: Path, v2_root: Path, out_path: Path):
     print(f"Wrote {out_path} ({canvas.size[0]}x{canvas.size[1]})")
 
 
+def _v1_stats(scores_path: Path) -> dict:
+    sc = json.loads(scores_path.read_text())
+    vs = sc["views"]
+    ocrs = [v["aligned"]["ocr_acc_pct"] for v in vs if v["aligned"].get("ocr_acc_pct") is not None]
+    fls = [v["floater_pct"] for v in vs]
+    zms = [v["depth_c2_safe"]["med_mm"] for v in vs]
+    return dict(
+        size_mib=float(sc["single_file_mib"]),
+        ocr_med=float(median(ocrs)) if ocrs else 0.0,
+        floater_med=float(median(fls)),
+        floater_v1=float(vs[1]["floater_pct"]),
+        z_med=float(median(zms)),
+        z_v1=float(vs[1]["depth_c2_safe"]["med_mm"]),
+    )
+
+
+def _v2_stats(scores_path: Path) -> dict:
+    sc = json.loads(scores_path.read_text())
+    vs = sc["views"]
+    return dict(
+        size_mib=float(sc["total_mib"]),
+        ocr_med=float(sc["median_ocr_pct"]) if sc.get("median_ocr_pct") is not None else 0.0,
+        al_psnr_med=float(sc["median_al_psnr"]),
+        edge_w_med=float(sc["median_edge_w"]),
+        floater_med=float(sc["median_floater_pct"]),
+        floater_v1=float(vs[1]["floater_pct"]),
+        z_med=float(sc["median_z_mm"]),
+        z_v1=float(vs[1]["depth_c2_safe"]["med_mm"]),
+    )
+
+
 def make_fig_rd_and_floaters(v1_root: Path, v2_root: Path, out_path: Path):
     """Fig 3: Left = Rate-Distortion Pareto Frontier on S1; Right = Free-space Floater Suppression on S3."""
     W, H = 2200, 760
@@ -299,12 +329,27 @@ def make_fig_rd_and_floaters(v1_root: Path, v2_root: Path, out_path: Path):
     f_lbl = _load_font(19, bold=True)
     f_ax = _load_font(18, bold=False)
 
+    # Load all plotted numbers directly from scores.json provenance files
+    s1_brush = _v1_stats(v1_root / "S1_bookshelf/brush_hd_42/scores.json")
+    s1_plain = _v1_stats(v1_root / "S1_bookshelf/plain_jba_eq_42/scores.json")
+    s1_sh0 = _v1_stats(v1_root / "S1_bookshelf/e07_compact_sh0_42/scores.json")
+    s1_v1_3 = [_v1_stats(v1_root / f"S1_bookshelf/tex16_stills_jba_{s}/scores.json") for s in (42, 43, 44)]
+    s1_c_3 = [_v2_stats(v2_root / f"S1_bookshelf/v2_best_compact_{s}/scores.json") for s in (42, 43, 44)]
+    s1_i_3 = [_v2_stats(v2_root / f"S1_bookshelf/v2_best_iso_{s}/scores.json") for s in (42, 43, 44)]
+
+    v1_sz, v1_ocr = median(x["size_mib"] for x in s1_v1_3), median(x["ocr_med"] for x in s1_v1_3)
+    v1_lo, v1_hi = min(x["ocr_med"] for x in s1_v1_3), max(x["ocr_med"] for x in s1_v1_3)
+    c_sz, c_ocr = median(x["size_mib"] for x in s1_c_3), median(x["ocr_med"] for x in s1_c_3)
+    c_lo, c_hi = min(x["ocr_med"] for x in s1_c_3), max(x["ocr_med"] for x in s1_c_3)
+    i_sz, i_ocr = median(x["size_mib"] for x in s1_i_3), median(x["ocr_med"] for x in s1_i_3)
+    i_lo, i_hi = min(x["ocr_med"] for x in s1_i_3), max(x["ocr_med"] for x in s1_i_3)
+
     # --- Left Panel: Rate-Distortion Pareto Frontier (Size MiB vs Vision OCR % on S1_bookshelf) ---
     lx0, ly0, lx1, ly1 = 100, 76, 1020, 670
     draw.text((lx0, 26), "(a) Rate-Distortion Frontier on S1_bookshelf (Size vs. OCR & ROI PSNR)", fill=(25, 32, 40), font=f_title)
     draw.rectangle([lx0, ly0, lx1, ly1], fill=(249, 250, 252), outline=(185, 192, 202), width=2)
 
-    # Grid: x = 0..50 MiB, y = 0..100% OCR (accommodates 3-seed error bars up to 86.9%)
+    # Grid: x = 0..50 MiB, y = 0..100% OCR (accommodates 3-seed error bars)
     y_max = 100.0
     for xm in (0, 10, 20, 30, 40, 50):
         xx = lx0 + int((lx1 - lx0) * (xm / 50.0))
@@ -318,12 +363,12 @@ def make_fig_rd_and_floaters(v1_root: Path, v2_root: Path, out_path: Path):
 
     # (label, size_mib, ocr_med, ocr_lo, ocr_hi, color, (dx, dy))
     pts = [
-        ("Brush 0.3.0 (6.6M, 0%)", 6.6, 0.0, None, None, (140, 146, 154), (-45, -34)),
-        ("Plain 3DGS+JBA+4K (21.0M, 0%)", 21.0, 0.0, None, None, (110, 125, 145), (-30, -34)),
-        ("V1 Compact SH0 (34.9M, 54.1%, s42)", 34.9, 54.1, None, None, (190, 125, 55), (-405, 12)),
-        ("V1 Uniform 16x16 (39.0M, 57.4% 3-seed)", 39.0, 57.4, 54.1, 59.0, (205, 85, 50), (-195, 56)),
-        ("Ours V2 Compact (26.5M, 72.1% 3-seed)", 26.5, 72.1, 62.3, 77.0, (0, 118, 107), (-350, -60)),
-        ("Ours V2 Iso (43.1M, 78.7% 3-seed)", 43.1, 78.7, 73.8, 86.9, (0, 90, 82), (-360, -82)),
+        (f"Brush 0.3.0 ({s1_brush['size_mib']:.1f}M, {s1_brush['ocr_med']:.0f}%)", s1_brush["size_mib"], s1_brush["ocr_med"], None, None, (140, 146, 154), (-45, -34)),
+        (f"Plain 3DGS+JBA+4K ({s1_plain['size_mib']:.1f}M, {s1_plain['ocr_med']:.0f}%)", s1_plain["size_mib"], s1_plain["ocr_med"], None, None, (110, 125, 145), (-30, -34)),
+        (f"V1 Compact SH0 ({s1_sh0['size_mib']:.1f}M, {s1_sh0['ocr_med']:.1f}%, s42)", s1_sh0["size_mib"], s1_sh0["ocr_med"], None, None, (190, 125, 55), (-405, 12)),
+        (f"V1 Uniform 16x16 ({v1_sz:.1f}M, {v1_ocr:.1f}% 3-seed)", v1_sz, v1_ocr, v1_lo, v1_hi, (205, 85, 50), (-195, 56)),
+        (f"Ours V2 Compact ({c_sz:.1f}M, {c_ocr:.1f}% 3-seed)", c_sz, c_ocr, c_lo, c_hi, (0, 118, 107), (-350, -60)),
+        (f"Ours V2 Iso ({i_sz:.1f}M, {i_ocr:.1f}% 3-seed)", i_sz, i_ocr, i_lo, i_hi, (0, 90, 82), (-360, -82)),
     ]
     # Draw V2 Pareto frontier line + 3-seed min-max error bars
     v2_xy = []
@@ -341,12 +386,14 @@ def make_fig_rd_and_floaters(v1_root: Path, v2_root: Path, out_path: Path):
     for a, b in zip(v2_xy, v2_xy[1:]):
         draw.line([a, b], fill=(0, 118, 107), width=4)
     # Highlight Pareto dominance arrow from 3-seed V1 -> 3-seed V2 Compact
-    x_v1 = lx0 + int((lx1 - lx0) * (39.0 / 50.0))
-    y_v1 = ly1 - int((ly1 - ly0) * (57.4 / y_max))
-    x_c  = lx0 + int((lx1 - lx0) * (26.5 / 50.0))
-    y_c  = ly1 - int((ly1 - ly0) * (72.1 / y_max))
+    x_v1 = lx0 + int((lx1 - lx0) * (v1_sz / 50.0))
+    y_v1 = ly1 - int((ly1 - ly0) * (v1_ocr / y_max))
+    x_c = lx0 + int((lx1 - lx0) * (c_sz / 50.0))
+    y_c = ly1 - int((ly1 - ly0) * (c_ocr / y_max))
+    sz_pct = (c_sz - v1_sz) / v1_sz * 100.0
+    ocr_diff = c_ocr - v1_ocr
     draw.line([x_v1, y_v1, x_c, y_c], fill=(0, 118, 107), width=3)
-    _draw_badge(draw, (x_v1 + x_c) // 2 + 12, (y_v1 + y_c) // 2 - 22, "-32.1% Size, +14.7% OCR", f_ax, bg=(0, 118, 107))
+    _draw_badge(draw, (x_v1 + x_c) // 2 + 12, (y_v1 + y_c) // 2 - 22, f"{sz_pct:.1f}% Size, {ocr_diff:+.1f}% OCR", f_ax, bg=(0, 118, 107))
     for name, sz, ocr, lo, hi, col, (dx, dy) in pts:
         xx = lx0 + int((lx1 - lx0) * (sz / 50.0))
         yy = ly1 - int((ly1 - ly0) * (ocr / y_max))
@@ -354,22 +401,23 @@ def make_fig_rd_and_floaters(v1_root: Path, v2_root: Path, out_path: Path):
         draw.ellipse([xx - r, yy - r, xx + r, yy + r], fill=col, outline=(255, 255, 255), width=2)
         draw.text((xx + dx, yy + dy), name, fill=col, font=f_lbl)
 
-    # --- Right Panel: Free-Space Floater Maps on S3_sideboard (Brush 47.0% vs No-LiDAR 33.2% vs Ours 3.0%) ---
+    # --- Right Panel: Free-Space Floater Maps on S3_sideboard (dynamic from scores.json & true V2 floater1.png) ---
+    s3_brush = _v1_stats(v1_root / "S3_sideboard/brush_hd_42/scores.json")
+    s3_nol = _v1_stats(v1_root / "S3_sideboard/e07_no_lidar_42/scores.json")
+    s3_c42 = _v2_stats(v2_root / "S3_sideboard/v2_best_compact_42/scores.json")
+    s3_c3 = [_v2_stats(v2_root / f"S3_sideboard/v2_best_compact_{s}/scores.json") for s in (42, 43, 44)]
+    s3_c_fl_med = median(x["floater_med"] for x in s3_c3)
+    s3_c_al_med = median(x["al_psnr_med"] for x in s3_c3)
+    s3_c_ew_med = median(x["edge_w_med"] for x in s3_c3)
+
     rx0, ry0 = 1090, 76
     draw.text((rx0, 26), "(b) Geometric Cleanliness & Floater Suppression on S3_sideboard", fill=(25, 32, 40), font=f_title)
-    panels = [
-        ("Brush 0.3.0 (RGB only)", v1_root / "S3_sideboard/brush_hd_42/floater1.png", "Float 47.0% | Z 54.9mm", (195, 55, 45)),
-        ("Ablation: w/o LiDAR Priors", v1_root / "S3_sideboard/e07_no_lidar_42/floater1.png", "Float 33.2% | Z 41.0mm", (195, 110, 40)),
-        ("Ours V2 Compact (25.5 MiB)", v2_root / "S3_sideboard/v2_best_compact_42/roi_aligned1.png", "Float 3.0% | Z 14.8mm", (0, 118, 107)),
-    ]
-    # Use floater1.png from V1 tex16_stills_jba_42 if V2 didn't save floater1.png, OR render RGB + floater side by side
     pw, ph = 520, 285
-    # 2x2 grid on right panel: top-left Brush floater, top-right No-LiDAR floater, bottom-left Ours floater, bottom-right Ours rendered RGB
     grid_items = [
-        ("Brush 0.3.0 Floater Map", v1_root / "S3_sideboard/brush_hd_42/floater1.png", "Float 47.0% | Z 54.9mm", (195, 55, 45)),
-        ("w/o LiDAR Priors Floater Map", v1_root / "S3_sideboard/e07_no_lidar_42/floater1.png", "Float 33.2% | Z 41.0mm", (195, 110, 40)),
-        ("LiDAR Free-Space Floater Map", v1_root / "S3_sideboard/tex16_stills_jba_42/floater1.png", "Float 3.19% V2 med (-15x vs Brush)", (0, 118, 107)),
-        ("Ours V2 Compact Rendered ROI (25.5M)", v2_root / "S3_sideboard/v2_best_compact_42/roi_aligned1.png", "AlPSNR 20.35dB | EdgeW 6.20px", (0, 118, 107)),
+        ("Brush 0.3.0 Floater Map (s42, f1)", v1_root / "S3_sideboard/brush_hd_42/floater1.png", f"f1 {s3_brush['floater_v1']:.2f}% | med {s3_brush['floater_med']:.2f}% | Z {s3_brush['z_med']:.1f}mm", (195, 55, 45)),
+        ("w/o LiDAR Priors Floater Map (s42, f1)", v1_root / "S3_sideboard/e07_no_lidar_42/floater1.png", f"f1 {s3_nol['floater_v1']:.2f}% | med {s3_nol['floater_med']:.2f}% | Z {s3_nol['z_med']:.1f}mm", (195, 110, 40)),
+        ("V2 Compact Floater Map (s42, f1)", v2_root / "S3_sideboard/v2_best_compact_42/floater1.png", f"f1 {s3_c42['floater_v1']:.2f}% | 3-seed med {s3_c_fl_med:.2f}%", (0, 118, 107)),
+        (f"V2 Compact Rendered ROI ({s3_c42['size_mib']:.1f}M, s42)", v2_root / "S3_sideboard/v2_best_compact_42/roi_aligned1.png", f"AlPSNR {s3_c_al_med:.2f}dB | EdgeW {s3_c_ew_med:.2f}px (3s)", (0, 118, 107)),
     ]
     for idx, (title, pth, badge, col) in enumerate(grid_items):
         gx = rx0 + (idx % 2) * (pw + 22)

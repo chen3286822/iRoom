@@ -1,4 +1,4 @@
-"""Build a single authoritative experiment manifest and verified LaTeX tables for docs/paper/main.tex.
+"""Build a single authoritative experiment manifest and verified LaTeX tables for docs/paper/main_v1.tex.
 
 Every single number in Table 2 (Cross-Scene), Table 3 (Incremental Ablation), Table 4 (2x2 Factorial),
 and all figures is derived from the exact same `scores.json` provenance files, with strict assertions

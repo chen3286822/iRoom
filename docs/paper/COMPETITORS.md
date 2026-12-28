@@ -1,0 +1,126 @@
+# 外部竞品评测清单与 Windows RTX 3070 Ti（8 GiB）复现指南
+
+> **核心原则**：不要一开始就铺开跑 6–8 个仓库、3–10 个场景。采用 **“照镜子”快速证伪策略**：先只用 **3 个 Tier-1 竞品** 跑 **`S1_bookshelf` 单场景**，亲眼核查两个决定生死的问题后，再决定是否扩展到 Tier-2 或新采 6–10 个独立文字场景。
+
+---
+
+## 1. Stage-1 快速证伪目标（只跑 `S1_bookshelf`）
+
+用原作者官方代码在同一份 `S1_bookshelf` 零泄漏输入上跑完 Tier-1 竞品，与 GT 原图及我们的修正版 **`E_v2_compact_fix`（26.5 MiB）** / **`F_v2_highcap_fix`（43.1 MiB）** 同机位并排对比，直接回答：
+
+1. **朦胧感是不是行业共性？** 2025–2026 的顶会纹理高斯 / 文字增强 SOTA 在手持混合 RGB-D + 4K 书脊上，渲染出的 `1920×1440` 留出视角是**接近照片级清透**，还是同样存在半透明重叠朦胧感（FFT 中高频/高频能量损失、`p5/p95` 对比度压缩）？
+2. **同等字节预算下谁更强？** 在相同零泄漏输入、相近磁盘体积（`~26.5 MiB` 与 `~40 MiB`）下，竞品能否在 `S1_bookshelf` 的 `shSSIM`、`roiPSNR`、`OCR%`、`CER vs GT`、`EdgeW` 上直接击败我们，还是在混合焦距 / 稀疏 4K / 8 GiB 显存下明显退化或 OOM？
+
+---
+
+## 2. 竞品分层清单（已按 2025–2026 文献与开源状态核查）
+
+### Tier 1（P0 · 必跑，Stage-1 优先在 `S1_bookshelf` 上跑通）
+
+|#|方法与发表|官方仓库|技术栈与部署方式|为什么必须测|RTX 3070 Ti (8 GiB) 显存与踩坑提示|
+|---|---|---|---|---|---|
+|1|**Textured Gaussians**<br>Chao et al., **CVPR 2025**|https://github.com/bchao1/textured-gaussians|PyTorch + `gsplat==1.4.0` + 2DGS + 3DGS-MCMC（WSL2 Ubuntu 22.04, Python 3.12, CUDA 12.x）|**性价比最高：装一次同时拿到 3 个官方基线**（标准 `3DGS`、标准 `2DGS`、均匀 RGBA `Textured Gaussians`），且可用 MCMC 直接控制面片总数以对齐磁盘字节数|8 GiB 上最容易跑通；先用 Track A 裁图，按目标体积控制 MCMC `cap_max`（如 ~40–50K 或等效字节数）|
+|2|**A²TG** (*Adaptive Anisotropic Textured Gaussians*)<br>**ICLR 2026**|https://github.com/Rickyeeeeee/A2TG|Python 3.12 + CUDA 12.x (`conda env create -f environment.yml && python -m pip install --no-build-isolation -e .`)|**当前最直接的顶会自适应纹理高斯竞品**（梯度引导自适应纹理分辨率与宽高比），直接检验 `AdaptiveRD + MAP-GN*` 相对最新 SOTA 是否存在真实优势|单独建 Conda 环境（切勿与 `gsplat` 混装）；先用 Track A 跑默认配置与字节对齐配置，记录实际峰值显存与耗时|
+|3|**STRinGS** (*Selective Text Refinement in Gaussian Splatting*)<br>Raundhal et al., **WACV 2026** (`arXiv:2512.07230`)|https://github.com/STRinGS-official/STRinGS|3DGS CUDA 子模块（`conda env create --file environment.yml && pip install submodules/*`）+ **Hi-SAM** 2D 文字掩膜预处理|**唯一直接以 3DGS 文字清晰度与 OCR/CER 为核心目标的顶会竞品**，直接检验“文字区选择性普通高斯增密”能否在同等字节预算下打赢“逐面片纹理”，以及它是否有朦胧感|**重大显存坑**：Hi-SAM 对 4K 原图推理峰值可能达 **10–16 GiB**；请先离线用 CPU 或缩至 `1920px` 生成文字掩膜（`bash text_segmentation.sh <dataset_path> <dilation_factor>`，作者推荐 dilation 约图宽 20%），释放后再单独启动 3DGS 训练即可稳住 8 GiB|
+
+### Tier 2（P1 · 仅当 Stage-1 确认存在真实研究缺口后再跑）
+
+|#|方法与发表|官方仓库|技术栈与部署方式|定位与价值|RTX 3070 Ti (8 GiB) 提示|
+|---|---|---|---|---|---|
+|4|**Content-Aware Texturing** (`gs-texturing`)<br>Papantonakis et al., **EGSR 2025**|https://github.com/graphdeco-inria/gs-texturing|`git clone --recursive`、Python 3.12、`python install.py`|与自适应纹理分配高度相关（受图像采样频率约束的尺度无关逐图元纹理）|INRIA 默认配置面向 **24 GiB VRAM**；8 GiB 上需在 Track A 上限制图像分辨率或面片上限，若仍 OOM 如实记录为显存限制或改用云端 24G 单卡补测|
+|5|**BBSplat** (*BillBoard Splatting*)<br>Svitov et al., **ICCV 2025**|https://github.com/david-svitov/BBSplat|提供 Docker（`BBSplat/docker/build.sh` + `run.sh` + `bbsplat_install.sh`，含 `diff-bbsplat-rasterization` 与 `simple-knn`）|极强存储压缩能力的可学习 RGB + Alpha 纹理图元（宣称最高 ~17× 压缩），**重点检验逐图元 Alpha 贴图能否消除半透明重叠朦胧感**|优先使用作者提供的 Docker 环境（WSL2 Docker + NVIDIA Container Toolkit）避免编译冲突|
+|6|**纯几何基线（终稿制表按需）**<br>`2DGS` (**SIGGRAPH 2024**) / `DN-Splatter` (**WACV 2025**)|https://github.com/hbb1/2d-gaussian-splatting<br>https://github.com/maturk/dn-splatter|标准 2DGS / DN-Splatter CUDA 扩展|仅当需要独立官方 `2DGS` 深度/网格对照或 LiDAR 先验官方对照时补跑|`2DGS` 已包含在 #1 `Textured Gaussians` 的 `gsplat` 管线中，通常无需重复安装|
+
+### 明确排除的候选（不要浪费时间跑，仅在 Related Work 引用）
+
+|方法|仓库 / 发表|排除原因|
+|---|---|---|
+|**TextureSplat**|`maeyounes/TextureSplat` (**3DV 2026**)|主打高反光 / PBR 逆渲染（metallic / roughness / tangent normal 贴图），非商用研究许可，研究目标与室内文字可读性不重合|
+|**LiteTex-GS**|`insightlab-CG-3DV/LiteTex-GS` (**Pacific Graphics 2026**)|仓库缺少明确开源许可证，且核心思路与 `Textured Gaussians` / `gs-texturing` 高度重叠|
+|**3DGS-LM**|`lukashoel/3DGS-LM` (**ICCV 2025**)|无纹理普通 3DGS 的 Levenberg–Marquardt 优化器（JVP 显存开销高），作为二阶优化先例引用即可|
+|**Texture-GS**|`slothfulxtx/Texture-GS`|面向物体级 UV-MLP 外观编辑/换贴图，不适合多物体室内密集文字重建|
+|**Gaussian Splatting on the Move** / **BAD-Gaussians** / **MoBGS**|SpectacularAI (ECCV) / ECCV 2024 / AAAI 2026|针对剧烈运动模糊/卷帘快门视频去模糊；我们的 4K 静帧为停稳触发采集，属于不同输入假设|
+|**Hybrid Mesh-Gaussian** / **3D Gaussian Flats**|IJCAI 2025 / NeurIPS 2025|若后续决定转向“平面图块/网格 + 高斯混合”新路线时再拉取对照，当前文字对比阶段无需先跑|
+
+---
+
+## 3. Windows RTX 3070 Ti（8 GiB）运行环境建议
+
+1. **强烈建议使用 WSL2（Ubuntu 22.04）+ NVIDIA CUDA 12.x + Conda**：
+   - 以上 5 个仓库绝大多数只在 Linux 上测试编译（包含自定义 C++/CUDA 子模块与 Bash 脚本）。原生 Windows MSVC 编译极易卡在头文件、Ninja 或 PyTorch/CUDA ABI 不匹配上。
+   - 确认 WSL2 内 `nvidia-smi` 和 `python -c "import torch; print(torch.cuda.is_available())"` 均正常。
+2. **一仓一环境，严禁混装**：每个仓库独立 `conda env`，防止 `gsplat`、`diff-gaussian-rasterization`、`simple-knn` 版本冲突。
+3. **隐私保护**：所有导出的 `.iroomscan` 解包、COLMAP 数据集、训练权重和渲染结果**仅留在本地私有目录**，禁止提交 Git 或上传第三方云端。
+
+---
+
+## 4. 严格公平对比协议（Apples-to-Apples）
+
+### 4.1 统一零泄漏输入（双轨道）
+
+> 说明：避免旧 `ds_jba_stills_1920` 4K 裁图因非中心主点（`cx=1068, cy=-294`）破坏 INRIA 中心视锥 CUDA 光栅化器，Windows 基准包由 [export_colmap_win_bench.py](../../tools/experiments/export_colmap_win_bench.py) 直接导出中心主点多相机标准 COLMAP 格式，每个场景 zip 包含三部分：
+
+- **轨道 A（`colmap_vram8g/` · 8 GiB VRAM 友好主力对照）**：
+  - `1920×1440` 训练 RGB-D + 半分辨率**中心主点** `2016×1512` 4K 静帧 + 仅训练帧融合 `points3D.bin` / `points3D.ply` + 精确 BA 位姿（`sparse/0/`）。
+  - **严格排除** 3 张留出评测帧、前后保护帧与 `<3 cm && <3°` 近重复帧（零泄漏已通过 `pycolmap` 回读校验）。
+- **轨道 B（`colmap_full4k/` · 原生混合分辨率压力测试）**：
+  - `1920×1440` 训练 RGB-D + 未裁剪原生 `4032×3024` 4K 静帧（中心主点多相机 `cameras.bin`），用于测试竞品在异构焦距/原生分辨率下能否正常收敛或是否 OOM。如出现 OOM 或崩溃，**不擅自魔改竞品逻辑**，如实记录现象即可。
+- **留出评测包（`eval_heldout/`）**：
+  - 每场景严格隔离的 3 个留出评测视角：原始 ARKit 与共享冻结对齐位姿（`eval_poses.json`）、GT 原图/ROI/深度、`split.json`、`spec.json` 与 Step 1 基线对照指标，供 Windows 渲染 `1920×1440` PNG 后回传 Mac 同口径打分。
+
+#### 4.1.1 Windows 数据包下载与校验
+
+已上传并逐字节核验至私有 GitHub Release：
+<https://github.com/chen3286822/iRoom-data/releases/tag/v2-paper-win-bench-20261228>（仓库 `chen3286822/iRoom-data`）
+
+|资产文件名|大小|SHA-256 前缀|用途|
+|---|---:|---|---|
+|`S1_bookshelf_colmap_win.zip`|237.20 MiB|`060ba31e`|`S1_bookshelf`（56 RGB-D + 28 4K，`30,707` 点）|
+|`S2_tea_table_colmap_win.zip`|235.01 MiB|`a30b5571`|`S2_tea_table`（56 RGB-D + 27 4K，`25,778` 点）|
+|`S3_sideboard_colmap_win.zip`|186.87 MiB|`3820f618`|`S3_sideboard`（44 RGB-D + 23 4K，`21,389` 点）|
+|`S1_bookshelf.iroomscan`|327.59 MiB|`5eb0f8e0`|`S1` 原始 `IRSCAN v2` 归档（留存/重导出用）|
+|`S2_tea_table.iroomscan`|292.98 MiB|`a216f689`|`S2` 原始 `IRSCAN v2` 归档（留存/重导出用）|
+|`S3_sideboard.iroomscan`|255.78 MiB|`16ab7dd3`|`S3` 原始 `IRSCAN v2` 归档（留存/重导出用）|
+|`paper_scans_specs.zip`|1,951 B|`adbe9a25`|三场景 `spec.json` 汇总|
+|`SHA256SUMS.txt`|637 B|—|上述 7 个二进制资产完整 SHA-256 校验清单|
+|`release_manifest.json`|1,460 B|—|Release 元数据、字节数与完整 SHA-256|
+
+WSL2 校验与解压提示（**务必放在 Git 仓库目录之外的本地私有目录**）：
+
+```bash
+mkdir -p ~/iroom_win_bench && cd ~/iroom_win_bench
+# 使用 gh release download（需登录有权访问私有仓库 chen3286822/iRoom-data 的账号）或浏览器下载上述文件到本目录
+sha256sum -c SHA256SUMS.txt
+unzip S1_bookshelf_colmap_win.zip -d S1_bookshelf
+```
+
+### 4.2 双预算档位与必记元数据
+
+每个支持容量控制的竞品尽量记录两个工作点：
+1. **默认配置**（原作者论文推荐参数）；
+2. **等存储字节配置**：分别对齐我们的 **`~26.5 MiB`（Compact）** 与 **`~40–43 MiB`（High-Cap）**（以实际落盘模型文件 MiB 为准，并写明格式/量化方式）。
+
+同时统一记录：
+- 实际磁盘模型体积（MiB，注明是否压缩/量化）；
+- 训练峰值显存（`nvidia-smi` / `torch.cuda.max_memory_allocated()`, MiB）；
+- 墙钟训练总时长（秒）及步数；
+- 若出现 OOM、失败或无法支持混合焦距，保留日志并如实标注。
+
+### 4.3 统一回读评测（回传 Mac 同口径打分）
+
+- 使用每个竞品在 **3 个完全相同的留出评测机位**（`paper_v2_step1_diag/S1_bookshelf/shared_eval_poses.json` 中的共享冻结对齐位姿，以及原始 ARKit 位姿）渲染 `1920×1440` PNG；
+- 将这 3 张 PNG（无需回传大模型）拷回 Mac，用本仓库**同一套评测脚本**计算：
+  - `sh_full_psnr` / `sh_full_ssim` / `sh_roi_psnr` / `sh_roi_ssim`
+  - Apple Vision OCR：`sh_ocr_sub`（子串参考）+ **`sh_cer_vs_gt_photo`**（相对 GT 原图 OCR 的全串编辑距离）
+  - 10%–90% 边宽 `sh_edge_w` 与 Sobel 锐度 `sh_sharp`
+  - **朦胧感量化指标**：ROI 的 `p5/p95` 强度动态范围、对比度比值（Pred std / GT std），以及 FFT 中高频（0.15–0.35）/ 高频（0.35–0.70）能量比（Pred / GT）。
+
+---
+
+## 5. Stage-1 决策矩阵（跑完 Tier-1 三个竞品后怎么选路）
+
+|Stage-1 实测观察（`S1_bookshelf`）|结论判断|下一步行动|
+|---|---|---|
+|竞品**清晰无朦胧**，且同等字节下 OCR / SSIM 全面压过我们|说明当前朦胧感和文字瓶颈主要是我们的工程/几何表征差距，**不是未解决的学术空白**|停止硬凑新论文，吸收成熟思路强化 **iRoom 产品线**（保留已验证的 `--tex-freeze-opac` + `MAP-GN*` 收益）|
+|竞品**同样存在明显朦胧感**，或在新异构混合分辨率下显存/精度/OCR **集体崩盘**|说明你真的抓到了 **2025–2026 顶会 SOTA 都未解决的真实物理痛点**|值得继续投入！围绕**竞品共同失效的精确截面**开展单点改进（或立项 **真实手机异步 4K + RGB-D 文字/计量基准 + SOTA 失效剖析** 论文），并启动 Tier-2 与 6–10 个新场景补采|
+|我们仅在**小字节（`26.5 MiB`）**或**瘦身版 `MAP-GN* + AdaptiveRD`** 上显著优于竞品，而高容量持平|存在真实的 **存储预算–文字可读性–跨平台实时** 细分优势|收缩论文为 *Improving Text Legibility in Mixed-Resolution RGB-D Reconstruction under a Storage Budget*，去掉所有过强理论包装，补采 6–10 个独立场景并瞄准 **WACV / 3DV / CGF**|

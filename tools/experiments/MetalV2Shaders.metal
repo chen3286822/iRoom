@@ -29,7 +29,7 @@ struct CameraUniforms {
     uint texRes;         // 0 = disabled, e.g. 8 = 8x8 per-splat RGB residual texture
     float texWeight;     // ramp 0..1 for texture residual contribution
     float tightLambda;   // per-splat depth concentration loss: sum w_i |z_i - z_gt|
-    float padTight;
+    uint useCharbonnier; // 1 = smooth Charbonnier RGB loss, 0 = exact L1 (decoupled from GN)
     uint psfFilter;      // Pillar 1: 0 = V1 bilinear, 1 = projective EWA PSF filtering
     float psfSigmaPx;    // sensor PSF std in pixels (default sqrt(0.30) ~= 0.54772256)
     float psfRecVar;     // texel reconstruction kernel variance (default 1/6 ~= 0.16666667)
@@ -666,7 +666,7 @@ kernel void computePixelLosses(
     float3 diff = predRgb - gtRgb;
     float rgbL1;
     float3 dRgb;
-    if (u.photoBias.w > 0.5f) {
+    if (u.useCharbonnier != 0u) {
         float eps = max(1e-4f, u.gnCharbEps);
         float eps2 = eps * eps;
         float sx = sqrt(diff.x * diff.x + eps2);
@@ -1680,7 +1680,7 @@ struct TexGnParams {
     uint numSplats;
     uint totalTexels;
     uint adaptiveTex;
-    uint pad0;
+    float beta1;         // optional sparse first-order gradient momentum in [0, 1) (0 = legacy)
 };
 
 kernel void texGnStep(
@@ -1691,6 +1691,7 @@ kernel void texGnStep(
     constant TexGnParams& p          [[buffer(4)]],
     const device TexMeta* texMeta    [[buffer(5)]],
     const device uint* texelOwner    [[buffer(6)]],
+    device float* mBuf               [[buffer(7)]],
     uint hIdx [[thread_position_in_grid]]
 ) {
     uint totalTexels = (p.adaptiveTex != 0) ? p.totalTexels : (p.numSplats * p.texRes * p.texRes);
@@ -1728,7 +1729,14 @@ kernel void texGnStep(
         float gRaw = grad[idx];
         if (!isfinite(gRaw)) continue;
         float val = tex[idx];
-        float gTot = gRaw * p.scaleHW3 + p.l2Lambda * val;
+        float gUnnorm = gRaw * p.scaleHW3;
+        float gUsed = gUnnorm;
+        if (p.beta1 > 0.0f) {
+            float mNew = p.beta1 * mBuf[idx] + (1.0f - p.beta1) * gUnnorm;
+            mBuf[idx] = mNew;
+            gUsed = mNew;
+        }
+        float gTot = gUsed + p.l2Lambda * val;
         if (p.tvLambda > 0.0f) {
             float lap = 0.0f;
             if (tx > 0)      lap += val - tex[base + (ty * T + (tx - 1)) * 3 + ch];

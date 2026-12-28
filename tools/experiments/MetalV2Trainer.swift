@@ -32,7 +32,7 @@ struct CameraUniforms {
     var texRes: UInt32
     var texWeight: Float
     var tightLambda: Float
-    var padTight: Float
+    var useCharbonnier: UInt32
     var psfFilter: UInt32
     var psfSigmaPx: Float
     var psfRecVar: Float
@@ -84,7 +84,7 @@ struct TexGnParams {
     var numSplats: UInt32
     var totalTexels: UInt32
     var adaptiveTex: UInt32
-    var pad0: UInt32
+    var beta1: Float
 }
 
 // Exact SE(3) exponential map: exp([omega, trans]_x) using Rodrigues + left Jacobian V(omega)
@@ -348,6 +348,8 @@ struct TrainConfig {
     var texL2: Float = 1e-7
     var texTv: Float = 3e-7
     var texFreezeGeom: Bool = false
+    var texFreezeOpac: Bool = false
+    var rgbCharb: Int = -1              // -1 = legacy (match gnTex), 0 = L1, 1 = Charbonnier
     var depthDecayStart: Int = 0
     var exportEvery: Int = 0
     var depthLambda: Float = 0.0
@@ -400,6 +402,7 @@ struct TrainConfig {
     var gnMaxStep: Float = 0.18
     var gnL2: Float = 0.010
     var gnTv: Float = 0.015
+    var gnBeta1: Float = 0.0
     var gnCharbEps: Float = 0.03
     var opacBinLambda: Float = 0.0      // Stage-1 binary opacity concentration (e.g. 0.015)
     // Pillar 3: Nyquist-matched Rate-Distortion adaptive multi-resolution textures {0, 4, 8, 16, 32}
@@ -999,7 +1002,9 @@ final class MetalTrainer {
             run(scaleBuf, gScaleBuf, mScaleBuf, vScaleBuf, numSplats * 3, cfg.lrScale)
             run(rotBuf,   gRotBuf,   mRotBuf,   vRotBuf,   numSplats * 4, cfg.lrRot)
         }
-        run(opacBuf,  gOpacBuf,  mOpacBuf,  vOpacBuf,  numSplats,     freezeGeom ? cfg.lrOpac * 0.25 : cfg.lrOpac)
+        if !(freezeGeom && cfg.texFreezeOpac) {
+            run(opacBuf,  gOpacBuf,  mOpacBuf,  vOpacBuf,  numSplats,     freezeGeom ? cfg.lrOpac * 0.25 : cfg.lrOpac)
+        }
         let activeTexels = adaptiveTexActive ? totalAdaptiveTexels : (numSplats * texRes * texRes)
         if activeTexels > 0 && step >= cfg.texStart {
             texStepCount += 1
@@ -1013,7 +1018,7 @@ final class MetalTrainer {
                     maxStep: cfg.gnMaxStep, l2Lambda: cfg.gnL2, tvLambda: cfg.gnTv,
                     scaleHW3: Float(3 * max(1, viewPixels)),
                     texRes: UInt32(texRes), numSplats: UInt32(numSplats),
-                    totalTexels: UInt32(activeTexels), adaptiveTex: adaptiveTexActive ? 1 : 0, pad0: 0
+                    totalTexels: UInt32(activeTexels), adaptiveTex: adaptiveTexActive ? 1 : 0, beta1: cfg.gnBeta1
                 )
                 enc.setComputePipelineState(pTexGn)
                 enc.setBuffer(texBuf, offset: 0, index: 0)
@@ -1023,6 +1028,7 @@ final class MetalTrainer {
                 enc.setBytes(&gp, length: MemoryLayout<TexGnParams>.stride, index: 4)
                 enc.setBuffer(texMetaBuf, offset: 0, index: 5)
                 enc.setBuffer(texelOwnerBuf, offset: 0, index: 6)
+                enc.setBuffer(mTexBuf, offset: 0, index: 7)
                 enc.dispatchThreads(MTLSize(width: activeTexels, height: 1, depth: 1), threadsPerThreadgroup: tg)
             } else {
                 let lrTexCur = cfg.lrTex * exp(log(0.35 as Float) * texFrac)
@@ -1369,7 +1375,7 @@ final class MetalTrainer {
                 ssimWeight: 0, scaleFlatLambda: 0, scaleMaxLambda: 0, scaleMaxThresh: 0.1,
                 useEdgeWeight: 0, normalEdgeMin: 0,
                 texRes: evalWithTex ? (adaptiveTexActive ? 0 : UInt32(cfg.texRes)) : 16,
-                texWeight: evalWithTex ? 1.0 : 0.0, tightLambda: 0, padTight: 0,
+                texWeight: evalWithTex ? 1.0 : 0.0, tightLambda: 0, useCharbonnier: 0,
                 psfFilter: evalWithTex ? cfg.psfFilter : 0, psfSigmaPx: cfg.psfSigmaPx, psfRecVar: cfg.psfRecVar, psfThresh: cfg.psfThresh,
                 photoGain: SIMD4<Float>(1, 1, 1, 0), photoBias: SIMD4<Float>(0, 0, 0, 0),
                 poseOptActive: 0, gnCharbEps: cfg.gnCharbEps,
@@ -1902,7 +1908,7 @@ func runGradCheck(shaderPath: String) throws {
         numSplats: UInt32(n), shDegree: 3,
         depthLambda: 0.4, freeLambda: 0.5, normalLambda: 0.3, surfNormalLambda: 0.2,
         ssimWeight: 0.25, scaleFlatLambda: 0.05, scaleMaxLambda: 0.1, scaleMaxThresh: 0.30, useEdgeWeight: 1, normalEdgeMin: 0.0,
-        texRes: 0, texWeight: 0.0, tightLambda: 0.4, padTight: 0.0,
+        texRes: 0, texWeight: 0.0, tightLambda: 0.4, useCharbonnier: 0,
         psfFilter: 0, psfSigmaPx: 0.54772256, psfRecVar: 0.16666667, psfThresh: 0.50,
         photoGain: SIMD4<Float>(1, 1, 1, 0), photoBias: SIMD4<Float>(0, 0, 0, 0),
         poseOptActive: 0, gnCharbEps: 0.03, adaptiveTex: 0, opacBinLambda: 0.05
@@ -2086,6 +2092,7 @@ func runGradCheck(shaderPath: String) throws {
     let bInit = SIMD3<Float>(0.03, -0.02, 0.015)
     uP2.photoGain = SIMD4<Float>(exp(aInit.x), exp(aInit.y), exp(aInit.z), 1.0)
     uP2.photoBias = SIMD4<Float>(bInit.x, bInit.y, bInit.z, 1.0) // w=1 enables Charbonnier + GN Hessian
+    uP2.useCharbonnier = 1
     uP2.gnCharbEps = 0.03
     _ = p2Trainer.forwardAndBackward(view: view, uniforms: uP2, runBackward: true)
     let vgP = p2Trainer.viewGradBuf.contents().assumingMemoryBound(to: Float.self)
@@ -2323,7 +2330,7 @@ func runParityDump(shaderPath: String, outPath: String) throws {
         depthLambda: 0.4, freeLambda: 0.5, normalLambda: 0.3, surfNormalLambda: 0.2,
         ssimWeight: 0.25, scaleFlatLambda: 0.05, scaleMaxLambda: 0.1, scaleMaxThresh: 0.30,
         useEdgeWeight: 1, normalEdgeMin: 0.0,
-        texRes: UInt32(texRes), texWeight: 1.0, tightLambda: 0.4, padTight: 0.0,
+        texRes: UInt32(texRes), texWeight: 1.0, tightLambda: 0.4, useCharbonnier: 0,
         psfFilter: 0, psfSigmaPx: 0.54772256, psfRecVar: 0.16666667, psfThresh: 0.50,
         photoGain: SIMD4<Float>(1, 1, 1, 0), photoBias: SIMD4<Float>(0, 0, 0, 0),
         poseOptActive: 0, gnCharbEps: 0.03, adaptiveTex: 0, opacBinLambda: 0.05
@@ -2575,6 +2582,10 @@ func runTrain(_ cfg: TrainConfig) throws {
     var diagStillStep: [Double] = [], diagRgbdStep: [Double] = []
     var diagStillObs: [Double] = [], diagRgbdObs: [Double] = []
     var diagTexBefore: [Float] = []
+    var pairStillH: [Double] = [], pairRgbdH: [Double] = []
+    var pairStillG: [Double] = [], pairRgbdG: [Double] = []
+    var pairStillS: [Double] = [], pairRgbdS: [Double] = []
+    var pairStillC: [UInt32] = [], pairRgbdC: [UInt32] = []
 
     for step in 1...cfg.steps {
         let vIdx = nextViewIdx(step: step)
@@ -2614,6 +2625,7 @@ func runTrain(_ cfg: TrainConfig) throws {
         let poseNow: UInt32 = (cfg.poseOpt != 0 && inStage2 && step >= cfg.texStart + cfg.poseStartOffset) ? 1 : 0
         let photoNow: Bool = (cfg.photoAffine != 0 && inStage2)
         let gnNow: Bool = (cfg.gnTex != 0 && inStage2)
+        let charbNow: UInt32 = (inStage2 && cfg.rgbCharb >= 0) ? UInt32(cfg.rgbCharb != 0 ? 1 : 0) : (gnNow ? 1 : 0)
 
         let cap = captures[capId]
         let activeViewMat = (cfg.poseOpt != 0) ? cap.curView : view.viewMat
@@ -2670,7 +2682,7 @@ func runTrain(_ cfg: TrainConfig) throws {
             texRes: trainer.adaptiveTexActive ? 0 : UInt32(cfg.texRes),
             texWeight: texActive,
             tightLambda: isStill ? 0.0 : cfg.tightLambda * depthRamp,
-            padTight: 0.0,
+            useCharbonnier: charbNow,
             psfFilter: cfg.psfFilter,
             psfSigmaPx: cfg.psfSigmaPx,
             psfRecVar: cfg.psfRecVar,
@@ -2697,6 +2709,16 @@ func runTrain(_ cfg: TrainConfig) throws {
         }
         trainer.stepAdam(step: step, cfg: cfg, viewPixels: activeW * activeH)
         if sampleDiag && activeTexelsNow > 0 {
+            if pairStillC.count != activeTexelsNow {
+                pairStillH = [Double](repeating: 0, count: activeTexelsNow)
+                pairRgbdH = [Double](repeating: 0, count: activeTexelsNow)
+                pairStillG = [Double](repeating: 0, count: activeTexelsNow)
+                pairRgbdG = [Double](repeating: 0, count: activeTexelsNow)
+                pairStillS = [Double](repeating: 0, count: activeTexelsNow)
+                pairRgbdS = [Double](repeating: 0, count: activeTexelsNow)
+                pairStillC = [UInt32](repeating: 0, count: activeTexelsNow)
+                pairRgbdC = [UInt32](repeating: 0, count: activeTexelsNow)
+            }
             let gPtr = trainer.gTexBuf.contents().assumingMemoryBound(to: Float.self)
             let hPtr = trainer.hTexCurBuf.contents().assumingMemoryBound(to: Float.self)
             let tPtr = trainer.texBuf.contents().assumingMemoryBound(to: Float.self)
@@ -2713,12 +2735,26 @@ func runTrain(_ cfg: TrainConfig) throws {
                 let gMag = sqrt(gx*gx + gy*gy + gz*gz)
                 let observed = gnNow ? (hVal > 0.0) : (gMag > 0.0)
                 if !observed { continue }
-                gNorms.append(scaleHW3 * gMag)
-                if gnNow { hVals.append(scaleHW3 * hVal) }
+                let gUnnorm = scaleHW3 * gMag
+                let hUnnorm = scaleHW3 * hVal
+                gNorms.append(gUnnorm)
+                if gnNow { hVals.append(hUnnorm) }
                 let dx = Double(tPtr[3*q] - diagTexBefore[3*q])
                 let dy = Double(tPtr[3*q+1] - diagTexBefore[3*q+1])
                 let dz = Double(tPtr[3*q+2] - diagTexBefore[3*q+2])
-                dNorms.append(sqrt(dx*dx + dy*dy + dz*dz))
+                let sMag = sqrt(dx*dx + dy*dy + dz*dz)
+                dNorms.append(sMag)
+                if isStill {
+                    pairStillG[q] += gUnnorm
+                    pairStillH[q] += hUnnorm
+                    pairStillS[q] += sMag
+                    pairStillC[q] &+= 1
+                } else {
+                    pairRgbdG[q] += gUnnorm
+                    pairRgbdH[q] += hUnnorm
+                    pairRgbdS[q] += sMag
+                    pairRgbdC[q] &+= 1
+                }
             }
             if !gNorms.isEmpty {
                 gNorms.sort(); dNorms.sort()
@@ -2836,9 +2872,27 @@ func runTrain(_ cfg: TrainConfig) throws {
         let sGrad = medOf(diagStillGrad), rGrad = medOf(diagRgbdGrad)
         let sHess = medOf(diagStillHess), rHess = medOf(diagRgbdHess)
         let sStep = medOf(diagStillStep), rStep = medOf(diagRgbdStep)
+        var pGradRatios: [Double] = []
+        var pHessRatios: [Double] = []
+        var pStepRatios: [Double] = []
+        let pn = min(pairStillC.count, pairRgbdC.count)
+        for q in 0..<pn {
+            let sc = Double(pairStillC[q])
+            let rc = Double(pairRgbdC[q])
+            if sc > 0 && rc > 0 {
+                let sg = pairStillG[q] / sc, rg = pairRgbdG[q] / rc
+                if rg > 0 { pGradRatios.append(sg / rg) }
+                let sh = pairStillH[q] / sc, rh = pairRgbdH[q] / rc
+                if rh > 0 && sh > 0 { pHessRatios.append(sh / rh) }
+                let ss = pairStillS[q] / sc, rs = pairRgbdS[q] / rc
+                if rs > 0 { pStepRatios.append(ss / rs) }
+            }
+        }
         var diagPayload: [String: Any] = [
             "psf_filter": cfg.psfFilter,
             "gn_tex": cfg.gnTex,
+            "gn_beta1": cfg.gnBeta1,
+            "rgb_charb": cfg.rgbCharb,
             "adaptive_rd": cfg.adaptiveRd,
             "still_samples": diagStillGrad.count,
             "rgbd_samples": diagRgbdGrad.count,
@@ -2852,7 +2906,12 @@ func runTrain(_ cfg: TrainConfig) throws {
             "rgbd_step_med": rStep,
             "step_ratio_4k_over_rgbd": rStep > 0 ? (sStep / rStep) : 0.0,
             "still_obs_texels_med": medOf(diagStillObs),
-            "rgbd_obs_texels_med": medOf(diagRgbdObs)
+            "rgbd_obs_texels_med": medOf(diagRgbdObs),
+            "paired_texel_count": pGradRatios.count,
+            "paired_hess_texel_count": pHessRatios.count,
+            "paired_grad_ratio_med": medOf(pGradRatios),
+            "paired_hess_ratio_med": medOf(pHessRatios),
+            "paired_step_ratio_med": medOf(pStepRatios)
         ]
         if trainer.adaptiveTexActive && !trainer.preRdEnergies.isEmpty && trainer.preRdEnergies.count == trainer.numSplats {
             let curViewMats: [simd_float4x4] = views.indices.map { idx in
@@ -2975,6 +3034,8 @@ while i < args.count {
     case "--tex-start": cfg.texStart = Int(args[i+1])!; i += 2
     case "--lr-tex": cfg.lrTex = Float(args[i+1])!; i += 2
     case "--tex-freeze-geom": cfg.texFreezeGeom = true; i += 1
+    case "--tex-freeze-opac": cfg.texFreezeOpac = true; i += 1
+    case "--rgb-charb": cfg.rgbCharb = Int(args[i+1])!; i += 2
     case "--depth-decay-start": cfg.depthDecayStart = Int(args[i+1])!; i += 2
     case "--init-scale": cfg.initScale = Float(args[i+1])!; i += 2
     case "--surfel-init": cfg.surfelInit = true; i += 1
@@ -2996,6 +3057,7 @@ while i < args.count {
     case "--gn-max-step": cfg.gnMaxStep = Float(args[i+1])!; i += 2
     case "--gn-l2": cfg.gnL2 = Float(args[i+1])!; i += 2
     case "--gn-tv": cfg.gnTv = Float(args[i+1])!; i += 2
+    case "--gn-beta1": cfg.gnBeta1 = Float(args[i+1])!; i += 2
     case "--gn-charb-eps": cfg.gnCharbEps = Float(args[i+1])!; i += 2
     case "--adaptive-rd": cfg.adaptiveRd = UInt32(args[i+1])!; i += 2
     case "--rd-budget-mib": cfg.rdBudgetMib = Float(args[i+1])!; i += 2

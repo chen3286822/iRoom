@@ -31,6 +31,28 @@
 
 跨会话先检查 git 状态和本表，按未通过的最早里程碑推进。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。失败结果也保留。不能用合成样本或截图代替真机通过。
 
+## V2 论文独立审阅（基于 08b432e · `main_v1` / `REVIEW_v1`）
+
+[完整审阅与修订顺序](../paper/REVIEW_v1.md)（对应归档稿 [main_v1.tex](../paper/main_v1.tex) / [main_v1.pdf](../paper/main_v1.pdf)）。下方历史记录中的“学术突破”“零开销”及“画质达标”不能作为投稿验收结论。
+
+### 2026-12-28 · Step 0 + Step 1 受控判别实验完成（已定位并修复 SSIM / 深度退化）
+
+- **版本归档与 Step 0 图证修复**：
+  - 冻结初稿归档为 `docs/paper/main_v1.tex` / `main_v1.pdf`（SHA-256 不变），审阅归档为 `docs/paper/REVIEW_v1.md`；[build_paper_pdf.py](../../tools/experiments/build_paper_pdf.py) 已支持 `--tex` 与自动选择最新 `main_v*.tex`。
+  - 从 `v2_best_compact_42` 真实导出 `S3_sideboard` 的 `floater{0,1,2}.png`；[make_paper_v2_figures.py](../../tools/experiments/make_paper_v2_figures.py) 移除硬编码数值并改由 `scores.json` 动态生成 [fig_geometry_floaters.png](../../docs/paper/figures/fig_geometry_floaters.png)（未改动冻结的 `main_v1.pdf`）。
+- **代码完成与编译验证**：
+  - [MetalV2Shaders.metal](../../tools/experiments/MetalV2Shaders.metal) 与 [MetalV2Trainer.swift](../../tools/experiments/MetalV2Trainer.swift) 新增向后兼容开关 `--rgb-charb`、`--tex-freeze-opac`、`--gn-beta1` 及同纹素配对 4K/RGB-D 曲率诊断；新增受控评测脚本 [v2_step1_diag.py](../../tools/experiments/v2_step1_diag.py)（共享冻结对齐位姿 + 严格全串 CER / 相对 GT 原图 OCR 的 CER + 推理 `psf_eval=0/1` 解耦）。
+  - `IROOM_RUN_GPU_TESTS=1` 运行 `AITest.Integration.test_paper_eval_mac` **8/8 通过**（含 `108/108` FP32 梯度抽查）。未改产品默认路径，未在 Windows / iOS 复测。
+- **真实扫描受控实验关键结论（私有报告：`artifacts/studio/private_runs/paper_v2_step1_diag/step1_summary.md`）**：
+  - **两项退化根因已定位并修复**：① `--tex-freeze-opac` 将 `S2_tea_table` 深度误差从 `21.0 mm` 降回 **`15.0 mm`**（持平 V1 `15.0 mm`），`S1` 从 `30.0 mm` 降至 **`27.3 mm`**；② 按实际曲率量级重新标定 `MAP-GN*`（`gn_beta1=0.80, lm=4.0, l2=0.08, tv=0.08, eta=0.50→0.15, maxStep=0.06`）后，三场景全图 `shSSIM` 较旧 V2 恢复 `+0.050–0.070`（`S1: E=0.691 / F=0.682` vs V1 `0.687`；`S2: F=0.797` vs `0.812`；`S3: F=0.783` vs `0.814`），`S2` / `S3` 首次在 seed 42 均得到非零 OCR（`11.9%` / `16.7%`）。
+  - **严格解耦 3 种子 2×2 消融（`S1_bookshelf`，同 Charbonnier / Full-4K / 冻结不透明度）**：① `MAP-GN*` 相对 `Adam` 主效应显著（`shPSNR +0.89 dB`, `shSSIM +0.028`, `roiSSIM +0.075`, `OCR +16.4 pp`, `EW -1.18 px`）；② `EWA × GN*` 交互在 OCR 上为 `+9.8 pp (psf=0) / +6.6 pp (psf=1)`，但在 `shPSNR (-0.18 dB)`、`shSSIM (-0.006)`、`EW (+0.14 px)` 上为负/中性，不稳定。
+  - **单开关隔离与同纹素配对诊断（`S1`, seed 42）**：① **`+AdaptiveRD` 是除 `MAP-GN*` 外的最大正向增量**（`D 60.7% → F_no_nyqsplit 77.0%`, `39.4M`, `CER vs GT 83.0% → 77.8%`），`E (26.5M)` 3 种子中位 `65.6%`、`F (43.1M)` **`75.4% [75.4, 83.6]`** 均稳超极简基线 `C (39.0M, 57.4%)`；② `+se(3)+Photo`（`-6.6 pp`）与 `+NyqSplit`（`-1.6 pp`）在当前冻结配置下无 OCR 正增益；③ **同纹素严格配对 `4K/RGB-D` 曲率比实测仅 `3.34× (C) → 3.79× (D) → 5.29× (F)`**（步长比 `1.36–1.53×`），原 `24–27×` 确系未配对统计虚高。
+  - **书架朦胧感物理诊断**：实测 `S1` 书架 ROI `89%` 面片 `opac < 0.8`（中位 `0.567`），像素加权深度标准差中位 **`15.93 mm`**（P90 `56.31 mm`），FFT 中高频/高频能量仅剩 GT 的 `29.6%` / `8.8%`。
+- **Go / No-Go 与下一步**：
+  - **放弃**旧“三支柱耦合理论 / 27× 曲率 / 无幻觉 / Band-Limited”定位；
+  - **保留**经受控实验验证的瘦身核心（`MAP-GN*` + `--tex-freeze-opac` + `AdaptiveRD`）。外部竞品复现清单、8 GiB 显存避坑与公平对比协议见 [COMPETITORS.md](../paper/COMPETITORS.md)。下一步先在 Windows RTX 3070 Ti（WSL2）用 Tier-1 竞品（`Textured Gaussians` / `A²TG` / `STRinGS`）跑同一份 `S1_bookshelf` 书架数据确认 SOTA 边界，再决定新论文切入点与 6–10 个独立文字场景补采。产品线 `IRGS v3` 暂维持不变。
+  - **Windows/WSL2 基准数据集已打包发布**：由 [export_colmap_win_bench.py](../../tools/experiments/export_colmap_win_bench.py) 导出 `S1/S2/S3` 零泄漏标准 COLMAP 数据包（含 `colmap_vram8g/`、`colmap_full4k/`、`eval_heldout/`，通过 `pycolmap` 回读与 OpenGL↔OpenCV 往返重投影 `< 1e-6 px` / `< 2e-2 px` 校验）及原始 `.iroomscan` 归档，连同 `paper_scans_specs.zip`、`SHA256SUMS.txt`、`release_manifest.json` 共 9 项资产已上传并逐字节核验至私有 Release：<https://github.com/chen3286822/iRoom-data/releases/tag/v2-paper-win-bench-20261228>。
+
 ## 2026-12-27 · Band-Limited Adaptive Textured Surfels（V2 学术突破、3 种子验证与双栏论文定稿）
 
 - **代码完成（三大耦合数学支柱 · 洁净室 Apple Silicon Metal 实现，保留 V1 基线 `MetalE03*` 冻结不动）**：
@@ -38,7 +60,7 @@
     - **支柱 1（Projective Anisotropic EWA PSF 滤波）**：精确 12-FLOP 射线–平面雅可比 $\mathbf{J}_{g\leftarrow p}$、保特征方向谱截断（`maxVar=6.25`）、双线性二阶矩精确匹配（$\sigma_r^2=1/6$）、Nyquist 缩小阈值（`psfThresh=0.50`）与精确转置伴随反向传播；在论文中形式化证明并实证验证 **Proposition 1（Adam 坐标归一化抵消 EWA 低分辨率衰减）**。
     - **支柱 2（左乘 $\mathfrak{se}(3)$ 位姿反卷积 + 零均值仿射光度 + IRLS 对角 Gauss-Newton 稀疏纹理求解器）**：推导穿透 3DGS 投影与射线–平面纹理求交（$\mathbf{c}_k$ 交叉项恒等相消）的精确 $\mathfrak{se}(3)$ 梯度，配同张 4K 裁图刚体绑定、RGB-D 零均值规范投影与硬信任域（`15 mm / 0.86°`）；以 Charbonnier IRLS 物理像素数曲率实现稀疏精度 EMA + Levenberg–Marquardt 更新（每纹素 1 线程无竞争，`simd_sum` 归约），理论与实验证实 **Proposition 2（EWA–GN 耦合自动令清晰 4K 视图精度权重领先粗 RGB-D 视图 30–100×）**。
     - **支柱 3（Nyquist 匹配高频 AC 率失真自适应分辨率 + 共面 $2\times 2$ 分裂 + BA 门控全量 4K 采样）**：Stage-1 后 GPU 统计每面片高频残差梯度能量 $E_k^{\text{HF}}$ 与锁自由 IEEE-754 原子最大光学 Nyquist 跨度 $N_{\text{opt},k}$，对 $N_{\text{opt},k}>42$ 的高能量面片执行共面 $2\times 2$ 切面分裂，48 步拉格朗日对偶二分求解 $R_k\in\{0,4,8,16,32\}$ 并紧凑封装为 `IRGT v2`；Stage-2 启用 BA 注册一致性门控与 `50%` 均匀 + `50%` 梯度能量 CDF 动态全传感器 4K 切窗。
-  - **论文源码与图表**：[main.tex](../../docs/paper/main.tex)（Feifei Chen，`Independent Researcher`，`chen3286822@gmail.com`，ORCID `0009-0001-3392-415X`，双栏学术排版）、[refs.bib](../../docs/paper/refs.bib)、[make_paper_v2_figures.py](../../tools/experiments/make_paper_v2_figures.py)、3 张出版级插图（`docs/paper/figures/{fig_teaser,fig_ablation_roi,fig_geometry_floaters}.png`）与本地零超宽告警编译成品 [main.pdf](../../docs/paper/main.pdf)（Overleaf 源码包存于私有 `artifacts/studio/private_runs/paper_v2_mac/overleaf_v2.zip`）。
+  - **论文源码与图表**：[main_v1.tex](../../docs/paper/main_v1.tex)（Feifei Chen，`Independent Researcher`，`chen3286822@gmail.com`，ORCID `0009-0001-3392-415X`，双栏学术排版）、[refs.bib](../../docs/paper/refs.bib)、[make_paper_v2_figures.py](../../tools/experiments/make_paper_v2_figures.py)、3 张出版级插图（`docs/paper/figures/{fig_teaser,fig_ablation_roi,fig_geometry_floaters}.png`）与本地零超宽告警编译成品 [main_v1.pdf](../../docs/paper/main_v1.pdf)（Overleaf 源码包存于私有 `artifacts/studio/private_runs/paper_v2_mac/overleaf_v2.zip`）。
 - **编译与实测证据（代码完成 / 编译通过 / 梯度核对 / 3 种子 0 泄漏真机扫描画质）**：
   - **108/108 严格 FP32 中心差分梯度检验全部通过**（`v2_trainer --mode gradcheck`，`atol=1e-5, rtol=1e-4`，已接入 [test_paper_eval_mac.py](../../AITest/Integration/test_paper_eval_mac.py) 回归测试）：几何+SH3 `58/58`、双线性纹理 `12/12`、支柱 1 EWA `15/15`、支柱 2A $\mathfrak{se}(3)$ 位姿 `6/6`、支柱 2B 6-DOF 光度 `6/6`、支柱 2C GN Hessian `16/16` 非零、支柱 3 异构 `{0,4,8,16}`+EWA `11/11`。
   - **零渲染开销实测（Apple M3 Pro，端到端 `1920×1440`）**：V1 均匀 `16×16` 为 `63.3 ms/view`，V2 Compact `IRGT v2`（含投影 EWA）为 `62.5 ms/view`，V2 Iso 为 `62.7 ms/view`。

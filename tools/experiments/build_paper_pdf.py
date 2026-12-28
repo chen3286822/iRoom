@@ -1,7 +1,8 @@
-"""Compile `docs/paper/main.tex` to PDF locally using cached Tectonic (or system pdflatex).
+"""Compile a versioned manuscript in `docs/paper/` (default: latest `main_v*.tex`, fallback `main.tex`) to PDF locally using cached Tectonic (or system pdflatex).
 
 Usage:
     python -m tools.experiments.build_paper_pdf
+    python -m tools.experiments.build_paper_pdf --tex main_v2.tex
     python -m tools.experiments.build_paper_pdf --eval-root artifacts/studio/private_runs/paper_v1_mac --open
 """
 
@@ -89,27 +90,37 @@ def find_compiler() -> tuple[str, Path]:
     )
 
 
-def compile_pdf(paper_dir: Path) -> Path:
+def resolve_tex_name(paper_dir: Path, tex_arg: str | None = None) -> str:
+    if tex_arg:
+        return Path(tex_arg).name
+    versioned = sorted(paper_dir.glob("main_v*.tex"), key=lambda p: p.name)
+    if versioned:
+        return versioned[-1].name
+    return "main.tex"
+
+
+def compile_pdf(paper_dir: Path, tex_name: str = "main.tex") -> Path:
     kind, binary = find_compiler()
-    tex_path = paper_dir / "main.tex"
+    tex_path = paper_dir / tex_name
+    stem = tex_path.stem
     if kind == "tectonic":
         subprocess.run([str(binary), str(tex_path)], cwd=paper_dir, check=True)
     else:
         subprocess.run([str(binary), "-interaction=nonstopmode", tex_path.name], cwd=paper_dir, check=True)
         if shutil.which("bibtex"):
-            subprocess.run(["bibtex", "main"], cwd=paper_dir, check=False)
+            subprocess.run(["bibtex", stem], cwd=paper_dir, check=False)
         subprocess.run([str(binary), "-interaction=nonstopmode", tex_path.name], cwd=paper_dir, check=True)
         subprocess.run([str(binary), "-interaction=nonstopmode", tex_path.name], cwd=paper_dir, check=True)
-    pdf_path = paper_dir / "main.pdf"
+    pdf_path = paper_dir / f"{stem}.pdf"
     if not pdf_path.is_file():
         raise RuntimeError(f"编译完成但未找到输出文件: {pdf_path}")
     return pdf_path
 
 
-def make_overleaf_zip(paper_dir: Path, zip_path: Path) -> Path:
+def make_overleaf_zip(paper_dir: Path, zip_path: Path, tex_name: str = "main.tex") -> Path:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for rel in ("main.tex", "refs.bib", "tables_generated.tex"):
+        for rel in (tex_name, "refs.bib", "tables_generated.tex"):
             p = paper_dir / rel
             if p.is_file():
                 zf.write(p, rel)
@@ -123,17 +134,19 @@ def make_overleaf_zip(paper_dir: Path, zip_path: Path) -> Path:
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--paper-dir", type=Path, default=PAPER_DIR)
+    ap.add_argument("--tex", type=str, default=None, help="TeX filename inside paper-dir (default: latest main_v*.tex)")
     ap.add_argument("--eval-root", type=Path, default=None)
     ap.add_argument("--zip", type=Path, default=None, help="Optional Overleaf upload ZIP output path")
     ap.add_argument("--open", action="store_true", help="Open compiled PDF in macOS Preview")
     args = ap.parse_args()
 
+    tex_name = resolve_tex_name(args.paper_dir, args.tex)
     used_real = sync_assets(args.paper_dir, args.eval_root)
-    pdf_path = compile_pdf(args.paper_dir)
+    pdf_path = compile_pdf(args.paper_dir, tex_name=tex_name)
     mode = "FINAL" if used_real else "DRAFT"
-    print(f"[{mode}] Compiled PDF -> {pdf_path} ({pdf_path.stat().st_size / 1024:.1f} KiB)")
+    print(f"[{mode}] Compiled PDF ({tex_name}) -> {pdf_path} ({pdf_path.stat().st_size / 1024:.1f} KiB)")
     if args.zip:
-        zp = make_overleaf_zip(args.paper_dir, args.zip)
+        zp = make_overleaf_zip(args.paper_dir, args.zip, tex_name=tex_name)
         print(f"Created Overleaf bundle -> {zp}")
     if args.open and sys.platform == "darwin":
         subprocess.run(["open", str(pdf_path)], check=False)

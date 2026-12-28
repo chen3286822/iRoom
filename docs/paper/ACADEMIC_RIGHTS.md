@@ -17,6 +17,7 @@
 - **首次论文提交哈希**：`8b11e40ef4414cde5da78332d88542aadd023c5e`
 - **提交时间**：`2026-12-27 23:01:15 +0800`
 - **初版 `docs/paper/main.pdf` SHA-256 指纹**：`787833b0e32cb3cf5ea48ed94ef1cb779f1addab9621135141421df87cd448b4`
+- **版本归档说明**：初版手稿与对应审阅已按版本号归档为 `main_v1.tex` / `main_v1.pdf`（SHA-256 不变）及 `REVIEW_v1.md`，后续修订稿将以 `main_v2.*` 等递增命名。
 
 本手稿目前处于**预印本修订与投稿准备阶段**（拟提交至 arXiv 及相关国际学术会议/期刊）。
 
@@ -46,6 +47,7 @@ To establish scholarly priority and verifiable provenance, the initial preprint 
 - **Initial Manuscript Commit**: `8b11e40ef4414cde5da78332d88542aadd023c5e`
 - **Commit Timestamp**: `2026-12-27 23:01:15 +0800`
 - **Initial `docs/paper/main.pdf` SHA-256**: `787833b0e32cb3cf5ea48ed94ef1cb779f1addab9621135141421df87cd448b4`
+- **Version Archival Note**: The initial manuscript and its independent review are archived as `main_v1.tex` / `main_v1.pdf` (unchanged SHA-256) and `REVIEW_v1.md`. Subsequent revisions will use `main_v2.*`, etc.
 
 This manuscript is a **preprint work in progress** being prepared for submission to arXiv and peer-reviewed academic venues.
 
