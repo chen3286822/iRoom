@@ -124,3 +124,89 @@ unzip S1_bookshelf_colmap_win.zip -d S1_bookshelf
 |竞品**清晰无朦胧**，且同等字节下 OCR / SSIM 全面压过我们|说明当前朦胧感和文字瓶颈主要是我们的工程/几何表征差距，**不是未解决的学术空白**|停止硬凑新论文，吸收成熟思路强化 **iRoom 产品线**（保留已验证的 `--tex-freeze-opac` + `MAP-GN*` 收益）|
 |竞品**同样存在明显朦胧感**，或在新异构混合分辨率下显存/精度/OCR **集体崩盘**|说明你真的抓到了 **2025–2026 顶会 SOTA 都未解决的真实物理痛点**|值得继续投入！围绕**竞品共同失效的精确截面**开展单点改进（或立项 **真实手机异步 4K + RGB-D 文字/计量基准 + SOTA 失效剖析** 论文），并启动 Tier-2 与 6–10 个新场景补采|
 |我们仅在**小字节（`26.5 MiB`）**或**瘦身版 `MAP-GN* + AdaptiveRD`** 上显著优于竞品，而高容量持平|存在真实的 **存储预算–文字可读性–跨平台实时** 细分优势|收缩论文为 *Improving Text Legibility in Mixed-Resolution RGB-D Reconstruction under a Storage Budget*，去掉所有过强理论包装，补采 6–10 个独立场景并瞄准 **WACV / 3DV / CGF**|
+
+---
+
+## 6. `S1_bookshelf` RTX 3070 Ti（8 GiB · WSL2）一键运行与回传指南
+
+使用本仓库自带的 [s1_competitors_win.py](../../tools/experiments/s1_competitors_win.py) 直接驱动官方 `Textured Gaussians`（`b7ed080`）和 `A²TG`（`90108a6`），只打包回传 6 张留出视角 PNG + `scores.json`/`stats.json`/`cfg.yml`/日志（**自动排除 `.pt`/`.ply` 权重**，整包仅约 20–40 MiB）。
+
+> 注：RTX 3070 Ti 为 Ampere 架构（`sm_86`），**不同于 5080（`sm_120`）**，CUDA 12.1 / 12.4 / 12.8 均可直接编译；若安装源码子模块，仍建议显式设置 `export TORCH_CUDA_ARCH_LIST="8.6"` 并使用 `--no-build-isolation`。四组 1,500 步预设实测峰值显存仅约 **1.5–1.7 GiB**，8 GiB 显存余量非常充裕。
+
+### 6.1 准备输入与代码（WSL2 Ubuntu 22.04，仓库外私有目录）
+
+```bash
+# 1. 拉取最新 iRoom（仅用于读取 tools/experiments/s1_competitors_win.py）
+git clone https://github.com/chen3286822/iRoom.git ~/iRoom_code
+cd ~/iRoom_code && git pull --ff-only origin main
+
+# 2. 创建仓库外私有实验目录并下载 S1 基准包（需已登录有权访问私有仓库的 gh CLI 或浏览器下载）
+mkdir -p ~/iroom_s1_3070 && cd ~/iroom_s1_3070
+gh release download v2-paper-win-bench-20261228 \
+  --repo chen3286822/iRoom-data \
+  --pattern "S1_bookshelf_colmap_win.zip" --pattern "SHA256SUMS.txt"
+grep S1_bookshelf_colmap_win.zip SHA256SUMS.txt | sha256sum -c -
+unzip -o S1_bookshelf_colmap_win.zip -d S1
+```
+
+### 6.2 各自独立 Conda 环境拉取锁定版本仓库
+
+```bash
+# Textured Gaussians (CVPR 2025, commit b7ed080)
+conda create -n tg python=3.10 -y && conda activate tg
+git clone https://github.com/bchao1/textured-gaussians.git ~/repos/textured-gaussians
+cd ~/repos/textured-gaussians && git checkout b7ed080
+# 按仓库说明安装 CUDA 12.x PyTorch 与依赖（Ampere sm_86 可设 TORCH_CUDA_ARCH_LIST="8.6"）
+conda deactivate
+
+# A²TG (ICLR 2026, commit 90108a6)
+conda create -n a2tg python=3.10 -y && conda activate a2tg
+git clone https://github.com/Rickyeeeeee/A2TG.git ~/repos/A2TG
+cd ~/repos/A2TG && git checkout 90108a6
+# 按仓库 environment.yml / README 安装（切勿与 tg 共用环境）
+conda deactivate
+```
+
+### 6.3 一键跑通 4 组核心预算预设（`~26.5` 与 `~43 MiB`）
+
+默认 `--test-every 999999` 使用 **83/84 张训练图**（保留索引 0 以确保上游 `valset` 非空）；若要严格复现此前 RTX 5080 短训练的 `test_every=8` 划分，追加 `--test-every 8` 即可。
+
+```bash
+RUNNER=~/iRoom_code/tools/experiments/s1_competitors_win.py
+DATA=~/iroom_s1_3070/S1/S1_bookshelf/colmap_vram8g
+EVAL=~/iroom_s1_3070/S1/S1_bookshelf/eval_heldout
+WORK=~/iroom_s1_3070/runs_3070
+
+# --- Textured Gaussians（第二组自动复用 Stage-1 2DGS 断点）---
+conda activate tg
+python "$RUNNER" run --preset tg_compact_1500 \
+  --repo-dir ~/repos/textured-gaussians --data-dir "$DATA" --eval-dir "$EVAL" --work-dir "$WORK"
+python "$RUNNER" run --preset tg_high_1500 \
+  --repo-dir ~/repos/textured-gaussians --data-dir "$DATA" --eval-dir "$EVAL" --work-dir "$WORK"
+conda deactivate
+
+# --- A²TG（第二组自动复用 Stage-1 2DGS 断点）---
+conda activate a2tg
+python "$RUNNER" run --preset a2tg_compact_1500 \
+  --repo-dir ~/repos/A2TG --data-dir "$DATA" --eval-dir "$EVAL" --work-dir "$WORK"
+python "$RUNNER" run --preset a2tg_high_1500 \
+  --repo-dir ~/repos/A2TG --data-dir "$DATA" --eval-dir "$EVAL" --work-dir "$WORK"
+conda deactivate
+```
+
+> 可选收敛对照：如需检查更长步数是否消除朦胧感，将预设名改为 `tg_compact_7000` / `tg_high_7000` / `a2tg_compact_7000` / `a2tg_high_7000`（同样字节预算，7,000+7,000 步）。
+
+### 6.4 打包（仅图/表/日志，不含权重）并回传 `iRoom-data`
+
+```bash
+python "$RUNNER" package --work-dir "$WORK" --out ~/iroom_s1_3070/S1_renders_3070.zip
+
+gh release create s1-3070-renders-20261229 \
+  ~/iroom_s1_3070/S1_renders_3070.zip \
+  ~/iroom_s1_3070/SHA256SUMS.txt \
+  --repo chen3286822/iRoom-data \
+  --title "S1_bookshelf RTX 3070 Ti renders (TG + A2TG)" \
+  --notes "Held-out 1920x1440 renders, scores.json, stats.json, cfg.yml, and logs only (no .pt/.ply weights)."
+```
+
+上传后在 Mac 上即可直接用同一套 Apple Vision OCR/CER 管线完成 `S1_bookshelf` 的 `TG` / `A²TG` vs `iRoom E/F` 最终裁决与肉眼并排对比图。

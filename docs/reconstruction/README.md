@@ -2,6 +2,17 @@
 
 目标是让用户在 iPhone 上看见哪些表面需要补拍，回到家在 MacBook 36 GB 或桌面 RTX 3070 上一键完成本地重建，最后在手机漫游中辨认真实面板、字样和接缝。禁用生成式补字作为验收证据。公司 5080 不参与最低配置定义。已确认本机为 M3 Pro、36 GiB 统一内存。完整训练可用预算仍需实测。
 
+## 2026-12-29 · Mac 端补测 STRinGS S2/S3 Apple Vision OCR 与 S1 3070 Ti 复现脚本就绪
+
+- **Mac 同口径复核 `STRinGS 30k`（私有产出：`artifacts/studio/private_runs/rtx5080_review_20261229/`）**：
+  - `S2-final.zip`（SHA-256 `962ccbc9...`）与 `S3-final.zip`（SHA-256 `39e68a10...`）已下载校验；Mac 复算 PSNR/SSIM 与 Windows `comparison.json` 及本地 `eval_shared_psf1.json` 误差均为 **`+0.0000 dB / +0.0000`**。
+  - **Apple Vision OCR / CER（`rotate_ccw=270`，三视角中位数）**：
+    - `S2_tea_table`：`STRinGS 30k`（`34.3 MiB`，`shared_aligned` / `raw_arkit`）**6 视角全部 `0.0%`**（`''`）；同机位 `iRoom F`（`seed 42`, 1.5k, `40.3 MiB`）为 **`11.9%`**（`roiPSNR 20.09` vs `19.43 dB`、锐度 `0.146` vs `0.133`）。
+    - `S3_sideboard`：`STRinGS 30k`（`30.8 MiB`）与 `3k`（`57.0 MiB`）**12 视角全部 `0.0%`**（`''`）；同机位 `iRoom F`（`seed 42`, 1.5k, `36.5 MiB`）为 **`16.7%`**（`roiPSNR 21.66` vs `20.05 dB`、锐度 `0.248` vs `0.190`）。
+  - **肉眼核查（`s2_roi_compare.png` / `s3_roi_compare.png`）**：`STRinGS 30k` 桌面与平滑墙面更干净（故整图 SSIM 更高），但药盒小字与瓶罐文字全部糊平（`S3` 边缘出现少量尖刺伪影，`FFT mid` 反升至 `0.217` 提示单看边宽/FFT 不能替代 OCR）；`iRoom F` 可辨认部分字形与条码，但仍存在塑料袋反光重影与 `S3` 浅色墙面彩色斑点噪声。注：两场景 `iRoom F` 为单种子 + 动态 4K 切窗，`STRinGS` 为轨道 A 半分辨率静帧 + LiDAR 近似可见轨迹。
+- **S1 RTX 3070 Ti（8 GiB · WSL2）一键复现脚本已就绪（代码完成 / Mac 单测通过 / 3070 Ti CUDA 未实测）**：
+  - 新增 [s1_competitors_win.py](../../tools/experiments/s1_competitors_win.py)（驱动官方 `Textured Gaussians b7ed080` 与 `A²TG 90108a6`，含 4 组 1.5k + 4 组 7k 预算预设、Stage-1 断点复用、`eval_poses.json` 精确机位渲染与仅图/表/日志打包排除 `.pt`/`.ply`），并在 [COMPETITORS.md](../paper/COMPETITORS.md) 新增 §6 复制即跑指南。Mac 端单测 [test_s1_competitors_win.py](../../AITest/Integration/test_s1_competitors_win.py) **3/3 通过**（`0.097 s`，覆盖 8 组命令构造、参考 PSNR/SSIM/边宽/锐度对齐及权重排除打包）；实际 Windows RTX 3070 Ti 训练/渲染与回传 `S1_bookshelf` 的 `TG`/`A²TG` Vision OCR 裁决待用户运行后补齐。
+
 ## 2026-12-29 · STRinGS S3 完成 30,000 步
 
 边柜沿用 S2 的第二版光栅器、CPU 缓存、4,000 步增密截止和 500 步检查点。18:30:09 在全局第 7,773 步发生 nvlddmkm 153（29706），监控停止进程。暂停约 159 秒并核验后，从 7,500 步恢复，19:10:59 完成。余下 22,500 步及评测未新增驱动事件。[私有模型、断点、日志和交互对比](https://github.com/chen3286822/iRoom-data/releases/tag/strings-s3-1798539423250294200-final)已按 SHA-256 核验。
