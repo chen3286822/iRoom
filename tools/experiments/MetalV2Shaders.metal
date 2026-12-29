@@ -1681,6 +1681,10 @@ struct TexGnParams {
     uint totalTexels;
     uint adaptiveTex;
     float beta1;         // optional sparse first-order gradient momentum in [0, 1) (0 = legacy)
+    float chromaL2;      // opt-in extra L2 precision on zero-mean chroma (val - luma) (0 = legacy)
+    float chromaTv;      // opt-in extra 4-neighbor Laplacian precision on chroma (0 = legacy)
+    float pad1;
+    float pad2;
 };
 
 kernel void texGnStep(
@@ -1723,12 +1727,44 @@ kernel void texGnStep(
     float hNew = p.gamma * hEma[hIdx] + hUnnorm;
     hEma[hIdx] = hNew;
 
-    float denom = max(1e-6f, hNew + p.lmLambda + p.l2Lambda + 4.0f * p.tvLambda);
+    float cVal[3] = { tex[idx0 + 0], tex[idx0 + 1], tex[idx0 + 2] };
+    float cMean = (cVal[0] + cVal[1] + cVal[2]) * (1.0f / 3.0f);
+    float cRes[3] = { cVal[0] - cMean, cVal[1] - cMean, cVal[2] - cMean };
+    float cLap[3] = { 0.0f, 0.0f, 0.0f };
+    if (p.chromaTv > 0.0f) {
+        if (tx > 0) {
+            uint nb = base + (ty * T + (tx - 1)) * 3;
+            float n0 = tex[nb], n1 = tex[nb + 1], n2 = tex[nb + 2];
+            float nm = (n0 + n1 + n2) * (1.0f / 3.0f);
+            cLap[0] += cRes[0] - (n0 - nm); cLap[1] += cRes[1] - (n1 - nm); cLap[2] += cRes[2] - (n2 - nm);
+        }
+        if (tx + 1 < T) {
+            uint nb = base + (ty * T + (tx + 1)) * 3;
+            float n0 = tex[nb], n1 = tex[nb + 1], n2 = tex[nb + 2];
+            float nm = (n0 + n1 + n2) * (1.0f / 3.0f);
+            cLap[0] += cRes[0] - (n0 - nm); cLap[1] += cRes[1] - (n1 - nm); cLap[2] += cRes[2] - (n2 - nm);
+        }
+        if (ty > 0) {
+            uint nb = base + ((ty - 1) * T + tx) * 3;
+            float n0 = tex[nb], n1 = tex[nb + 1], n2 = tex[nb + 2];
+            float nm = (n0 + n1 + n2) * (1.0f / 3.0f);
+            cLap[0] += cRes[0] - (n0 - nm); cLap[1] += cRes[1] - (n1 - nm); cLap[2] += cRes[2] - (n2 - nm);
+        }
+        if (ty + 1 < T) {
+            uint nb = base + ((ty + 1) * T + tx) * 3;
+            float n0 = tex[nb], n1 = tex[nb + 1], n2 = tex[nb + 2];
+            float nm = (n0 + n1 + n2) * (1.0f / 3.0f);
+            cLap[0] += cRes[0] - (n0 - nm); cLap[1] += cRes[1] - (n1 - nm); cLap[2] += cRes[2] - (n2 - nm);
+        }
+    }
+
+    float chromaDiag = (p.chromaL2 + 4.0f * p.chromaTv) * (2.0f / 3.0f);
+    float denom = max(1e-6f, hNew + p.lmLambda + p.l2Lambda + 4.0f * p.tvLambda + chromaDiag);
     for (uint ch = 0; ch < 3u; ++ch) {
         uint idx = idx0 + ch;
         float gRaw = grad[idx];
         if (!isfinite(gRaw)) continue;
-        float val = tex[idx];
+        float val = cVal[ch];
         float gUnnorm = gRaw * p.scaleHW3;
         float gUsed = gUnnorm;
         if (p.beta1 > 0.0f) {
@@ -1736,7 +1772,7 @@ kernel void texGnStep(
             mBuf[idx] = mNew;
             gUsed = mNew;
         }
-        float gTot = gUsed + p.l2Lambda * val;
+        float gTot = gUsed + p.l2Lambda * val + p.chromaL2 * cRes[ch] + p.chromaTv * cLap[ch];
         if (p.tvLambda > 0.0f) {
             float lap = 0.0f;
             if (tx > 0)      lap += val - tex[base + (ty * T + (tx - 1)) * 3 + ch];

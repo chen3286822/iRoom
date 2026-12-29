@@ -85,6 +85,10 @@ struct TexGnParams {
     var totalTexels: UInt32
     var adaptiveTex: UInt32
     var beta1: Float
+    var chromaL2: Float
+    var chromaTv: Float
+    var pad1: Float
+    var pad2: Float
 }
 
 // Exact SE(3) exponential map: exp([omega, trans]_x) using Rodrigues + left Jacobian V(omega)
@@ -403,6 +407,8 @@ struct TrainConfig {
     var gnL2: Float = 0.010
     var gnTv: Float = 0.015
     var gnBeta1: Float = 0.0
+    var gnChromaL2: Float = 0.0
+    var gnChromaTv: Float = 0.0
     var gnCharbEps: Float = 0.03
     var opacBinLambda: Float = 0.0      // Stage-1 binary opacity concentration (e.g. 0.015)
     // Pillar 3: Nyquist-matched Rate-Distortion adaptive multi-resolution textures {0, 4, 8, 16, 32}
@@ -1018,7 +1024,8 @@ final class MetalTrainer {
                     maxStep: cfg.gnMaxStep, l2Lambda: cfg.gnL2, tvLambda: cfg.gnTv,
                     scaleHW3: Float(3 * max(1, viewPixels)),
                     texRes: UInt32(texRes), numSplats: UInt32(numSplats),
-                    totalTexels: UInt32(activeTexels), adaptiveTex: adaptiveTexActive ? 1 : 0, beta1: cfg.gnBeta1
+                    totalTexels: UInt32(activeTexels), adaptiveTex: adaptiveTexActive ? 1 : 0, beta1: cfg.gnBeta1,
+                    chromaL2: cfg.gnChromaL2, chromaTv: cfg.gnChromaTv, pad1: 0.0, pad2: 0.0
                 )
                 enc.setComputePipelineState(pTexGn)
                 enc.setBuffer(texBuf, offset: 0, index: 0)
@@ -3058,6 +3065,8 @@ while i < args.count {
     case "--gn-l2": cfg.gnL2 = Float(args[i+1])!; i += 2
     case "--gn-tv": cfg.gnTv = Float(args[i+1])!; i += 2
     case "--gn-beta1": cfg.gnBeta1 = Float(args[i+1])!; i += 2
+    case "--gn-chroma-l2": cfg.gnChromaL2 = Float(args[i+1])!; i += 2
+    case "--gn-chroma-tv": cfg.gnChromaTv = Float(args[i+1])!; i += 2
     case "--gn-charb-eps": cfg.gnCharbEps = Float(args[i+1])!; i += 2
     case "--adaptive-rd": cfg.adaptiveRd = UInt32(args[i+1])!; i += 2
     case "--rd-budget-mib": cfg.rdBudgetMib = Float(args[i+1])!; i += 2

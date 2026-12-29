@@ -12,6 +12,19 @@
     - 全部 5 组 RTX 5080 竞品：`TG 5×5`（`26.4 MiB`, `29.5%`, `CER vs GT图 95.5%`）、`TG 7×7`（`42.3 MiB`, `29.5%`, `95.5%`）、`A²TG compact`（`26.9 MiB`, `29.5%`, `95.8%`）、`A²TG high`（`43.6 MiB`, `26.2%`, `95.2%`）、`STRinGS`（`116.8 MiB`, `29.5%`, `93.1%`）；`raw_arkit` 下 5 组均停在 `29.5%`。
   - **肉眼核查（`s1_compact_compare.png` / `s1_high_compare.png`）**：`iRoom E/F` 可辨认绝大多数中文书脊、木纹与左下角金属合页；`TG`、`A²TG` 即使体积升至 `42–44 MiB`，仍仅能稳定识别粗体英文 `Photoshop`，全部中文书脊与木纹明显糊平（其更高 `shSSIM 0.717–0.723` / `EW 3.58–3.82 px` 主要来自平滑背景更顺滑与粗大英文边对比度高）；`STRinGS` 达 `116.8 MiB` 仍糊且带重影。注：`iRoom E/F` 相对 5 条短语（61 字）的 `full_cer_pct` 为 `106.6% / 113.1%`，系额外读出未标注真实书脊中文所致（`ins=47–54`），公平全串指标以 `CER vs GT图`（对比 GT 原图 OCR 77/271/333 字）为准。
   - **待隔离的 3 项混杂因素与下一步**：当前竞品运行于轨道 A（`2016×1512` 半分辨率静帧）、`1.5k+1.5k` 步 / `test_every=8` 且无 LiDAR 深度先验。下一步在 Windows WSL2（RTX 3070 Ti 或 5080，见 [COMPETITORS.md §6.5](../paper/COMPETITORS.md)）仅需补跑 **2 组“拉满条件”归因对照**（`colmap_vram8g` 上 `7k+7k` 步与 `colmap_full4k` 原生 4K 上 `1.5k+1.5k` / `7k+7k` 步，统一 `--test-every 999999`）即可定论；产品线内核暂不变。
+- **Mac 端并行完成的三项任务（代码完成 / 单测与 `108/108` 梯度检验通过 / 真实扫描 `seed 42` 验证，未改动产品默认路径、未自动推送）**：
+  1. **一键竞品回读脚本 + 8 场景采集清单**：新增 [eval_competitor_renders_mac.py](../../tools/experiments/eval_competitor_renders_mac.py)（单测 [test_eval_competitor_renders_mac.py](../../AITest/Integration/test_eval_competitor_renders_mac.py) **2/2 通过**，`0.026 s`）与 [CAPTURE_CHECKLIST_8SCENES.md](../paper/CAPTURE_CHECKLIST_8SCENES.md)。
+  2. **平滑墙面彩色斑点根因定位与零均值色度正则修复（私有产出：`artifacts/studio/private_runs/paper_v2_chroma_diag/`）**：
+     - 零训练对照（`s3_speckle_diag.png`）证实 **`SH1–SH3` 无关**（清零后 `SSIM 0.7823`, `wall_chroma_err 9.01` vs 原图 `0.7826 / 9.04`），根因是 **`.itex` 独立 RGB 残差高频噪声**（仅清零 `.itex` 色度后 `wall_chroma_err 9.04 → 7.74`, `PSNR +0.21 dB`；去整张 `.itex` 后 `SSIM 0.7826 → 0.8185`）。
+     - 在 [MetalV2Shaders.metal](../../tools/experiments/MetalV2Shaders.metal) / [MetalV2Trainer.swift](../../tools/experiments/MetalV2Trainer.swift) 新增可选零均值色度正则 `--gn-chroma-l2` / `--gn-chroma-tv`（默认 `0.0` 向后兼容）；`IROOM_RUN_GPU_TESTS=1` 运行 `test_paper_eval_mac` **8/8 通过（含 `108/108` FP32 梯度检验）**。
+     - **受控实测（`seed 42`，`s3_chroma_compare.png` / `s1_chroma_and_prod_compare.png`）**：
+       - `S1_bookshelf / F_chroma_c50_150`（`43.1 MiB`, `211.3 s`）：较旧 `F` 全指标同升——`shSSIM 0.6850 → 0.6924`（超 `V1 0.687`）、`roiPSNR 18.83 → 18.92`、`roiSSIM 0.6189 → 0.6280`、`OCR 75.4% → 77.0%`、**`CER vs GT图 83.8% → 78.1%`（`-5.7 pp`）**。
+       - `S3_sideboard`（`36.5 MiB`）：墙面彩虹斑点肉眼基本消除——`F_chroma_c50_150` `shSSIM 0.7826 → 0.7924`、`wall_chroma_err 9.04 → 6.39`；`F_tv_chroma` **`shSSIM 0.8015`**（超 `STRinGS 30k 0.7953`）、`shPSNR 20.43`、`roiSSIM 0.7004`、`Fl 2.48%`（代价：淡蓝罐装字 `OCR` 在 `seed 42` 由 `16.7%` 降至 `0.0%`，后续可做多档折中与多种子复核）。
+  3. **产品线 `IRGS v3` 统一 `16×16` 零格式改动评估（`prod_gn_u16`：`--tex-freeze-opac` + `MAP-GN*` + `--gn-chroma-l2 0.30 --gn-chroma-tv 0.90`）**：
+     - 均通过 `pack_irgs_v3` 1:1 打包验证（无需改 iOS/Windows 文件格式）。
+     - `S1_bookshelf`（`39.05 MiB`, `173.0 s`）vs 当前产品 `V1_3s`：`shPSNR 19.66 → 20.82 (+1.16 dB)`、`shSSIM 0.687 → 0.7018`、`roiPSNR 17.93 → 19.09 (+1.16 dB)`、`roiSSIM 0.598 → 0.6340`、`EW 4.76 → 4.16 px`、`OCR 55.7% → 57.4%`、`CER vs GT图 82.0%`。
+     - `S2_tea_table`（`34.83 MiB`, `236.9 s`）vs `V1_3s`：`shPSNR 19.16 → 19.81 (+0.65 dB)`、`shSSIM 0.812 → 0.8077`、`roiPSNR 20.05 → 20.31`、`EW 7.76 → 7.00 px`、`Z_c2 15.0 → 14.5 mm`、`Fl 0.28% → 0.23%`。
+     - 未验证：多种子统计、Windows CUDA 移植与 iPhone 漫游真机回读；是否合入正式 Studio 默认路径待用户确认。
 
 - **Mac 同口径复核 `STRinGS 30k`（私有产出：`artifacts/studio/private_runs/rtx5080_review_20261229/`）**：
   - `S2-final.zip`（SHA-256 `962ccbc9...`）与 `S3-final.zip`（SHA-256 `39e68a10...`）已下载校验；Mac 复算 PSNR/SSIM 与 Windows `comparison.json` 及本地 `eval_shared_psf1.json` 误差均为 **`+0.0000 dB / +0.0000`**。
