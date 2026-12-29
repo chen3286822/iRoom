@@ -210,3 +210,67 @@ gh release create s1-3070-renders-20261229 \
 ```
 
 上传后在 Mac 上即可直接用同一套 Apple Vision OCR/CER 管线完成 `S1_bookshelf` 的 `TG` / `A²TG` vs `iRoom E/F` 最终裁决与肉眼并排对比图。
+
+### 6.5 关键归因加测（给竞品拉满条件：7,000+7,000 步 & 原生 4K 轨道 B）
+
+> 截至 2026-12-29，Mac 同口径复核已证实：在 `S1_bookshelf` `colmap_vram8g`（`2016×1512` 半分辨率静帧、`1.5k+1.5k` 步、`test_every=8`）下，`iRoom E/F` OCR 为 **`65.6% / 75.4%`**（`CER vs GT图 87.4% / 83.8%`），而 `TG 5×5/7×7`、`A²TG compact/high` 和 `STRinGS (116.8 MiB)` 全部停在 **`26.2%–29.5%`**（`CER vs GT图 93.1%–95.8%`）。
+>
+> 为彻底排除“竞品只是没收敛”或“只是吃了半分辨率静帧的亏”，只需补跑下面 **两组隔离对照**（RTX 3070 Ti `sm_86` 与 RTX 5080 `sm_120` 均可；此前 `colmap_full4k` 100 步压测峰值显存约 **`5.6 GiB`**，8 GiB 卡同样有机会跑通；5080 建环境请改用 `CUDA 12.8` + `PyTorch ≥ 2.7 cu128` + `TORCH_CUDA_ARCH_LIST="12.0"`）。
+
+```bash
+RUNNER=~/iRoom_code/tools/experiments/s1_competitors_win.py
+DATA_A=~/iroom_s1_3070/S1/S1_bookshelf/colmap_vram8g   # 轨道 A：2016x1512 静帧
+DATA_B=~/iroom_s1_3070/S1/S1_bookshelf/colmap_full4k   # 轨道 B：原生 4032x3024 4K 静帧
+EVAL=~/iroom_s1_3070/S1/S1_bookshelf/eval_heldout
+
+# 对照 1（只加步数 + 全训练集 83/84 张）：colmap_vram8g 上跑 7k+7k
+WORK_7K=~/iroom_s1_3070/runs_vram8g_7k
+conda activate tg
+python "$RUNNER" run --preset tg_high_7000 --test-every 999999 \
+  --repo-dir ~/repos/textured-gaussians --data-dir "$DATA_A" --eval-dir "$EVAL" --work-dir "$WORK_7K"
+conda deactivate
+
+conda activate a2tg
+python "$RUNNER" run --preset a2tg_high_7000 --test-every 999999 \
+  --repo-dir ~/repos/A2TG --data-dir "$DATA_A" --eval-dir "$EVAL" --work-dir "$WORK_7K"
+conda deactivate
+
+# 对照 2A（只拉满原生 4K 分辨率）：colmap_full4k 上先跑 1.5k+1.5k（与既有 5080 / iRoom 同预算）
+WORK_4K_1500=~/iroom_s1_3070/runs_full4k_1500
+conda activate tg
+python "$RUNNER" run --preset tg_high_1500 --test-every 999999 \
+  --repo-dir ~/repos/textured-gaussians --data-dir "$DATA_B" --eval-dir "$EVAL" --work-dir "$WORK_4K_1500"
+conda deactivate
+
+conda activate a2tg
+python "$RUNNER" run --preset a2tg_high_1500 --test-every 999999 \
+  --repo-dir ~/repos/A2TG --data-dir "$DATA_B" --eval-dir "$EVAL" --work-dir "$WORK_4K_1500"
+conda deactivate
+
+# 对照 2B（原生 4K + 7k+7k 终极拉满；若显存足够再跑）
+WORK_4K_7K=~/iroom_s1_3070/runs_full4k_7k
+conda activate tg
+python "$RUNNER" run --preset tg_high_7000 --test-every 999999 \
+  --repo-dir ~/repos/textured-gaussians --data-dir "$DATA_B" --eval-dir "$EVAL" --work-dir "$WORK_4K_7K"
+conda deactivate
+
+conda activate a2tg
+python "$RUNNER" run --preset a2tg_high_7000 --test-every 999999 \
+  --repo-dir ~/repos/A2TG --data-dir "$DATA_B" --eval-dir "$EVAL" --work-dir "$WORK_4K_7K"
+conda deactivate
+
+# 分目录打包并回传（仅留出图 / 指标 / 日志，自动排除 .pt/.ply 权重）
+python "$RUNNER" package --work-dir "$WORK_7K"      --out ~/iroom_s1_3070/S1_vram8g_7k_renders.zip
+python "$RUNNER" package --work-dir "$WORK_4K_1500" --out ~/iroom_s1_3070/S1_full4k_1500_renders.zip
+python "$RUNNER" package --work-dir "$WORK_4K_7K"   --out ~/iroom_s1_3070/S1_full4k_7k_renders.zip
+
+gh release create s1-controls-20261229 \
+  ~/iroom_s1_3070/S1_vram8g_7k_renders.zip \
+  ~/iroom_s1_3070/S1_full4k_1500_renders.zip \
+  ~/iroom_s1_3070/S1_full4k_7k_renders.zip \
+  --repo chen3286822/iRoom-data \
+  --title "S1_bookshelf controlled full-condition renders (7k & native 4K)" \
+  --notes "Held-out renders, scores, stats, cfg, and logs only (no weights). For Mac Vision OCR/CER causal attribution."
+```
+
+> 说明：`package` 默认把校验清单写到同目录的 `SHA256SUMS.txt`；打包多个 zip 时若要保留全部校验行，可分别传 `--sums ~/iroom_s1_3070/SHA256SUMS_<tag>.txt`。如在 8 GiB 卡上跑 `colmap_full4k` 遇到 OOM，不要改竞品逻辑，如实保留日志并改在 5080 上跑即可。

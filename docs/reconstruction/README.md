@@ -2,7 +2,16 @@
 
 目标是让用户在 iPhone 上看见哪些表面需要补拍，回到家在 MacBook 36 GB 或桌面 RTX 3070 上一键完成本地重建，最后在手机漫游中辨认真实面板、字样和接缝。禁用生成式补字作为验收证据。公司 5080 不参与最低配置定义。已确认本机为 M3 Pro、36 GiB 统一内存。完整训练可用预算仍需实测。
 
-## 2026-12-29 · Mac 端补测 STRinGS S2/S3 Apple Vision OCR 与 S1 3070 Ti 复现脚本就绪
+## 2026-12-29 · Mac 端补测 S1/S2/S3 全部竞品 Apple Vision OCR 与 S1 归因加测指南
+
+- **Mac 同口径复核 `S1_bookshelf`（`S1-heldout-RTX5080.zip`，SHA-256 `2ad49788...`，私有产出：`artifacts/studio/private_runs/rtx5080_review_20261229/{mac_ocr_s1_report.json,s1_compact_compare.png,s1_high_compare.png}`）**：
+  - **12/12 交叉核验全为 `0.0000`**：`iRoom E/F`（`seed 42`, `psf_eval=1`）复渲与缓存 `eval_shared_psf1.json` 误差 `+0.0000 dB / +0.00 pp`；5 组 RTX 5080 竞品 × 两套位姿（共 30 张 PNG）与 `runs.csv` 误差全部 **`+0.0000 dB / +0.0000`**。
+  - **Apple Vision OCR / CER（`shared_aligned` 三视角中位数）**：
+    - `iRoom E`（`26.5 MiB`, 1.5k）：`OCR%(子串) 65.6%`、`CER vs GT图 87.4%`、`shPSNR 20.30`、`shSSIM 0.6867`、`roiPSNR 18.44`、`EW 4.30 px`、`sharp 0.307`。
+    - `iRoom F`（`43.1 MiB`, 1.5k）：`OCR%(子串) 75.4%`、`CER vs GT图 83.8%`、`shPSNR 20.65`、`shSSIM 0.6850`、`roiPSNR 18.83`、`EW 4.44 px`、`sharp 0.329`。
+    - 全部 5 组 RTX 5080 竞品：`TG 5×5`（`26.4 MiB`, `29.5%`, `CER vs GT图 95.5%`）、`TG 7×7`（`42.3 MiB`, `29.5%`, `95.5%`）、`A²TG compact`（`26.9 MiB`, `29.5%`, `95.8%`）、`A²TG high`（`43.6 MiB`, `26.2%`, `95.2%`）、`STRinGS`（`116.8 MiB`, `29.5%`, `93.1%`）；`raw_arkit` 下 5 组均停在 `29.5%`。
+  - **肉眼核查（`s1_compact_compare.png` / `s1_high_compare.png`）**：`iRoom E/F` 可辨认绝大多数中文书脊、木纹与左下角金属合页；`TG`、`A²TG` 即使体积升至 `42–44 MiB`，仍仅能稳定识别粗体英文 `Photoshop`，全部中文书脊与木纹明显糊平（其更高 `shSSIM 0.717–0.723` / `EW 3.58–3.82 px` 主要来自平滑背景更顺滑与粗大英文边对比度高）；`STRinGS` 达 `116.8 MiB` 仍糊且带重影。注：`iRoom E/F` 相对 5 条短语（61 字）的 `full_cer_pct` 为 `106.6% / 113.1%`，系额外读出未标注真实书脊中文所致（`ins=47–54`），公平全串指标以 `CER vs GT图`（对比 GT 原图 OCR 77/271/333 字）为准。
+  - **待隔离的 3 项混杂因素与下一步**：当前竞品运行于轨道 A（`2016×1512` 半分辨率静帧）、`1.5k+1.5k` 步 / `test_every=8` 且无 LiDAR 深度先验。下一步在 Windows WSL2（RTX 3070 Ti 或 5080，见 [COMPETITORS.md §6.5](../paper/COMPETITORS.md)）仅需补跑 **2 组“拉满条件”归因对照**（`colmap_vram8g` 上 `7k+7k` 步与 `colmap_full4k` 原生 4K 上 `1.5k+1.5k` / `7k+7k` 步，统一 `--test-every 999999`）即可定论；产品线内核暂不变。
 
 - **Mac 同口径复核 `STRinGS 30k`（私有产出：`artifacts/studio/private_runs/rtx5080_review_20261229/`）**：
   - `S2-final.zip`（SHA-256 `962ccbc9...`）与 `S3-final.zip`（SHA-256 `39e68a10...`）已下载校验；Mac 复算 PSNR/SSIM 与 Windows `comparison.json` 及本地 `eval_shared_psf1.json` 误差均为 **`+0.0000 dB / +0.0000`**。
