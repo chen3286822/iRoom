@@ -169,7 +169,7 @@ conda deactivate
 
 ### 6.3 一键跑通 4 组核心预算预设（`~26.5` 与 `~43 MiB`）
 
-默认 `--test-every 999999` 使用 **83/84 张训练图**（保留索引 0 以确保上游 `valset` 非空）；若要严格复现此前 RTX 5080 短训练的 `test_every=8` 划分，追加 `--test-every 8` 即可。
+默认 `--test-every 999999` 使用 **83/84 张训练图**（保留索引 0 以确保上游 `valset` 非空）；早期 5080 的私有脚本在初始化后将训练索引设为全部 84 张，直接传 `--test-every 8` 会留下 73 张，不能复现该划分。
 
 ```bash
 RUNNER=~/iRoom_code/tools/experiments/s1_competitors_win.py
@@ -213,9 +213,13 @@ gh release create s1-3070-renders-20261229 \
 
 ### 6.5 关键归因加测（给竞品拉满条件：7,000+7,000 步 & 原生 4K 轨道 B）
 
-> 截至 2026-12-29，Mac 同口径复核已证实：在 `S1_bookshelf` `colmap_vram8g`（`2016×1512` 半分辨率静帧、`1.5k+1.5k` 步、`test_every=8`）下，`iRoom E/F` OCR 为 **`65.6% / 75.4%`**（`CER vs GT图 87.4% / 83.8%`），而 `TG 5×5/7×7`、`A²TG compact/high` 和 `STRinGS (116.8 MiB)` 全部停在 **`26.2%–29.5%`**（`CER vs GT图 93.1%–95.8%`）。
+> 截至 2026-12-29，Mac 同口径复核已证实：在 `S1_bookshelf` `colmap_vram8g`（`2016×1512` 半分辨率静帧、`1.5k+1.5k` 步、旧基线手动使用 84/84 张）下，`iRoom E/F` OCR 为 **`65.6% / 75.4%`**（`CER vs GT图 87.4% / 83.8%`），而 `TG 5×5/7×7`、`A²TG compact/high` 和 `STRinGS (116.8 MiB)` 全部停在 **`26.2%–29.5%`**（`CER vs GT图 93.1%–95.8%`）。
 >
-> 为彻底排除“竞品只是没收敛”或“只是吃了半分辨率静帧的亏”，只需补跑下面 **两组隔离对照**（RTX 3070 Ti `sm_86` 与 RTX 5080 `sm_120` 均可；此前 `colmap_full4k` 100 步压测峰值显存约 **`5.6 GiB`**，8 GiB 卡同样有机会跑通；5080 建环境请改用 `CUDA 12.8` + `PyTorch ≥ 2.7 cu128` + `TORCH_CUDA_ARCH_LIST="12.0"`）。
+> 用下面的对照检查步数和静帧分辨率的影响（RTX 3070 Ti `sm_86` 与 RTX 5080 `sm_120` 均可；此前 `colmap_full4k` 100 步压测峰值显存约 **`5.6 GiB`**，8 GiB 卡同样有机会跑通；5080 建环境请改用 `CUDA 12.8` + `PyTorch ≥ 2.7 cu128` + `TORCH_CUDA_ARCH_LIST="12.0"`）。
+
+本次 5080 实测用 83/84 张。A²TG 7k 需显式传 `--upscale-stop-iter 1002`，与 1.5k 同样只在第 500、1,000 步上采样，沿用上游 `examples/fixed_mem_full_eval.py` 的节奏。仍用本项目 high 初始 6×6，并非作者完整 30k+30k 复现。上游 90108a6 的 `strategy/texture.py` 在翻倍时没有按 `max_tex_res` 截断。原 5002 截止的试跑在第六次上采样期间触发本机显存保护，不能当作 CUDA OOM 或已完成的对照。2DGS 预训练没有纹理梯度，脚本将其纹理统计起点移到阶段末尾。
+
+对于步数，优先比较轨道 B 的 1.5k 与 7k。对于分辨率，优先比较 7k 的轨道 A 与 B。与旧轨道 A 1.5k 的比较还涉及训练图数量差异，A²TG 旧基线的细长面片阈值也不同（4.0/0.01，新批次为 6.0/0.05）。只从本机可信训练目录回读上游 YAML 和权重，下载包中的 YAML 仅供文本核对。
 
 ```bash
 RUNNER=~/iRoom_code/tools/experiments/s1_competitors_win.py
@@ -223,7 +227,7 @@ DATA_A=~/iroom_s1_3070/S1/S1_bookshelf/colmap_vram8g   # 轨道 A：2016x1512 �
 DATA_B=~/iroom_s1_3070/S1/S1_bookshelf/colmap_full4k   # 轨道 B：原生 4032x3024 4K 静帧
 EVAL=~/iroom_s1_3070/S1/S1_bookshelf/eval_heldout
 
-# 对照 1（只加步数 + 全训练集 83/84 张）：colmap_vram8g 上跑 7k+7k
+# 对照 1（只加步数 + 83/84 张）：colmap_vram8g 上跑 7k+7k
 WORK_7K=~/iroom_s1_3070/runs_vram8g_7k
 conda activate tg
 python "$RUNNER" run --preset tg_high_7000 --test-every 999999 \
@@ -231,7 +235,7 @@ python "$RUNNER" run --preset tg_high_7000 --test-every 999999 \
 conda deactivate
 
 conda activate a2tg
-python "$RUNNER" run --preset a2tg_high_7000 --test-every 999999 \
+python "$RUNNER" run --preset a2tg_high_7000 --test-every 999999 --upscale-stop-iter 1002 \
   --repo-dir ~/repos/A2TG --data-dir "$DATA_A" --eval-dir "$EVAL" --work-dir "$WORK_7K"
 conda deactivate
 
@@ -255,7 +259,7 @@ python "$RUNNER" run --preset tg_high_7000 --test-every 999999 \
 conda deactivate
 
 conda activate a2tg
-python "$RUNNER" run --preset a2tg_high_7000 --test-every 999999 \
+python "$RUNNER" run --preset a2tg_high_7000 --test-every 999999 --upscale-stop-iter 1002 \
   --repo-dir ~/repos/A2TG --data-dir "$DATA_B" --eval-dir "$EVAL" --work-dir "$WORK_4K_7K"
 conda deactivate
 

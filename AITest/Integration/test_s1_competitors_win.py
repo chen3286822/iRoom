@@ -49,8 +49,9 @@ class TestS1CompetitorsWin(unittest.TestCase):
                 self.assertTrue(pre_cmd[1].endswith("simple_trainer_textured_gaussians.py"))
                 self.assertNotIn("--absgrad", pre_cmd)
             else:
-                self.assertTrue(pre_cmd[1].endswith("examples/trainer.py"))
+                self.assertEqual(Path(pre_cmd[1]), repo / "examples" / "trainer.py")
                 self.assertIn("--absgrad", pre_cmd)
+                self.assertEqual(int(pre_cmd[pre_cmd.index("--upscale-start-iter") + 1]), p["pre_steps"])
 
             model_cmd = build_stage_cmd(
                 python_exe="python",
@@ -71,6 +72,12 @@ class TestS1CompetitorsWin(unittest.TestCase):
                 self.assertIn("--max-tex-res", model_cmd)
                 self.assertIn("--upscale-grad2d", model_cmd)
                 self.assertIn(str(p["upscale_stop_iter"]), model_cmd)
+                fixed = build_stage_cmd(
+                    python_exe="python", repo_dir=repo, preset_name=name, stage="model",
+                    data_dir=data, result_dir=run_dir, pretrained_ckpt=ckpt, upscale_stop_iter=1002,
+                )
+                self.assertEqual(fixed[fixed.index("--upscale-stop-iter") + 1], "1002")
+                self.assertEqual(fixed[fixed.index("--max-steps") + 1], str(p["steps"]))
             else:
                 self.assertNotIn("--max-tex-res", model_cmd)
 

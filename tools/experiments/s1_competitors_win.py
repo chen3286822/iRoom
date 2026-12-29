@@ -156,6 +156,7 @@ def build_stage_cmd(
     result_dir: Path,
     test_every: int = 999_999,
     pretrained_ckpt: Path | None = None,
+    upscale_stop_iter: int | None = None,
 ) -> list[str]:
     """Build exact upstream tyro CLI command list for Stage 1 ('pre') or Stage 2 ('model')."""
     if preset_name not in PRESETS:
@@ -183,7 +184,9 @@ def build_stage_cmd(
             "--strategy.cap-max", str(pts),
         ]
         if method == "a2tg":
-            cmd.append("--absgrad")
+            # 2DGS has no texture gradients. A²TG otherwise logs a missing
+            # grad2d at step 100, even though texture updates are inactive.
+            cmd.extend(["--absgrad", "--upscale-start-iter", str(steps)])
         return cmd
 
     if stage == "model":
@@ -217,7 +220,7 @@ def build_stage_cmd(
                 "--max-tex-res", str(int(p["max_tex_res"])),
                 "--upscale-grad2d", str(p["upscale_grad2d"]),
                 "--upscale-start-iter", "0",
-                "--upscale-stop-iter", str(int(p["upscale_stop_iter"])),
+                "--upscale-stop-iter", str(int(p["upscale_stop_iter"] if upscale_stop_iter is None else upscale_stop_iter)),
                 "--upscale-every", "500",
             ])
         return cmd
@@ -528,7 +531,10 @@ def cmd_render_eval(args: argparse.Namespace) -> None:
 
     from datasets.normalize import transform_cameras
 
-    cfg = yaml.unsafe_load(cfg_path.read_text(encoding="utf-8"))
+    # Both upstream trainers dump vars(cfg), including the strategy object.
+    # Only load the local training output, never configs from downloaded archives.
+    saved = yaml.unsafe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg = mod.Config(**saved) if isinstance(saved, dict) else saved
     if args.data_dir is not None:
         cfg.data_dir = str(Path(args.data_dir).resolve())
     cfg.disable_viewer = True
@@ -545,6 +551,7 @@ def cmd_render_eval(args: argparse.Namespace) -> None:
         cfg.init_type = "sfm"
         cfg.pretrained_path = None
 
+    mod.cfg = cfg  # Match the upstream CLI's module-level configuration.
     runner = mod.Runner(cfg)
     ckpt = torch.load(str(ckpt_path), map_location=runner.device, weights_only=False)
     for k in runner.splats.keys():
@@ -590,7 +597,10 @@ def cmd_render_eval(args: argparse.Namespace) -> None:
                     far_plane=cfg.far_plane,
                     render_mode="RGB+ED",
                 )
-                colors = out[0][0, ..., :3].clamp(0.0, 1.0)
+                colors = out[0][0, ..., :3]
+                if not torch.isfinite(colors).all():
+                    raise ValueError(f"Non-finite RGB in {pose_tag} view {idx}")
+                colors = colors.clamp(0.0, 1.0)
                 pr_u8 = (colors.cpu().numpy() * 255.0).round().astype(np.uint8)
                 Image.fromarray(pr_u8).save(run_dir / f"{pose_tag}_{idx}.png")
 
@@ -633,6 +643,8 @@ def cmd_render_eval(args: argparse.Namespace) -> None:
 def cmd_run(args: argparse.Namespace) -> None:
     preset_name = args.preset
     p = PRESETS[preset_name]
+    if args.upscale_stop_iter is not None and (p["method"] != "a2tg" or args.upscale_stop_iter < 1):
+        raise ValueError("--upscale-stop-iter requires A2TG and a positive step")
     repo_dir = Path(args.repo_dir).resolve()
     data_dir = Path(args.data_dir).resolve()
     eval_dir = Path(args.eval_dir).resolve()
@@ -670,6 +682,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         result_dir=run_dir,
         test_every=args.test_every,
         pretrained_ckpt=pre_expected,
+        upscale_stop_iter=args.upscale_stop_iter,
     )
     print(f"[Stage-2 RUN] {preset_name} -> {run_dir}", flush=True)
     sec, peak = _run_and_log(model_cmd, run_dir / "train.log", cwd=work_dir)
@@ -681,6 +694,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         "method": p["method"],
         "data_dir": str(data_dir),
         "test_every": int(args.test_every),
+        "upscale_stop_iter": args.upscale_stop_iter or p.get("upscale_stop_iter"),
         "pre_seconds": pre_sec,
         "pre_peak_MiB": pre_peak,
         "seconds": sec,
@@ -756,7 +770,7 @@ def package_runs(work_dir: Path, out_zip: Path, sums_path: Path | None = None) -
         raise RuntimeError(f"No completed run folders with scores.json found under {work_dir}")
 
     lines = [
-        "# S1_bookshelf RTX 3070 Ti (8 GiB) Render Package",
+        "# S1_bookshelf Render Package",
         "",
         "Contains held-out renders (`shared_aligned_{0,1,2}.png`, `raw_arkit_{0,1,2}.png`),",
         "`scores.json`, `stats.json`, `cfg.yml`, and logs. Model weights (`.pt`/`.ply`) are excluded.",
@@ -812,6 +826,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--work-dir", required=True)
     p_run.add_argument("--pre-dir", default=None)
     p_run.add_argument("--test-every", type=int, default=999_999)
+    p_run.add_argument("--upscale-stop-iter", type=int, help="A2TG only. Use 1002 for the fixed-memory two-upscale schedule.")
     p_run.add_argument("--force-pre", action="store_true")
     p_run.set_defaults(func=cmd_run)
 

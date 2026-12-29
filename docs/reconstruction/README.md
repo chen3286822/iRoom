@@ -2,6 +2,21 @@
 
 目标是让用户在 iPhone 上看见哪些表面需要补拍，回到家在 MacBook 36 GB 或桌面 RTX 3070 上一键完成本地重建，最后在手机漫游中辨认真实面板、字样和接缝。禁用生成式补字作为验收证据。公司 5080 不参与最低配置定义。已确认本机为 M3 Pro、36 GiB 统一内存。完整训练可用预算仍需实测。
 
+## 2026-12-29 · S1 六项归因加测完成
+
+[私有 Release](https://github.com/chen3286822/iRoom-data/releases/tag/s1-controls-20261229) 三份正式 `*_renders.zip` 分目录解压，排除重复的 4of6 阶段包。六项均在 RTX 5080 训练并回读，83/84 张，未新增 153。36 张留出 PNG 经 Mac 评测脚本的 Python 部分复算，整图与区域 PSNR、SSIM 最大绝对偏差低于 1e-12。未在 Windows 运行 Apple Vision。
+
+|静帧|两阶段步数|模型|MiB|PSNR|SSIM|区域 PSNR|区域 SSIM|边宽 px|锐度比|
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+|2016×1512|7k+7k|TG|42.32|21.805|0.7446|18.851|0.6685|2.76|0.449|
+|2016×1512|7k+7k|A²TG|44.96|21.605|0.7390|18.944|0.6679|3.12|0.425|
+|4032×3024|1.5k+1.5k|TG|42.32|21.246|0.7209|18.756|0.6240|3.62|0.353|
+|4032×3024|1.5k+1.5k|A²TG|40.93|20.749|0.7131|18.279|0.6124|4.00|0.333|
+|4032×3024|7k+7k|TG|42.32|21.728|0.7425|18.828|0.6718|2.86|0.442|
+|4032×3024|7k+7k|A²TG|41.83|21.352|0.7376|18.892|0.6641|3.39|0.420|
+
+表中为冻结对齐三视角中位数。A²TG 的 5002 截止试跑因显存保护停止，正式结果按[协议 §6.5](../paper/COMPETITORS.md)固定为两次上采样。旧短训练为 84/84 张。轨道 A TG 最终视频导出失败后从权重重做留出评测，显存和时间来自上游训练器，其他项为设备采样与进程时间，不宜直接比较。下一步在 Mac 对两项新增 A²TG 7k 结果补 OCR/CER。未验证 8 GiB 或作者完整预算。
+
 ## 2026-12-29 · Mac 端补测 S1/S2/S3 全部竞品 Apple Vision OCR 与 S1 归因加测指南
 
 - **Mac 同口径复核 `S1_bookshelf`（`S1-heldout-RTX5080.zip`，SHA-256 `2ad49788...`，私有产出：`artifacts/studio/private_runs/rtx5080_review_20261229/{mac_ocr_s1_report.json,s1_compact_compare.png,s1_high_compare.png}`）**：
@@ -13,13 +28,13 @@
   - **肉眼核查（`s1_compact_compare.png` / `s1_high_compare.png`）**：`iRoom E/F` 可辨认绝大多数中文书脊、木纹与左下角金属合页；`TG`、`A²TG` 即使体积升至 `42–44 MiB`，仍仅能稳定识别粗体英文 `Photoshop`，全部中文书脊与木纹明显糊平（其更高 `shSSIM 0.717–0.723` / `EW 3.58–3.82 px` 主要来自平滑背景更顺滑与粗大英文边对比度高）；`STRinGS` 达 `116.8 MiB` 仍糊且带重影。注：`iRoom E/F` 相对 5 条短语（61 字）的 `full_cer_pct` 为 `106.6% / 113.1%`，系额外读出未标注真实书脊中文所致（`ins=47–54`），公平全串指标以 `CER vs GT图`（对比 GT 原图 OCR 77/271/333 字）为准。
   - **待隔离的 3 项混杂因素与下一步**：当前竞品运行于轨道 A（`2016×1512` 半分辨率静帧）、`1.5k+1.5k` 步 / `test_every=8` 且无 LiDAR 深度先验。下一步在 Windows WSL2（RTX 3070 Ti 或 5080，见 [COMPETITORS.md §6.5](../paper/COMPETITORS.md)）仅需补跑 **2 组“拉满条件”归因对照**（`colmap_vram8g` 上 `7k+7k` 步与 `colmap_full4k` 原生 4K 上 `1.5k+1.5k` / `7k+7k` 步，统一 `--test-every 999999`）即可定论；产品线内核暂不变。
 - **`S1_bookshelf` 拉满条件归因对照定论（`s1-controls-20261229` · `S1_controls_progress_4of6.zip`，SHA-256 `e7d0b193...`，私有产出：`artifacts/studio/private_runs/rtx5080_review_20261229/s1_controls/eval_progress_4of6/`，已去重）**：
-  - 统一使用 `83/84` 训练图（`--test-every 999999`），在 RTX 5080 上跑完 4/6 组（`TG 7×7` 全部 4 组条件 + `A²TG high` 原生 4K `1.5k+1.5k`），经 [eval_competitor_renders_mac.py](../../tools/experiments/eval_competitor_renders_mac.py) 同口径评测（`shared_aligned` 三视角中位数）：
+  - 统一使用 `83/84` 训练图（`--test-every 999999`），在 RTX 5080 上首批跑完 4/6 组（`TG 7×7` 三组新增条件 + `A²TG high` 原生 4K `1.5k+1.5k`），经 [eval_competitor_renders_mac.py](../../tools/experiments/eval_competitor_renders_mac.py) 同口径评测（`shared_aligned` 三视角中位数）：
     - `TG 7×7`（轨道 B 原生 4K, `1.5k+1.5k`, `42.3 MiB`, `492 s`, 峰值显存 `10.3 GiB`）：`PSNR 21.25`、`SSIM 0.7209`、`EW 3.62 px`、**`OCR 29.5%` / `CER vs GT图 95.2%`**（相对轨道 A `29.5% / 95.5%` 几乎零提升）。
     - `A²TG high`（轨道 B 原生 4K, `1.5k+1.5k`, `40.9 MiB`, `564 s`, 峰值显存 `10.4 GiB`）：`PSNR 20.75`、`SSIM 0.7131`、`EW 4.00 px`、**`OCR 29.5%` / `CER vs GT图 95.9%`**。
     - `TG 7×7`（轨道 A `2016×1512`, **`7k+7k`**, `42.3 MiB`, `1,173 s`, 峰值显存 `1.7 GiB`）：`PSNR 21.80`、`SSIM 0.7446`、`EW 2.76 px`、`Sharp 0.449`、**`OCR 36.1%` / `CER vs GT图 90.4%`**（`raw_arkit 36.1% / 92.3%`）。
     - `TG 7×7`（轨道 B **原生 4K, `7k+7k`**, `42.3 MiB`, **`2,388 s`**, 峰值显存 **`11.1 GiB`**）：`PSNR 21.73`、`SSIM 0.7425`、`EW 2.86 px`、`Sharp 0.442`、`FFT 0.569 / 0.128`、**`OCR 37.7%` / `CER vs GT图 92.6%`**（`raw_arkit 41.0% / 91.1%`）。
   - **关键定论（`compare_progress_4of6_p1.png` / `p2.png`）**：① 已排除“半分辨率静帧”“`test_every=8`”与“1.5k 未收敛”三项主混杂——即使拉满原生 4K、`7k+7k`（11.3× 训练耗时、11.1 GiB 显存），`TG 7×7` 的中文书脊 OCR 仍落后 `iRoom F_chroma`（`43.1 MiB`, `211 s`, **`77.0%` / `CER vs GT图 78.1%`**）近 **`40 pp`**（且 `WOW! Photoshop` 断字、中文笔画崩溃、木纹发糊）；② **反直觉度量发现**：`TG 7×7 (7k+7k)` 在 `PSNR/SSIM/EdgeW/Sharp/FFT` 等全部传统指标上大幅领先，但密集文字可读性不足我们一半，证实传统指标对文字重建严重失真。
-  - **尚待核验**：RTX 5080 剩余 2/6 组 `A²TG high 7k+7k` 收尾；LiDAR 先验差异需在后续论文中诚实说明或做对照；跨场景泛化须按 [CAPTURE_CHECKLIST_8SCENES.md](../paper/CAPTURE_CHECKLIST_8SCENES.md) 补采 6–8 个独立文字场景验证。
+  - **尚待核验**：两组 `A²TG high 7k+7k` 的 Mac OCR/CER；LiDAR 先验差异需在后续论文中诚实说明或做对照；跨场景泛化须按 [CAPTURE_CHECKLIST_8SCENES.md](../paper/CAPTURE_CHECKLIST_8SCENES.md) 补采 6–8 个独立文字场景验证。
 - **Mac 端并行完成的三项任务（代码完成 / 单测与 `108/108` 梯度检验通过 / 真实扫描 `seed 42` 验证，未改动产品默认路径、未自动推送）**：
   1. **一键竞品回读脚本 + 8 场景采集清单**：新增 [eval_competitor_renders_mac.py](../../tools/experiments/eval_competitor_renders_mac.py)（单测 [test_eval_competitor_renders_mac.py](../../AITest/Integration/test_eval_competitor_renders_mac.py) **2/2 通过**，`0.026 s`）与 [CAPTURE_CHECKLIST_8SCENES.md](../paper/CAPTURE_CHECKLIST_8SCENES.md)。
   2. **平滑墙面彩色斑点根因定位与零均值色度正则修复（私有产出：`artifacts/studio/private_runs/paper_v2_chroma_diag/`）**：
