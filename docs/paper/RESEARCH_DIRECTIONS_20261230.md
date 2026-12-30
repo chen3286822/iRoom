@@ -117,8 +117,52 @@
 
 ---
 
-## 七、验证状态台账（平台边界）
+## 七、Mac 端 P0-3 双引擎 OCR 正面对决、`V2 + E1` 与 `E3-MultiChart v2` 实测（2026-12-30 · 经审计口径收紧）
+
+> 全部实验在 Apple M3 Pro (36 GiB Metal) 完成，使用与 Windows 同版本的 `rapidocr-onnxruntime==1.4.4` + macOS Apple Vision OCR（零锐化/零放大/零后处理，严格同源 ROI 裁图）。私有完整产物归档于 `iRoom-data/mac/{S1_bookshelf,S2_tea_table,S3_sideboard}/`（本节不含任何私有图像/权重）。
+> **重要口径修正**：① 全部 `E3-MultiChart v2` 结果均启用了 `bg_composited=true`（`S1/S3` 叠加 `V2 F_chroma`，`S2` 叠加 Win `2DGS 7k`），且当前 Z-buffer **仅处理 chart-vs-chart 遮挡**，尚未读取高斯背景深度；下方分别列出 **Atlas 增量体积/耗时** 与 **叠加背景的估算总体积**（尚未统一序列化单文件）；② `OCR%` 为 14 条目标短语 / 133 字 / 9 视角的子串加权恢复率，不等同于整句/逐行人工准确率或扫码解码率。
+
+### 7.1 三场景核心对照（`shared_aligned` 三视角中位数）
+
+| 场景 | 方法 | Atlas 增量 MiB / s | 背景 MiB（估算总计） | PSNR | EW px | Vision OCR% / Zh% | RapidOCR% / Zh% | 说明 |
+|---|---|---:|---:|---:|---:|---|---|---|
+| `S1_bookshelf` | `GT 原图` | — | — | — | 1.25 | `96.7% / 94.7%` | `86.9% / 100.0%` | 评测上限（`v0` 运动模糊） |
+| `S1_bookshelf` | **`E3-MultiChart v2 Top1`** | `1.92 / 12.0` | `43.10 (~45.02)` | 17.61 | **`1.44`** | **`96.7% / 94.7%`** | **`78.7% / 86.8%`** | 背景 `V2 F_chroma`（211.2 s），覆盖 `29.7%` |
+| `S1_bookshelf` | `E3-MultiChart v2 Top4` | `1.87 / 13.1` | `43.10 (~44.97)` | 18.48 | 2.68 | `78.7% / 65.8%` | **`80.3% / 68.4%`** | 存在轻微 1–2 mm 多视角重影 |
+| `S1_bookshelf` | `iRoom V2 F_chroma` | — | `43.10` (`211.2 s`) | 20.58 | 4.46 | **`77.0% / 68.4%`** | `60.7% / 55.3%` | 三视角双引擎均稳胜 `TG16 4K` |
+| `S1_bookshelf` | `iRoom V2 F_chroma+E1` | — | `43.10` (`131.0 s`) | 19.36 | 5.49 | `72.1% / 68.4%` | `59.0% / 39.5%` | 快 38%，缺 RGB-D 覆盖导致略降 |
+| `S1_bookshelf` | `TG 16×16 4K 7k (disk i8)` | — | `47.79` (S2 `1,719 s`) | 21.77 | 2.58 | `54.1% / 39.5%` | `36.1% / 18.4%` | 满容量原生 4K 混训 |
+| `S1_bookshelf` | `E1 纯4K静帧 TG16` | — | `47.79*` (S2 `~1,728 s`) | 21.28 | 2.00 | `54.1% / 39.5%` | **`52.5% / 36.8%`** | 与 `V2 F_chroma` 差距收窄至 `8.2 pp` |
+| `S1_bookshelf` | `A²TG 等纹素 7k (disk i8)` | — | `49.56` | 21.86 | 2.97 | `44.3% / 28.9%` | `32.8% / 13.2%` | `11.47M` 纹素 |
+| `S1_bookshelf` | `STRinGS 3k` | — | `116.79` | 18.14 | 2.95 | `29.5% / 0.0%` | `29.5% / 0.0%` | — |
+| `S2_tea_table` | `GT 原图` | — | — | — | 1.03 | `92.9% / 84.2%` | `100.0% / 100.0%` | `rotate_ccw=270°` |
+| `S2_tea_table` | **`E3-MultiChart v2 Top1`** | `3.48 / 25.0` | `9.79 (~13.27)` | 15.30 | **`2.02`** | **`69.0% / 63.2%`** | **`92.9% / 89.5%`** | 背景 Win `2DGS`，覆盖 `84.1%`；整短语 `Vis 0/4, Rap 1–2/4` |
+| `S2_tea_table` | `E3-MultiChart v2 Top4` | `3.31 / 31.9` | `9.79 (~13.10)` | 16.37 | 3.67 | `40.5% / 31.6%` | `59.5% / 52.6%` | 无对角撕裂 |
+| `S2_tea_table` | `iRoom V2 F+E1` | — | `40.32` (`179.5 s`) | 18.67 | 5.83 | `16.7% / 0.0%` | `30.9% / 15.8%` | 较 `V2 F`（`11.9%/19.1%`）+11.8 pp Rap OCR，快 37% |
+| `S2_tea_table` | `STRinGS 30k / 2DGS / TG16 3k` | — | `9.8–179.7` | 19.8–21.3 | 5.8–6.6 | `0.0% / 0.0%` | `0.0% / 0.0%` | 尚缺 `S2` `TG16 4K 7k+7k` 强基线 |
+| `S3_sideboard` | `iRoom V2 F` / `F_chroma+E1` | — | `36.52` (`240 / 147 s`) | `20.36 / 20.56` | `6.00 / 5.54` | `16.7% / 6.7%` | `0.0% / 0.0%` | **边界/混合结果**：`E1` 拉高 `fft_hi 2.41×`，但 `V2 F` Vis 更高且 `F_chroma` Rap `3.3%→0%` |
+| `S3_sideboard` | `E3-MultiChart v2 Top1` | `2.00 / 15.7` | `36.52 (~38.52)` | 19.80 | 6.36 | `0.0% / 0.0%` | `3.3% / 0.0%` | **负结果/边界**：曲面瓶罐 `roi_cov=0.002`，全图 PSNR `-0.5 dB` |
+| `S3_sideboard` | `STRinGS 30k` | — | `30.82` | 20.41 | 4.87 | `0.0% / 0.0%` | `0.0% / 0.0%` | — |
+
+### 7.2 关键统计证据、审稿风险与收紧后的论文定位
+- **暂定收敛方向**：*Legibility-Aware Hybrid Reconstruction from Handheld RGB-D Captures*（暂不把 `Sharpness-Gated`、`MultiChart` 或 `V2` 写死在标题中，待消融确认不可替代组件）。
+- **稳健度量结论**：传统全图指标（`PSNR/SSIM`）无法可靠预测细粒度文字可读性——`S2` `PSNR vs Vision OCR ρ = -0.853`（去 `E3` 后 `-0.639`），`S1` `ρ = -0.213`（去 `E3` 后 `+0.006`），`S3` `+0.274`；且 `S2 E3 Top1` 的 `PSNR 15.30 dB` 下降需分解为几何/遮挡/曝光/视角跳变误差。
+- **跨平台 RapidOCR 核验**：`S1` 全部 6 组竞品/GT `ΔPSNR = 0.0000`，`TG 16×16 半/4K`、`A²TG iso`、`TG 7×7 30k`、`V1 nolidar`、`GT` `ΔOCR = 0.00 pp`（**`win_v1_cuda_lidar` `+1.64 pp`**）。
+- **创新性查重边界**：必须正面对比 `Let There Be Color!`（ECCV 2014，全局视角选择纹理映射）、`Hybrid Mesh-Gaussian`（IJCAI 2025）与 `STRinGS`（WACV 2026）；单独替换平面纹理/烤图/MRF 均不足以构成顶会创新，核心突破点应聚焦 **面向局部可读性的自适应表征选择与预算分配**。
+
+### 7.3 审计对齐的下一步行动计划（P0 → P4）
+1. **P0（最优先）**：统一背景与全成本混合消融矩阵（`S1/S2/S3`）：`V2 F`、`V2 F+E1`、`2DGS+MC`、`V2 F+MC`、`V2 F+E1+MC`、`MC-only`、传统 Mesh+Texture、最佳训练照片重投影。
+2. **P1**：强竞品补齐（`Let There Be Color!` 全局选图纹理烘焙、`Hybrid Mesh-Gaussian`、`S2` `TG16 4K 7k+7k`、`V2` 有无 LiDAR 对称消融）。
+3. **P2**：`MultiChart` 消缝矩阵（`Top1`、`Top4`、Potts MRF、梯度感知 graph-cut、局部几何配准+graph-cut、Poisson）。
+4. **P3**：统一 `CAPTURE_CHECKLIST_8SCENES.md` 与 `experiments.md`（12+ 留出视角 + 漫游路径），将 `S1–S3` 归为开发集，冻结后采集 6–8 个独立新场景 + 3 种子 + 公开基准，并补人工逐行 CER / 整词完全正确率 / QR & 条码解码率 / 盲测人类抄录。
+5. **P4**：高斯+图集联合深度 Z-buffer 混合渲染器、统一序列化文件格式与 Mac/iPhone/RTX 3070 端到端性能验证。
+
+---
+
+## 八、验证状态台账（平台边界）
 
 - **代码完成 & 单测通过（Windows）**：`test_s1_attribution_eval.py`、`test_s1_competitors_win.py`、`test_p0_int8_codec.py`。
-- **Windows RTX 5080 已实测（全程 `0` 次新增 `nvlddmkm` 153 事件）**：Phase 1 取证（`S1/S2/S3`）、`S1` 全部 `E1–E5` 探针、`S2` Stage-1 `2DGS 7k` + `TG16 混合 3k` + `E1 3k` + `E3v3/E3 h128` 冻结验证、统一 `RapidOCR PP-OCRv4` 评测与 4 张对比/Pareto 图（均已人工/视觉检查，无镜框人脸泄漏）。
-- **未在 Windows 验证（待回 Mac / 真机补齐）**：macOS Apple Vision OCR、`iRoom V2`（`E / F / F_chroma`）同引擎终局对照、V2 消融（P1）、V2 LiDAR 消融（P2）、Xcode / Metal 编译与 iPhone LiDAR 真机采集。
+- **代码完成 & 单测/GPU 梯度核对通过（Mac）**：`test_mac_p0_dual_ocr.py`、`test_e3_multichart_atlas.py`、`test_eval_competitor_renders_mac.py` 及 `IROOM_RUN_GPU_TESTS=1 test_paper_eval_mac`（**8/8，含 `108/108` FP32 梯度检验**）。
+- **Windows RTX 5080 已实测（全程 `0` 次新增 `nvlddmkm` 153 事件）**：Phase 1 取证（`S1/S2/S3`）、`S1` 全部 `E1–E5` 探针、`S2` Stage-1 `2DGS 7k` + `TG16 混合 3k` + `E1 3k` + `E3v3/E3 h128` 冻结验证、统一 `RapidOCR PP-OCRv4` 评测与 4 张对比/Pareto 图（无镜框人脸泄漏）。
+- **Mac M3 Pro 已实测**：P0-3 双引擎 OCR（Apple Vision + RapidOCR `1.4.4`）主对照（`S1/S2/S3`）、`V2 + E1`（`--stage2-stills-only 1`）三场景训练评测、`E3-MultiChart v2`（`top_k=1/4`）三场景真实落盘烘焙评测与无隐私裁图核查。
+- **未验证（待下一步）**：统一背景/全成本混合矩阵与统一单文件序列化、高斯–图集联合深度遮挡、传统 Mesh+Texture / `Hybrid Mesh-Gaussian` 竞品、Windows CUDA `--stage2-stills-only`、MRF 消缝、6–8 个独立新场景采集与多种子/扫码/人工 CER 统计、Xcode / iPhone LiDAR 真机采集与漫游端到端性能。

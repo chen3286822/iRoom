@@ -417,6 +417,8 @@ struct TrainConfig {
     var rdNyqFactor: Float = 0.45       // allow resolution r only if maxNyquist >= rdNyqFactor * r
     var rdNyqSplit: UInt32 = 0          // 1 = Nyquist-excess coplanar 2x2 tangent quad split when N_opt > 42
     var rdMaxSplitParents: Int = 2000   // max parent surfels quad-split (adds <= 3 * maxParents splats)
+    // Sharpness-gated Stage-2 (E1): restrict Stage-2 texture opt & RD diag exclusively to 4K stills
+    var stage2StillsOnly: UInt32 = 0
 }
 
 final class MetalTrainer {
@@ -1481,8 +1483,13 @@ final class MetalTrainer {
             cmd.waitUntilCompleted()
         }
 
+        let hasAnyStill = views.contains { $0.meta.is_still ?? false }
+        let stillsOnlyDiag = (cfg.stage2StillsOnly != 0) && hasAnyStill
         for (vIdx, view) in views.enumerated() {
             let m = view.meta
+            if stillsOnlyDiag && !(m.is_still ?? false) {
+                continue
+            }
             let vm = viewMatsOverride?[vIdx] ?? view.viewMat
             if let fs = view.fullStill, let cropBuf = scratchCropBuf, let dB = scratchDummyDepth, let mB = scratchDummyMask {
                 // Tile full 4K still across 4x3 grid (100% spatial coverage!)
@@ -2573,6 +2580,8 @@ func runTrain(_ cfg: TrainConfig) throws {
         let activeStillProb: Float
         if hasTex && cfg.texFreezeGeom && step < cfg.texStart {
             activeStillProb = step > 120 ? min(cfg.stillProb, 0.15) : 0.0
+        } else if hasTex && cfg.stage2StillsOnly != 0 && step >= cfg.texStart && !stillViewIdx.isEmpty {
+            activeStillProb = 1.0
         } else {
             activeStillProb = step > 120 ? cfg.stillProb : 0.0
         }
@@ -3073,6 +3082,7 @@ while i < args.count {
     case "--rd-nyq-factor": cfg.rdNyqFactor = Float(args[i+1])!; i += 2
     case "--rd-nyq-split": cfg.rdNyqSplit = UInt32(args[i+1])!; i += 2
     case "--rd-max-split-parents": cfg.rdMaxSplitParents = Int(args[i+1])!; i += 2
+    case "--stage2-stills-only": cfg.stage2StillsOnly = UInt32(args[i+1])!; i += 2
     case "--opac-bin-lambda": cfg.opacBinLambda = Float(args[i+1])!; i += 2
     case "--export-every": cfg.exportEvery = Int(args[i+1])!; i += 2
     default:

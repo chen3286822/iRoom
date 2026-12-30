@@ -1,0 +1,123 @@
+"""Unit tests for E3-MultiChart RANSAC multi-plane atlas & Z-buffered compositing."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from tools.experiments.e3_multichart_atlas import (
+    bake_multichart_textures,
+    extract_multichart_planes,
+    load_multichart_atlas,
+    render_multichart_view,
+    save_multichart_atlas,
+)
+
+
+def _look_at_w2c(cam_pos: np.ndarray, target: np.ndarray) -> np.ndarray:
+    fwd = target - cam_pos
+    fwd /= np.linalg.norm(fwd)
+    up_ref = np.array([0.0, 1.0, 0.0])
+    right = np.cross(fwd, up_ref)
+    right /= np.linalg.norm(right)
+    down = np.cross(fwd, right)
+    R = np.stack([right, down, fwd], axis=0)
+    t = -R @ cam_pos
+    w2c = np.eye(4, dtype=np.float64)
+    w2c[:3, :3] = R
+    w2c[:3, 3] = t
+    return w2c
+
+
+def _synth_stepped_scene_image(w2c: np.ndarray, intr: tuple[float, float, float, float], w: int, h: int) -> np.ndarray:
+    """Render a ground-truth 2-plane stepped scene: table z=0.0, elevated box top z=-0.03 (3 cm closer)."""
+    fx, fy, cx, cy = intr
+    R, t = w2c[:3, :3], w2c[:3, 3]
+    cam_c = -R.T @ t
+    yy, xx = np.mgrid[0:h, 0:w]
+    dirs_w = np.stack([(xx - cx) / fx, (yy - cy) / fy, np.ones_like(xx, dtype=np.float64)], axis=-1) @ R
+    img = np.full((h, w, 3), 25, dtype=np.uint8)
+
+    # Table plane z=0.0, |x|<=0.25, |y|<=0.20 (blue/white stripes)
+    denom = dirs_w[..., 2]
+    t0 = (0.0 - cam_c[2]) / np.where(np.abs(denom) > 1e-6, denom, 1e-6)
+    p0 = cam_c[None, None, :] + t0[..., None] * dirs_w
+    m0 = (t0 > 0.1) & (np.abs(p0[..., 0]) <= 0.25) & (np.abs(p0[..., 1]) <= 0.20)
+    stripe0 = (np.floor((p0[..., 0] + 0.5) / 0.025).astype(np.int32) % 2) == 0
+    img[m0 & stripe0] = (210, 220, 240)
+    img[m0 & (~stripe0)] = (60, 100, 190)
+
+    # Elevated box top z=-0.03 (3 cm closer to camera at z=-0.6), |x|<=0.08, |y|<=0.06 (red/white checker)
+    t1 = (-0.03 - cam_c[2]) / np.where(np.abs(denom) > 1e-6, denom, 1e-6)
+    p1 = cam_c[None, None, :] + t1[..., None] * dirs_w
+    m1 = (t1 > 0.1) & (t1 < t0) & (np.abs(p1[..., 0]) <= 0.08) & (np.abs(p1[..., 1]) <= 0.06)
+    chk = ((np.floor((p1[..., 0] + 0.5) / 0.015).astype(np.int32) + np.floor((p1[..., 1] + 0.5) / 0.015).astype(np.int32)) % 2) == 0
+    img[m1 & chk] = (240, 240, 240)
+    img[m1 & (~chk)] = (220, 50, 50)
+    return img
+
+
+class TestE3MultiChartAtlas(unittest.TestCase):
+    def test_parallel_stepped_planes_baking_roundtrip_and_fallback(self) -> None:
+        rng = np.random.default_rng(7)
+        # Base plane z=0.0 (1200 pts) + elevated 3 cm box top z=-0.03 (600 pts)
+        gx, gy = np.meshgrid(np.linspace(-0.22, 0.22, 40), np.linspace(-0.18, 0.18, 30))
+        pts_base = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)])
+        bx, by = np.meshgrid(np.linspace(-0.075, 0.075, 25), np.linspace(-0.055, 0.055, 24))
+        pts_box = np.column_stack([bx.ravel(), by.ravel(), np.full(bx.size, -0.03)])
+        pts = np.vstack([pts_base, pts_box]) + rng.normal(0, 0.0005, (gx.size + bx.size, 3))
+
+        cam_positions = [
+            np.array([-0.15, -0.05, -0.55]),
+            np.array([0.0, 0.0, -0.55]),
+            np.array([0.15, 0.05, -0.55]),
+        ]
+        intr = (520.0, 520.0, 200.0, 150.0)
+        views = []
+        for i, cp in enumerate(cam_positions):
+            w2c = _look_at_w2c(cp, np.array([0.0, 0.0, 0.0]))
+            views.append({
+                "name": f"still_{i}.jpg",
+                "R": w2c[:3, :3],
+                "t": w2c[:3, 3],
+                "cam_c": cp,
+                "fx": intr[0], "fy": intr[1], "cx": intr[2], "cy": intr[3],
+                "image": _synth_stepped_scene_image(w2c, intr, 400, 300),
+            })
+
+        charts = extract_multichart_planes(
+            pts, np.stack(cam_positions),
+            max_planes=4, dist_thresh_m=0.005, min_inliers=200,
+            texel_mm=2.0, max_chart_dim=512, support_bin_m=0.02, support_dilate=0, seed=42,
+        )
+        self.assertEqual(len(charts), 2)
+        zs = sorted(float(c.origin[2]) for c in charts)
+        self.assertAlmostEqual(zs[0], -0.03, delta=0.002)
+        self.assertAlmostEqual(zs[1], 0.00, delta=0.002)
+
+        bake_multichart_textures(charts, views, top_k=3, min_cos_theta=0.4, occlusion_eps_m=0.005)
+        with tempfile.TemporaryDirectory() as td:
+            adir = Path(td) / "atlas"
+            meta = save_multichart_atlas(charts, adir, jpeg_quality=95)
+            self.assertGreater(meta["disk_bytes"], 0)
+            reloaded = load_multichart_atlas(adir)
+            self.assertEqual(len(reloaded), 2)
+
+            # Novel oblique viewpoint tests parallax correctness on elevated 3 cm box
+            novel_w2c = _look_at_w2c(np.array([0.12, -0.10, -0.52]), np.array([0.0, 0.0, 0.0]))
+            gt = _synth_stepped_scene_image(novel_w2c, intr, 400, 300)
+            bg = np.full((300, 400, 3), 25, dtype=np.uint8)
+            pred, _, hit = render_multichart_view(reloaded, novel_w2c, intr, 400, 300, background_rgb=bg)
+            self.assertGreater(float(hit.mean()), 0.2)
+            # Outside chart hits must match background cleanly
+            self.assertTrue(np.all(pred[~hit] == 25))
+            # Interior box & table reconstruction error must be very small (no 3 cm parallax tearing!)
+            mae = float(np.mean(np.abs(pred[hit].astype(np.float32) - gt[hit].astype(np.float32))))
+            self.assertLess(mae, 18.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
