@@ -6,6 +6,10 @@ iPhone 扫描房间，在配对的 Mac 保存场景和家具库存。App 与 Web
 
 [开发交接：iPhone 本地优先、NAS 断点续传与 Mac Studio](docs/local-first-studio.md)
 
+> **论文发表分支与私有数据仓库 / Paper Branch & Private Data Repo**：
+> - 本分支 `paper/publication` 专门用于论文研究与实验复现。
+> - 私有数据集、原始 `.iroomscan` 扫描、基准包与双端（`win/`、`mac/`）实验产物统一直接通过 Git 提交至关联私有仓库 [`chen3286822/iRoom-data`](https://github.com/chen3286822/iRoom-data)（本地路径 `D:\GitProjects\iRoom-data`），**不再使用 GitHub Releases 上传**；历史 7 个 Release 已迁移回 Git 并对单文件 > `45 MiB` 采用无损分片（`scripts/chunks.py`）。
+
 > **学术著作权与引用声明 / Academic Rights & Citation Notice**：`docs/paper/` 下的研究论文预印稿（*Band-Limited Adaptive Textured Surfels*，作者 Feifei Chen，ORCID `0009-0001-3392-415X`）及配套实验算法代码均受著作权保护，**保留所有权利（All Rights Reserved）**，仅允许非商业学术审阅与规范引用。详见 [docs/paper/ACADEMIC_RIGHTS.md](docs/paper/ACADEMIC_RIGHTS.md) 与 [CITATION.cff](CITATION.cff)。
 
 ## 第一人称漫游

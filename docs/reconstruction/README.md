@@ -2,6 +2,24 @@
 
 目标是让用户在 iPhone 上看见哪些表面需要补拍，回到家在 MacBook 36 GB 或桌面 RTX 3070 上一键完成本地重建，最后在手机漫游中辨认真实面板、字样和接缝。禁用生成式补字作为验收证据。公司 5080 不参与最低配置定义。已确认本机为 M3 Pro、36 GiB 统一内存。完整训练可用预算仍需实测。
 
+跨会话先检查 git 状态和本表。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。
+
+## 2026-12-30 · 论文分支 `paper/publication`、`iRoom-data` Git 直传迁移与 S1 P0-1 / P0-2 完成（RTX 5080，0 次 153 事件）
+
+- **分支与私有数据仓库（已完成并校验）**：
+  - 已在 `iRoom` 基于 `main`（`7eff16d`）创建论文发表专用分支 **`paper/publication`**（`main` 未改动）。
+  - 私有仓库 [`chen3286822/iRoom-data`](https://github.com/chen3286822/iRoom-data)（本地 `D:\GitProjects\iRoom-data`）已切换为 **Git 直传模式（停用 GitHub Releases）**，按 `datasets/`、`win/`、`mac/` 与场景/算法分层，新增纯标准库分片/还原/校验工具 `scripts/chunks.py`（单文件 > `45 MiB` 无损分片，提交门禁 `48 MiB`）。
+  - 全部 **7 个历史 GitHub Releases** 及 **P0-1 / P0-2** 产物已逐字节 SHA-256 校验迁回 `iRoom-data` `main`（1,523 个文件、`4,155.65 MiB`、`9` 个分片清单与 `1,134` 条 `SHA256SUMS.txt` 全通过）；双方 `README.md` 均已相互标注关联关系。
+- **P0-1 回传完成（无需重训）**：`TG 16×16 7k`（FP32/int8）、`TG 7×7 30k+30k`（7k/15k/30k FP32/int8）、`iRoom V1 CUDA`（LiDAR/无 LiDAR，含 `model_single.splat`）、`T1/T3/A1/A3` int8 审计与 P1 报告全部已提交至 `iRoom-data/win/S1_bookshelf/`。
+- **P0-2 最强竞品公平对照与真实落盘 `int8` 回读完成（RTX 5080，驱动 `621.47`，全程 10 项任务 `nvlddmkm` 13/14/153/4101 新增 `0` 次，最高温度 `57.98°C`，最低剩余显存 `4,828 MiB`）**：
+  - 新增真实落盘 `int8` 序列化/回读评测器 [p0_int8_codec.py](../../tools/experiments/p0_int8_codec.py)（`IRQC01` `.iq8`，区分 FP32 `.pt`、实际落盘 `FP32geom+i8` / `IRGS2+i8` 与理论估算 `RGB+i8`），单测 [test_p0_int8_codec.py](../../AITest/Integration/test_p0_int8_codec.py) **3/3 通过**；私有报告：`artifacts/studio/private_runs/s1_p0_fairness_20261230/P0_FAIRNESS_REPORT.md`（同步存至 `iRoom-data/win/S1_bookshelf/reports/s1_p0_fairness_20261230/`）。
+  - **关键定量结果（`shared_aligned` 三视角中位数，统一 `RapidOCR PP-OCRv4`）**：
+    - **`A²TG 近等纹素 7k`**（`colmap_vram8g`，上游 `90108a6` 零改动，`--texture-resolution 12 --max-tex-res 48 --upscale-grad2d 2e-05`）：实测 `N=43,500`、**`11,468,160` 纹素（相对 `11.14M` 仅 `+2.98%`）**，FP32 `185.28 MiB` / 落盘 `IRGS2+i8` **`49.56 MiB`**（`FP32geom+i8` `54.04 MiB`，估算 `RGB+i8` `38.62 MiB`），Stage-2 耗时 `1,100.7 s`；`PSNR 21.859`、`SSIM 0.7452`、`EW 2.97 px`、`Sharp 0.457`、**`RapidOCR 37.7%` (FP32) / `32.8%` (落盘 `int8`, `v2` 临界畸变串翻转)**、**`中文召回 13.2%`**、`CER/GT 84.7%`、`字数 39`（相对 `A1` `2.39M` 纹素跃升 `+0.254 dB / +13.2 pp Zh`）。
+    - **`TG 16×16 原生 4K 7k`**（`colmap_full4k`，上游 `b7ed080` 零改动，复用 `pre_tg_43500_7000`）：`11,136,000` 纹素（`0.00%`），FP32 `179.72 MiB` / 落盘 `IRGS2+i8` **`47.79 MiB`**（`FP32geom+i8` `52.27 MiB`，估算 `RGB+i8` `37.17 MiB`），Stage-2 耗时 `1,719.4 s`；`PSNR 21.775 (-0.107 vs 半)`、`SSIM 0.7446`、`rPSNR 18.935 (+0.029)`、`rSSIM 0.6793 (+0.0064)`、`EW 2.57 px (-0.10)`、`fft_high 0.1875 (+0.0081)`、**`中文召回 18.4% (+5.26 pp)`**、`RapidOCR 36.1% (-1.63 pp)`、`CER/GT 82.8%`（落盘 `int8`）。**结论：满容量下原生 4K 仅带来小幅中文锐度提升，未出现向 GT（`86.9% / Zh 100%`）的质变**，副标题、木纹与合页仍大面积抹平。
+    - **真实落盘 `.iq8` 回读一致性（4/4 通过 SHA-256 核验）**：`TG 16×16 半 7k` (`47.79 MiB`, `ΔPSNR +0.0003 dB`)、`TG 16×16 4K 7k` (`47.79 MiB`, `ΔPSNR -0.0002 dB`)、`TG 7×7 30k+30k` (`13.44 MiB`, `ΔPSNR -0.0058 dB`)、`A²TG 近等纹素 7k` (`49.56 MiB`, `ΔPSNR -0.0012 dB`)。
+- **状态边界与未验证项**：代码完成、单测通过、Windows RTX 5080 训练/落盘回读/RapidOCR 完成；**Mac 端 Apple Vision OCR、`iRoom V2 E/F/F_chroma` 同引擎正面对决（P0-3）、V2 消融（P1）、V2 LiDAR 消融（P2）、Xcode 构建与 LiDAR 真机采集均未在 Windows 上验证**。
+- **下一步（唯一 P0-3 阻塞项 · Mac 端执行）**：从 `iRoom-data` `main` 直接拉取 `win/S1_bookshelf/` 全部留出 PNG，在同一套 **Apple Vision OCR + RapidOCR** 上完成包含 `V2 E/F/F_chroma`、`TG 16×16 半/4K 7k`、`A²TG 近等纹素 7k`、`TG 7×7 30k` 与 `STRinGS` 的主对照表，并将产物提交至 `iRoom-data/mac/S1_bookshelf/`，随后冻结 S1 竞品矩阵进入 V2 自身消融（P1）与 LiDAR 先验消融（P2）。
+
 ## 2026-12-30 · S1 P1 公平性对照完成（RTX 5080，全程 0 次 153 错误）
 
 - **驱动稳定性与范围**：16 项 GPU 任务全程由 `p1_guard_host.py` 双端心跳监控（`nvlddmkm` 13/14/153/4101 新增 **`0` 次**，全局最高温度 **`56.57°C`**，最低剩余显存 **`9,887 MiB`**）。私有产物：`artifacts/studio/private_runs/s1_p1_fairness_20261230/`（`P1_FAIRNESS_REPORT.md`、`fig_p1_*.png`、`compare_p1_interactive.html`、`p1_summary.csv`）。

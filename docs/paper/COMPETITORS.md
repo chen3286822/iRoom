@@ -279,4 +279,10 @@ gh release create s1-controls-20261229 \
 
 > 说明：`package` 默认把校验清单写到同目录的 `SHA256SUMS.txt`；打包多个 zip 时若要保留全部校验行，可分别传 `--sums ~/iroom_s1_3070/SHA256SUMS_<tag>.txt`。如在 8 GiB 卡上跑 `colmap_full4k` 遇到 OOM，不要改竞品逻辑，如实保留日志并改在 5080 上跑即可。
 
-> **2026-12-30 Windows P1 公平性对照完成（0 次 153 事件）**：已完成 `T1/T3/A1/A3` `int8` 量化审计（实际仅 `2.13–2.39M` 纹素 ≈ `11.0–11.6 MiB` RGB `int8`）、等纹素 **`TG 16×16` (`11.14M` 纹素)**、`TG 7×7 30k+30k` 收敛曲线及 **`iRoom V1 CUDA` 有/无 LiDAR 消融**（详见 [交接记录](../reconstruction/README.md)）。核心结论：**`TG 16×16`（无 LiDAR）已反超 `iRoom V1 CUDA`（有 LiDAR，`1.5k` 步）**，而 `LiDAR` 对 V1 贡献巨大（`+1.07 dB / +4.9 pp`）。下一步必须在 Mac 将 `iRoom V2 (MAP-GN* + AdaptiveRD)` 与 `TG 16×16` 做同引擎双 OCR 正面对决，再决定是否启动 8 场景扩展。
+> **2026-12-30 Windows P1 公平性对照完成（0 次 153 事件）**：已完成 `T1/T3/A1/A3` `int8` 量化审计（实际仅 `2.13–2.39M` 纹素 ≈ `11.0–11.6 MiB` RGB `int8`）、等纹素 **`TG 16×16` (`11.14M` 纹素)**、`TG 7×7 30k+30k` 收敛曲线及 **`iRoom V1 CUDA` 有/无 LiDAR 消融**（详见 [交接记录](../reconstruction/README.md)）。核心结论：**`TG 16×16`（无 LiDAR）已反超 `iRoom V1 CUDA`（有 LiDAR，`1.5k` 步）**，而 `LiDAR` 对 V1 贡献巨大（`+1.07 dB / +4.9 pp`）。
+
+> **2026-12-30 Windows P0-1 / P0-2 公平性收口与 `iRoom-data` Git 直传迁移完成（0 次 153 事件）**：
+> - 全部历史 7 个 GitHub Releases 及 P0-1 / P0-2 产物均已迁回私有仓库 `chen3286822/iRoom-data` `main`（Git 直传 + 45 MiB 无损分片，停用 GitHub Releases），Mac 端直接拉取 `win/S1_bookshelf/` 即可。
+> - **`A²TG 近等纹素 7k`**（`colmap_vram8g`，`11.468M` 纹素、`+2.98%` vs `11.14M`，真实落盘 `.iq8` `IRGS2+i8` `49.56 MiB` / `FP32geom+i8` `54.04 MiB`，FP32 `185.28 MiB`）：`PSNR 21.859`、`SSIM 0.7452`、`EW 2.97 px`、`RapidOCR 37.7%` (FP32) / `32.8%` (落盘 `int8`)、`Zh 13.2%`、`CER/GT 84.7%`。
+> - **`TG 16×16 原生 4K 7k`**（`colmap_full4k`，`11.136M` 纹素、`0.00%`，真实落盘 `IRGS2+i8` `47.79 MiB`）：`PSNR 21.775`、`SSIM 0.7446`、`rPSNR 18.935`、`rSSIM 0.6793`、`EW 2.57 px`、`fft_high 0.1875`、`Zh 18.4% (+5.26 pp vs 半)`、`RapidOCR 36.1%`、`CER/GT 82.8%`；满容量下原生 4K 未产生向 GT（`86.9% / Zh 100%`）的质变。
+> - **S1 竞品矩阵在 Windows 端冻结**，下一步回 Mac 完成 **P0-3 双 OCR（Apple Vision + RapidOCR）与 `iRoom V2 E/F/F_chroma` 正面对决**。
