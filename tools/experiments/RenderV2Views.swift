@@ -108,7 +108,8 @@ vertex DepthOut depthVertex(
 
     uint idx = order[instanceID];
     if (idx == 0xFFFFFFFFu) return out;
-    const device uchar* record = rawBuf + uint64_t(idx) * 128ull;
+    const uint64_t recStride = (u.formatVersion == 2) ? 128ull : 32ull;
+    const device uchar* record = rawBuf + uint64_t(idx) * recStride;
     const device IRGSSplat* s = (const device IRGSSplat*)record;
     float3 pos = float3(s->pos);
     float3 sc = float3(float(s->sx), float(s->sy), float(s->sz));
@@ -191,7 +192,8 @@ vertex TexSplatOut texSplatVertex(
 
     uint idx = order[instanceID];
     if (idx == 0xFFFFFFFFu) return out;
-    const device uchar* record = rawBuf + uint64_t(idx) * 128ull;
+    const uint64_t recStride = (u.formatVersion == 2) ? 128ull : 32ull;
+    const device uchar* record = rawBuf + uint64_t(idx) * recStride;
     const device IRGSSplat* s = (const device IRGSSplat*)record;
     float3 pos = float3(s->pos);
     float3 sc = float3(float(s->sx), float(s->sy), float(s->sz));
@@ -223,8 +225,9 @@ vertex TexSplatOut texSplatVertex(
     float tx = clamp(camPos.x / tz, -limX, limX) * tz;
     float ty = clamp(camPos.y / tz, -limY, limY) * tz;
     float3x3 W = float3x3(u.view[0].xyz, u.view[1].xyz, u.view[2].xyz);
-    const device half* sh = (const device half*)(record + 32ull);
-    float3 rgb = evalSH3(sh, normalize(transpose(W) * camPos));
+    float3 rgb = (u.formatVersion == 2)
+        ? evalSH3((const device half*)(record + 32ull), normalize(transpose(W) * camPos))
+        : (float3(s->color.rgb) / 255.0);
 
     float3 j0 = float3(u.focalX / tz, 0.0, -u.focalX * tx / (tz * tz));
     float3 j1 = float3(0.0, u.focalY / tz, -u.focalY * ty / (tz * tz));
@@ -521,7 +524,23 @@ frontPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
 frontPass.colorAttachments[0].storeAction = .store
 
 let raw = try Data(contentsOf: URL(fileURLWithPath: splatPath))
-let buf = raw.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!.advanced(by: 32), length: $0.count - 32)! }
+let irgsVer = raw.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
+let irgsCnt = raw.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
+let irgsV3TexRes = raw.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self) }
+let irgsV3Flags = raw.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self) }
+let fmtVer: Int32 = (irgsVer == 2) ? 2 : (irgsVer == 3 ? ((irgsV3Flags & 1) != 0 ? 2 : 1) : 1)
+let geomStride = (fmtVer == 2) ? 128 : 32
+let geomBytes = (irgsVer == 3) ? Int(irgsCnt) * geomStride : (raw.count - 32)
+let buf = raw.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!.advanced(by: 32), length: geomBytes)! }
+if irgsVer == 3 && irgsV3TexRes > 0 && itexPath.isEmpty {
+    let texOff = 32 + geomBytes
+    let texLen = Int(irgsCnt) * Int(irgsV3TexRes * irgsV3TexRes) * 3
+    if texOff + texLen <= raw.count {
+        itexAdaptive = 0
+        itexRes = irgsV3TexRes
+        itexBuf = raw.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!.advanced(by: texOff), length: max(16, texLen))! }
+    }
+}
 
 for i in 0..<viewCount {
     let input = try Data(contentsOf: URL(fileURLWithPath: splatPath + String(i)))
@@ -529,7 +548,7 @@ for i in 0..<viewCount {
     let view = input.withUnsafeBytes { $0.loadUnaligned(as: simd_float4x4.self) }
     let proj = input.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 64, as: simd_float4x4.self) }
     var u = SplatUniforms(view: view, projection: proj, viewport: [Float(renderW), Float(renderH)],
-                          focalX: proj.columns.0.x * Float(renderW) * 0.5, focalY: proj.columns.1.y * Float(renderH) * 0.5, formatVersion: 2)
+                          focalX: proj.columns.0.x * Float(renderW) * 0.5, focalY: proj.columns.1.y * Float(renderH) * 0.5, formatVersion: fmtVer)
     // Recover principal point (cx, cy) from projection column 2: p[0][2] = 1 - 2*cx/W, p[1][2] = 2*cy/H - 1
     let cx = (1.0 - proj.columns.2.x) * Float(renderW) * 0.5
     let cy = (proj.columns.2.y + 1.0) * Float(renderH) * 0.5

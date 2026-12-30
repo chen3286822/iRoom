@@ -29,8 +29,11 @@ class TestP3EvalProtocol(unittest.TestCase):
 
         m_hall = compute_readability_metrics("WOW Photoshop 中文书脊 额外幻觉文字ABC", gt)
         self.assertGreater(m_hall["extra_chars"], 0)
-        self.assertGreater(m_hall["hallucination_rate_pct"], 0.0)
+        self.assertGreater(m_hall["extra_char_ratio_vs_targets_pct"], 0.0)
+        self.assertIsNone(m_hall["hallucination_rate_pct"])
         self.assertEqual(m_hall["exact_phrases"], 2)
+        m_full = compute_readability_metrics("WOW Photoshop 中文书脊 额外幻觉文字ABC", gt, is_full_transcript=True)
+        self.assertGreater(m_full["hallucination_rate_pct"], 0.0)
 
     def test_paired_bootstrap_ci(self) -> None:
         ci = paired_bootstrap_ci([10.0, 12.0, 11.0, 13.0, 9.0], n_boot=1000, seed=0)

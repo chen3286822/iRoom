@@ -4,6 +4,32 @@
 
 跨会话先检查 git 状态和本表。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。
 
+## 2026-12-30 · 阶段 A（证据闭环与口径修正）与阶段 B（等预算曲线、Mipmap 抗混叠与圆柱图集初试）完成（Mac M3 Pro）
+
+- **代码与工程卫生修正（全部单测通过，零产品默认路径改动）**：
+  - [RenderV2Views.swift](../../tools/experiments/RenderV2Views.swift) 原生支持 `IRGS v3`（SH0 `32 B/splat` 与 SH3 `128 B/splat` 自动识别及可选内嵌纹理），新建严格只读单文件评测器 [ihyb_strict_eval.py](../../tools/experiments/ihyb_strict_eval.py)（仅接收 `scene.ihyb` 与相机位姿，禁止读取 `.ply`/检查点/独立图集）。
+  - [e3_multichart_atlas.py](../../tools/experiments/e3_multichart_atlas.py) 新增掩膜保护 4 级 trilinear **Mipmap 抗混叠**（`use_mipmap`）并消除 `RuntimeWarning`；[p3_eval_protocol.py](../../tools/experiments/p3_eval_protocol.py) 与 [run_p1_p2_matrix.py](../../tools/experiments/run_p1_p2_matrix.py) 消除 `range(3)` 硬编码并改用 `extra_char_ratio_vs_targets_pct`（仅全行真值才记 `hallucination_rate_pct`）；[p4_roaming_and_perf.py](../../tools/experiments/p4_roaming_and_perf.py) 移除测试集挑法函数，改为冻结 `--atlas-mode`。
+  - 新增 Stage A 闭环脚本 [stage_a_closure.py](../../tools/experiments/stage_a_closure.py)、圆柱展开图集 [cylindrical_chart.py](../../tools/experiments/cylindrical_chart.py) 与 Stage B 等预算自适应分配脚本 [stage_b_adaptive_budget.py](../../tools/experiments/stage_b_adaptive_budget.py)。
+- **审计口径修正**：① `.ihyb` 相对 P0 `IRGS2` 估算的**整体缩小倍数为 `1.8–2.3×`**（`~4×` 仅指背景从 `128 B` 降至 `32 B/splat`）；② `OccBg%` 统一更名为 **图集拒绝占比（`Rej%`）**（非真值遮挡误差率）；③ 此前 `LTBC` / `Hybrid-MG 1024` 严格表述为**受控风格基线**（非官方原版复现）；④ 前一轮 `V2 No-LiDAR` 实际复用融合点云，本轮已补齐真正 **2×2 LiDAR 对称消融**。
+- **核心定量结果（私有归档 `iRoom-data/mac/stage_ab_20261230/`，仅 `25 MiB` 含 6 份严格 `.ihyb` 单文件，`908` 条 `SHA256SUMS` 全通过）**：
+  1. **2×2 LiDAR 对称消融（`seed 42`，纯光学点云 = `S1 15,655 / S2 17,770 / S3 7,245`）**：
+     - **`S1`**：纯光学+OFF（`31.60 MiB`）PSNR `15.31` / Vis `32.8%` / Rap `29.5% (Zh 10.5%)` → **纯光学+ON `20.24 (+4.93 dB)` / Vis `68.9% (+36.1 pp)` / Rap `63.9% (Zh 60.5%, +50.0 pp)`**；融合+OFF `19.16` / `41.0% / 39.3%`；融合+ON `20.65` / SSIM `0.6850` / `75.4% / 52.5%`。
+     - **`S2`**：纯光学+OFF（`33.42 MiB`）`0.0% / 0.0%` → **纯光学+ON Vis `14.3%` / Rap `26.2% (Zh 15.8%)`（优于融合+ON `11.9% / 19.0% / Zh 0.0%`）**；融合+ON 整图 SSIM 最高 `0.7973`。
+     - **`S3`**：纯光学+OFF（`7,245` 点）崩溃至 PSNR **`8.95`** / SSIM `0.4725` → **纯光学+ON `18.51 (+9.56 dB)`** / SSIM `0.6804`；融合+ON `20.36` / SSIM `0.7826` / Vis `16.7%`。
+     - **定论**：**训练期 LiDAR 几何监督是文字恢复主因**（纯光学点云下仍提 `+36–50 pp` OCR/中文）；融合背景点主要提高全场景 SSIM 与覆盖。
+  2. **严格 `.ihyb`-Only 全链路闭环 + 30 帧原生 SH0 漫游 + Mipmap 抗混叠**：
+     - `S1` `mc_top1`（**`3.31 MiB`**, 冷加载 `35.4 ms`, SH0 BG `19.72 dB`）：**Vis `77.0% (3/5)` / Rap `75.4% (Zh 76.3%, 2/5)`**；`S2` `mc_top1`（**`4.73 MiB`**, `68.6 ms`, BG `18.95 dB`）：**Vis `66.7% (0/4)` / Rap `92.9% (Zh 94.7%, 2/4)`**；`S2` `mc_grad_graphcut`（**`4.55 MiB`**, `74.7 ms`）：**Vis `71.4% (40% 整词, 1/4 整句)` / Rap `85.7% (2/4)`**；`S3` `mc_top1`（**`3.11 MiB`**）：`0.0% / 0.0%`。
+     - 全部 8 组**静态重复误差 `0.00000`**，可见切换率 **`0.06%–0.12%`**；**Mipmap 显著消除高频重投影混叠闪烁**：`S1` `mc_top1` `0.01003 → 0.00462 (-54%)`（内部 `0.03262 → 0.01199`, `-63%`），沿路径 30 帧 PathOCR **`60.7% → 62.3%`**（`≥60%` 帧占比 `53% → 60%`，短语命中 `97–100%`）；`S2` `mc_top1` `0.00587 → 0.00368 (-37%)`，PathOCR **`48.8% → 53.6%`**（`≥60%` 帧 `17% → 27%`）；`S2` `mc_grad_graphcut` 短语命中帧 **`13%`**（vs `mc_top1` `0%`）。
+  3. **Per-Plane Best-Still 强简单基线 & `jointZ-v2` 因子拆解**：
+     - `S1`（近正视平面）：`Per-Plane Best-Still`（`1.27 MiB`）与 `MC Top1`（`1.92 MiB`）打平（`77.0% / 75.4%`），且 PSNR `+0.69 dB`。
+     - **`S2`（遮挡/多角度药盒）**：`Per-Plane Best-Still` 暴跌至 **`26.2% / 33.3% (ROICov 0.772)`**，而 `MC Top1` 达 **`69.0% (+42.8 pp) / 92.9% (+59.6 pp) (ROICov 0.983)`**——确证逐纹素多视角选择的净价值。
+     - `jointZ-v2` 拆解：`S1` `raw_15mm` `Rej 13.97%` → `margin_only` `10.66%` / `coherence_only` `12.41%` → `coherent_full` **`9.49%`**（双因子独立贡献）；`S2` 四组均稳在 `20.79–20.85% / 69.0% / 92.9%`。
+  4. **Stage B · `1 / 2 / 4 / 8 MiB` 等预算对照曲线（零泄漏训练集可读性预测 + 贪心背包）**：
+     - 零泄漏预测器自动把 `S2` 药盒（`score 1.161`）与空白桌面（`0.051`）拉开 **`22.7×`** 差距。
+     - **`S1`（胜出）**：`B=1 MiB` 下 `Adaptive-Legib Top1`（`0.91M`, 舍弃 3 张空白面）达 Rap **`77.0%`**（vs `FixedRes Top1` `73.8%`、`UniformPhys` `62.3%`, **`+14.7 pp`**）；`B=2 MiB` 下 `Adaptive-Legib`（`1.58–1.59M`）达 Vis **`77.0% (62.5%词)`**（vs `FixedRes` `1.80M` `75.4% (50.0%词)`）。
+     - **`S2`（诚实暴露贪心分配器 v1 缺陷）**：`FixedRes Top1` 在 `B=1 MiB`（`0.96M`）即达 `54.8% / 78.6%`（vs `UniformPhys` `11.9% / 42.9%`），`B=4 MiB`（`3.17M`）达 Rap **`95.2% (Zh 94.7%)`**；而当前 `Adaptive-Legib v1`（`B=2M` 选 `[1.0, 1.0, 0.45, 0.45, 0.45, 0.65] mm`）因 `du/db` 未对面积归一、过度倾斜给小碎片面片（`charts 2–4`）而饿死大药盒主面（`chart 1` 仅 `1.0 mm`），导致 `S2` 落后于 `FixedRes Top1`（`B=2M` `26.2%/71.4%` vs `64.3%/83.3%`）。**这是极其清晰的算法改进点**：改为面积/信息量加权效益与主面最低分辨率保障后再跨新场景复验。
+  5. **Stage B · `S3` 圆柱展开图集初试（诚实负结果/根因定位）**：提取 4 个圆柱（`0.22 MiB`, `cyl_roi_cov=0.0275`, OCR `0.0%`）；目视 `fig_s3_cylindrical.png` 无隐私泄漏，定位根因为 `up_axis` 误选了水平方向（圆柱薄片贴在桌面边缘），待改为 ARKit 重力垂直轴 + 实例分割后重测。
+
 ## 2026-12-30 · P1 强竞品与 LiDAR 对称消融、P2 消缝/配准矩阵、P3 协议统一与 P4 单文件 `.ihyb` + 30 帧漫游完成（Mac M3 Pro）
 
 - **P1/P2/P3/P4 新增工具与单测（全部通过，纯 Python/NumPy/PIL，无额外重依赖）**：

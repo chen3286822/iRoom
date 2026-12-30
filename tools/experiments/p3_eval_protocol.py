@@ -35,8 +35,18 @@ from tools.experiments.v2_ablation_mac import ROOT, build_v2_binaries
 from tools.experiments.v2_step1_diag import _levenshtein_ids
 
 
-def compute_readability_metrics(pred_text: str, gt_text: str) -> dict[str, Any]:
-    """Extended readability metrics beyond substring OCR%."""
+def compute_readability_metrics(
+    pred_text: str,
+    gt_text: str,
+    *,
+    is_full_transcript: bool = False,
+) -> dict[str, Any]:
+    """Extended readability metrics beyond substring OCR%.
+
+    When `is_full_transcript=False` (partial target-phrase GT), extra characters beyond target length
+    may be valid unlabeled scene text, so we report `extra_char_ratio_vs_targets_pct` and leave
+    `hallucination_rate_pct` as `None`. Only set `is_full_transcript=True` for exhaustive line-by-line GT.
+    """
     phrases = [_norm_ocr_alnum(p) for p in gt_text.split("|") if _norm_ocr_alnum(p)]
     ref = "".join(phrases)
     pnorm = _norm_ocr_alnum(pred_text)
@@ -55,7 +65,7 @@ def compute_readability_metrics(pred_text: str, gt_text: str) -> dict[str, Any]:
     ids = _levenshtein_ids(ref, pnorm) if ref else {"ed": 0, "sub": 0, "dele": 0, "ins": len(pnorm), "ref_len": 0, "pred_len": len(pnorm)}
     extra_chars = max(0, len(pnorm) - len(ref))
     cer = 100.0 * ids["ed"] / max(1, len(ref)) if ref else 0.0
-    halluc_rate = 100.0 * extra_chars / max(1, len(ref)) if ref else 0.0
+    extra_ratio = 100.0 * extra_chars / max(1, len(ref)) if ref else 0.0
     return {
         "exact_phrase_acc_pct": 100.0 * exact_phrases / max(1, len(phrases)),
         "exact_phrases": exact_phrases,
@@ -68,7 +78,8 @@ def compute_readability_metrics(pred_text: str, gt_text: str) -> dict[str, Any]:
         "dele": ids["dele"],
         "ins": ids["ins"],
         "extra_chars": extra_chars,
-        "hallucination_rate_pct": halluc_rate,
+        "extra_char_ratio_vs_targets_pct": extra_ratio,
+        "hallucination_rate_pct": extra_ratio if is_full_transcript else None,
     }
 
 
@@ -117,18 +128,19 @@ def evaluate_s1_three_seeds(out_root: Path, ocr_python: Path) -> dict[str, Any]:
     exp_root = out_root / "s1_3seed_exports"
     results: dict[str, Any] = {"scene": scene, "seeds": [42, 43, 44], "families": {}}
 
+    n_views = len(frames)
     with tempfile.TemporaryDirectory() as td:
         paths, kmap = [], {}
         for fam, prefix in families:
             for seed in (42, 43, 44):
                 mdir = STEP1_ROOT / scene / f"{prefix}_{seed}"
                 edir = exp_root / f"{prefix}_{seed}"
-                if not (edir / "shared_aligned_2.png").is_file():
+                if not (edir / f"shared_aligned_{n_views - 1}.png").is_file():
                     export_single_checkpoint(
                         scene=scene, name=f"{prefix}_{seed}", label=f"{fam} s{seed}",
                         model_dir=mdir, out_dir=edir, psf_eval=1, bins=bins, steps=1500, note=f"{fam} seed {seed}",
                     )
-                for i in range(3):
+                for i in range(n_views):
                     im = Image.fromarray(np.asarray(Image.open(edir / f"shared_aligned_{i}.png").convert("RGB"))[ry0:ry1, rx0:rx1])
                     if rot_ccw:
                         im = im.rotate(rot_ccw, expand=True)
@@ -136,7 +148,7 @@ def evaluate_s1_three_seeds(out_root: Path, ocr_python: Path) -> dict[str, Any]:
                     im.save(p)
                     paths.append(str(p))
                     kmap[str(p)] = (fam, seed, i)
-        for i in range(3):
+        for i in range(n_views):
             im = Image.fromarray(gt_imgs[i][ry0:ry1, rx0:rx1])
             if rot_ccw:
                 im = im.rotate(rot_ccw, expand=True)
@@ -147,8 +159,8 @@ def evaluate_s1_three_seeds(out_root: Path, ocr_python: Path) -> dict[str, Any]:
         vis_res = run_vision_ocr_batch(paths, ocr_bin)
         rap_res, _ = _run_rapidocr_batch(paths, ocr_python=ocr_python)
 
-    gt_vis_n = [_norm_ocr_alnum(vis_res[next(k for k, v in kmap.items() if v == ("GT", 0, i))]["text"]) for i in range(3)]
-    gt_rap_n = [_norm_ocr_alnum(rap_res[next(k for k, v in kmap.items() if v == ("GT", 0, i))]["text"]) for i in range(3)]
+    gt_vis_n = [_norm_ocr_alnum(vis_res[next(k for k, v in kmap.items() if v == ("GT", 0, i))]["text"]) for i in range(n_views)]
+    gt_rap_n = [_norm_ocr_alnum(rap_res[next(k for k, v in kmap.items() if v == ("GT", 0, i))]["text"]) for i in range(n_views)]
 
     md = [
         "# S1_bookshelf 3-Seed (42/43/44) Dual-OCR 稳定性报告",
@@ -160,7 +172,7 @@ def evaluate_s1_three_seeds(out_root: Path, ocr_python: Path) -> dict[str, Any]:
         per_seed = []
         for seed in (42, 43, 44):
             vs, rs, rzh, vt, rt = [], [], [], [], []
-            for i in range(3):
+            for i in range(n_views):
                 sp = next(k for k, v in kmap.items() if v == (fam, seed, i))
                 vtxt, rtxt = vis_res[sp]["text"], rap_res[sp]["text"]
                 vsc = score_ocr_extended(vtxt, gt_text, gt_vis_n[i] or None)
@@ -274,7 +286,7 @@ def grade_blind_human_sheet(filled_csv: Path, answer_key_json: Path) -> dict[str
             "exact_phrase_acc_pct": float(median(x["exact_phrase_acc_pct"] for x in rows)),
             "exact_token_acc_pct": float(median(x["exact_token_acc_pct"] for x in rows)),
             "full_cer_pct": float(median(x["full_cer_pct"] for x in rows)),
-            "hallucination_rate_pct": float(median(x["hallucination_rate_pct"] for x in rows)),
+            "extra_char_ratio_vs_targets_pct": float(median(x["extra_char_ratio_vs_targets_pct"] for x in rows)),
             "rating_med": float(median(x["rating"] for x in rows if x["rating"] is not None)) if any(x["rating"] is not None for x in rows) else None,
         }
     return summary
@@ -317,9 +329,8 @@ def main(argv: list[str] | None = None) -> int:
                 arr = np.asarray(Image.open(p).convert("RGB"))[ry0:ry1, rx0:rx1]
                 return np.asarray(Image.fromarray(arr).rotate(rot_ccw, expand=True)) if rot_ccw else arr
 
-            # Include GT + 4 key arms on views 0, 1, 2
-            sources = [("GT", ref_hd / frames[1]["file_path"], 1)]
-            sources = [("GT", ref_hd / frames[i]["file_path"], i) for i in range(3)]
+            # Include GT + 5 key arms across ALL available views
+            sources = [("GT", ref_hd / frames[i]["file_path"], i) for i in range(len(frames))]
             cand_dirs = [
                 ("v2_F", p0_root / scene / "arms" / "v2_F"),
                 ("v2_F_e1", p0_root / scene / "arms" / "v2_F_e1"),
@@ -328,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
                 ("mc_local_reg_poisson", args.p1p2_root / scene / "arms" / "mc_local_reg_poisson"),
             ]
             for meth, d in cand_dirs:
-                for i in range(3):
+                for i in range(len(frames)):
                     p = d / f"shared_aligned_{i}.png"
                     if p.is_file():
                         sources.append((meth, p, i))

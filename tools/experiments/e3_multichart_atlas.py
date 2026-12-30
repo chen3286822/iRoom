@@ -622,16 +622,85 @@ def _erode_1px_2d(mask: np.ndarray) -> np.ndarray:
 
 
 def _median_3x3_depth(depth: np.ndarray) -> np.ndarray:
-    """Pure-NumPy 3x3 sliding median filter for float32 depth maps (ignores non-finite borders via edge pad)."""
-    pad = np.pad(np.asarray(depth, dtype=np.float32), ((1, 1), (1, 1)), mode="edge")
-    h, w = depth.shape
+    """Pure-NumPy 3x3 sliding median filter for float32 depth maps (warning-free on all-NaN pixels)."""
+    arr = np.asarray(depth, dtype=np.float32)
+    h, w = arr.shape
+    pad = np.pad(arr, ((1, 1), (1, 1)), mode="edge")
     stack = np.empty((9, h, w), dtype=np.float32)
     k = 0
     for dy in range(3):
         for dx in range(3):
             stack[k] = pad[dy:dy + h, dx:dx + w]
             k += 1
-    return np.nanmedian(stack, axis=0).astype(np.float32)
+    any_fin = np.any(np.isfinite(stack), axis=0)
+    out = np.full((h, w), np.nan, dtype=np.float32)
+    if np.any(any_fin):
+        with np.errstate(all="ignore"):
+            med = np.nanmedian(stack[:, any_fin], axis=0)
+        out[any_fin] = med.astype(np.float32)
+    return out
+
+
+def _build_masked_mipmap_pyramid(rgb: np.ndarray, mask: np.ndarray, max_levels: int = 4) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Build masked 2x box-filtered mipmap pyramid so empty black texels never bleed into edges."""
+    levels: list[tuple[np.ndarray, np.ndarray]] = [(rgb.astype(np.float32), mask.astype(np.float32))]
+    for _ in range(1, max_levels):
+        c, m = levels[-1]
+        h, w = c.shape[:2]
+        if h < 4 or w < 4:
+            break
+        hh = (h // 2) * 2
+        ww = (w // 2) * 2
+        c_crop = c[:hh, :ww]
+        m_crop = m[:hh, :ww]
+        w_sum = (
+            m_crop[0::2, 0::2] + m_crop[0::2, 1::2]
+            + m_crop[1::2, 0::2] + m_crop[1::2, 1::2]
+        )
+        c_sum = (
+            c_crop[0::2, 0::2] * m_crop[0::2, 0::2, None]
+            + c_crop[0::2, 1::2] * m_crop[0::2, 1::2, None]
+            + c_crop[1::2, 0::2] * m_crop[1::2, 0::2, None]
+            + c_crop[1::2, 1::2] * m_crop[1::2, 1::2, None]
+        )
+        nxt_c = np.where(w_sum[..., None] > 1e-6, c_sum / np.maximum(w_sum[..., None], 1e-6), 0.0).astype(np.float32)
+        nxt_m = (w_sum > 0.0).astype(np.float32)
+        levels.append((nxt_c, nxt_m))
+    return levels
+
+
+def _sample_mipmap_trilinear(
+    pyramid: list[tuple[np.ndarray, np.ndarray]],
+    u_px: np.ndarray,
+    v_px: np.ndarray,
+    lod: np.ndarray,
+) -> np.ndarray:
+    """Trilinear sample from a masked mipmap pyramid at level-0 texel coordinates (u_px, v_px)."""
+    n = len(u_px)
+    max_lv = len(pyramid) - 1
+    out = np.zeros((n, 3), dtype=np.float32)
+    if max_lv == 0:
+        return _bilinear_sample(pyramid[0][0], u_px, v_px)
+    lc = np.clip(lod, 0.0, float(max_lv))
+    l0 = np.floor(lc).astype(np.int32)
+    l1 = np.minimum(l0 + 1, max_lv)
+    frac = (lc - l0).astype(np.float32)[:, None]
+
+    for lv in np.unique(np.concatenate([l0, l1])):
+        scale = float(1 << int(lv))
+        c_lv = pyramid[int(lv)][0]
+        # Shift texel center coordinates accurately between level 0 and level `lv`
+        ul = (u_px + 0.5) / scale - 0.5
+        vl = (v_px + 0.5) / scale - 0.5
+        m0 = (l0 == lv)
+        if np.any(m0):
+            s0 = _bilinear_sample(c_lv, ul[m0], vl[m0])
+            out[m0] += (1.0 - frac[m0]) * s0
+        m1 = (l1 == lv)
+        if np.any(m1):
+            s1 = _bilinear_sample(c_lv, ul[m1], vl[m1])
+            out[m1] += frac[m1] * s1
+    return out
 
 
 def render_multichart_view(
@@ -645,6 +714,7 @@ def render_multichart_view(
     background_alpha: np.ndarray | None = None,
     joint_depth_margin_m: float = 0.015,
     joint_z_mode: str = "raw",
+    use_mipmap: bool = False,
     return_occluded_mask: bool = False,
 ) -> tuple[Any, ...]:
     """Exact ray-plane Z-buffered rendering of multi-chart atlas with optional joint depth compositing.
@@ -657,6 +727,8 @@ def render_multichart_view(
     depth spikes (`|bg_z - med3x3| > 0.015`), uses distance-aware margin `max(margin, 0.025 * z_t)`,
     and applies a 1-px binary opening (erode 1 px then dilate 1 px) on the occlusion mask so thin
     noisy depth speckles over flat text do not punch holes in charts while 3D objects stay occluded.
+    When `use_mipmap=True`, builds a masked 4-level box pyramid per chart and uses trilinear filtering
+    for anti-aliased roaming over high-frequency text.
 
     Returns (rgb uint8 HxWx3, depth float32 HxW, chart_hit bool HxW[, occluded_by_bg bool HxW]).
     """
@@ -670,7 +742,6 @@ def render_multichart_view(
     yy, xx = np.mgrid[0:height, 0:width]
     dirs_cam = np.stack([(xx - cx) / fx, (yy - cy) / fy, np.ones_like(xx, dtype=np.float64)], axis=-1)
     dirs_w = dirs_cam @ R  # R^T transposed -> dirs_cam @ R maps cam->world because R is w2c!
-    # Check: X_c = R X_w + t => X_w = R^T (X_c - t), so dir_w = R^T dir_c = (dir_c @ R).
     out_rgb = background_rgb.copy() if background_rgb is not None else np.zeros((height, width, 3), dtype=np.uint8)
     best_z = np.full((height, width), np.inf, dtype=np.float32)
     hit_any = np.zeros((height, width), dtype=bool)
@@ -688,7 +759,20 @@ def render_multichart_view(
         if joint_z_mode == "coherent":
             bg_z_safe = np.where(np.isfinite(bg_z) & (bg_z > 0.05), bg_z, np.nan)
             med_z = _median_3x3_depth(bg_z_safe)
-            bg_fg_valid &= np.isfinite(med_z) & (np.abs(bg_z - med_z) <= 0.015)
+            bg_fg_valid &= np.isfinite(med_z) & (np.abs(np.where(np.isfinite(bg_z), bg_z, 0.0) - np.where(np.isfinite(med_z), med_z, 0.0)) <= 0.015)
+
+    def _sample_chart(ch: PlaneChart, up_v: np.ndarray, vp_v: np.ndarray, zv: np.ndarray, dirs_hit: np.ndarray) -> np.ndarray:
+        assert ch.rgb is not None and ch.mask is not None
+        if not use_mipmap:
+            return _bilinear_sample(ch.rgb, up_v, vp_v)
+        pyr = _build_masked_mipmap_pyramid(ch.rgb, ch.mask, max_levels=4)
+        # Approximate texel-per-pixel footprint accounting for oblique viewing cosine
+        ray_len = np.linalg.norm(dirs_hit, axis=1)
+        cos_ray = np.abs(dirs_hit @ ch.normal) / np.maximum(ray_len, 1e-6)
+        f_eff = max(float(fx), float(fy))
+        scale_px = zv / np.maximum(f_eff * ch.texel_m * np.maximum(cos_ray, 0.25), 1e-6)
+        lod = np.log2(np.maximum(scale_px, 1.0))
+        return _sample_mipmap_trilinear(pyr, up_v, vp_v, lod)
 
     # In coherent mode, first find the closest chart hit per pixel across all charts,
     # then run morphological opening on the global occlusion mask for clean object edges.
@@ -732,15 +816,16 @@ def render_multichart_view(
             cy_v, cx_v = cy_b[vis], cx_b[vis]
             up_v, vp_v = u_f[inb][vis], v_f[inb][vis]
             zv = z_t[cy_v, cx_v].astype(np.float32)
-            samp = _bilinear_sample(ch.rgb, up_v, vp_v)
+            samp = _sample_chart(ch, up_v, vp_v, zv, dirs_w[cy_v, cx_v])
             cand_rgb[cy_v, cx_v] = np.clip(np.round(samp), 0, 255).astype(np.uint8)
             cand_z[cy_v, cx_v] = zv
             cand_hit[cy_v, cx_v] = True
 
         occ_by_bg = np.zeros((height, width), dtype=bool)
         if bg_fg_valid is not None and bg_z is not None and np.any(cand_hit):
-            margin = np.maximum(float(joint_depth_margin_m), 0.025 * cand_z)
-            raw_occ = cand_hit & bg_fg_valid & (bg_z < (cand_z - margin))
+            cz_safe = np.where(cand_hit, cand_z, 0.0)
+            margin = np.maximum(float(joint_depth_margin_m), 0.025 * cz_safe)
+            raw_occ = cand_hit & bg_fg_valid & (np.where(np.isfinite(bg_z), bg_z, np.inf) < (cz_safe - margin))
             if np.any(raw_occ):
                 opened = _binary_dilate_2d(_erode_1px_2d(raw_occ), radius=1)
                 occ_by_bg = opened & raw_occ
@@ -799,7 +884,7 @@ def render_multichart_view(
         if not np.any(keep):
             continue
         cy_k, cx_k = cy_v[keep], cx_v[keep]
-        samp = _bilinear_sample(ch.rgb, up_v[keep], vp_v[keep])
+        samp = _sample_chart(ch, up_v[keep], vp_v[keep], zv[keep], dirs_w[cy_k, cx_k])
         out_rgb[cy_k, cx_k] = np.clip(np.round(samp), 0, 255).astype(np.uint8)
         best_z[cy_k, cx_k] = zv[keep]
         hit_any[cy_k, cx_k] = True

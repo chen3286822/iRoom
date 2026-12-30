@@ -209,6 +209,32 @@ class TestE3MultiChartAtlas(unittest.TestCase):
         self.assertTrue(np.all(rgb_coh[40, 65] == np.array([0, 255, 0], dtype=np.uint8)))
         self.assertGreater(int(occ_coh.sum()), 400)
 
+    def test_mipmap_sampling_reduces_aliasing(self) -> None:
+        from tools.experiments.e3_multichart_atlas import PlaneChart
+        # High-frequency 2-px vertical stripes viewed at non-integer scale (~4.27 texels/pixel)
+        yy, xx = np.mgrid[0:128, 0:128]
+        chk = (((xx // 2) & 1) * 255).astype(np.uint8)
+        rgb = np.stack([chk, chk, chk], axis=-1)
+        ch = PlaneChart(
+            chart_id=0, origin=np.array([0.0, 0.0, 1.6]),
+            u_axis=np.array([1.0, 0.0, 0.0]), v_axis=np.array([0.0, 1.0, 0.0]),
+            normal=np.array([0.0, 0.0, -1.0]),
+            u_min=-0.32, v_min=-0.32, texel_m=0.005,
+            width=128, height=128, inlier_count=500,
+            rgb=rgb, mask=np.ones((128, 128), dtype=bool),
+        )
+        w2c = np.eye(4, dtype=np.float64)
+        intr = (75.0, 75.0, 32.15, 32.0)  # scale_px = 1.6 / (75 * 0.005) = 4.27 -> LOD ~2.09
+        r_nomip, _, h0 = render_multichart_view([ch], w2c, intr, 64, 64, use_mipmap=False)
+        r_mip, _, h1 = render_multichart_view([ch], w2c, intr, 64, 64, use_mipmap=True)
+        self.assertTrue(np.array_equal(h0, h1))
+        self.assertGreater(int(h0.sum()), 400)
+        # No-mipmap suffers heavy moire aliasing; mipmap smoothly averages toward mid-gray (~127.5)!
+        err_nomip = float(np.mean(np.abs(r_nomip[h0].astype(np.float32) - 127.5)))
+        err_mip = float(np.mean(np.abs(r_mip[h1].astype(np.float32) - 127.5)))
+        self.assertGreater(err_nomip, 50.0)
+        self.assertLess(err_mip, 15.0)
+
 
 if __name__ == "__main__":
     unittest.main()

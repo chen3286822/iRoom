@@ -49,41 +49,14 @@ P1P2_ROOT = ROOT / "artifacts/studio/private_runs/p1_p2_20261230"
 GL_TO_CV = np.diag([1.0, -1.0, -1.0, 1.0])
 
 
-def _select_best_p2_atlas(scene: str, p1p2_root: Path) -> tuple[str, Path]:
-    """Select the highest-scoring P2 MultiChart atlas on `scene` (from `p1_p2_<scene>.json` or default)."""
-    jp = p1p2_root / f"p1_p2_{scene}.json"
-    candidates = [
-        "mc_local_reg_poisson",
-        "mc_local_reg_graphcut",
-        "mc_grad_graphcut",
-        "mc_potts_mrf",
-        "mc_top1",
-    ]
-    if jp.is_file():
-        rows = {r["code"]: r for r in json.loads(jp.read_text(encoding="utf-8"))}
-        scored = []
-        for c in candidates:
-            lookup = "mc_top1_jointz_v2" if c == "mc_top1" else c
-            if lookup not in rows:
-                continue
-            r = rows[lookup]
-            # Primary: mean(Vision OCR, RapidOCR), tie-breaker: PSNR
-            score = (
-                0.5 * float(r.get("vis_ocr_pct") or 0.0) + 0.5 * float(r.get("rap_ocr_pct") or 0.0),
-                float(r.get("psnr") or -100.0),
-            )
-            scored.append((score, c))
-        if scored:
-            scored.sort(reverse=True)
-            best = scored[0][1]
-            adir = p1p2_root / scene / "atlases" / best
-            if (adir / "charts_meta.json").is_file():
-                return best, adir
-    for c in candidates:
-        adir = p1p2_root / scene / "atlases" / c
-        if (adir / "charts_meta.json").is_file():
-            return c, adir
-    return "p0_mc_top1", P0_ROOT / scene / "mc_atlas_disk"
+def _resolve_frozen_atlas_dir(scene: str, atlas_mode: str, p1p2_root: Path) -> tuple[str, Path]:
+    """Resolve an explicitly frozen atlas mode (NEVER inspects held-out OCR JSON)."""
+    adir = p1p2_root / scene / "atlases" / atlas_mode
+    if (adir / "charts_meta.json").is_file():
+        return atlas_mode, adir
+    if atlas_mode == "mc_top1":
+        return "mc_top1", P0_ROOT / scene / "mc_atlas_disk"
+    raise FileNotFoundError(f"Frozen atlas '{atlas_mode}' not found for scene {scene} under {p1p2_root}")
 
 
 def _build_slerp_path_from_shared(shared_poses_json: Path, ref_transforms: Path, n_frames: int, out_w: int, out_h: int) -> list[dict[str, Any]]:
@@ -119,7 +92,7 @@ def _build_slerp_path_from_shared(shared_poses_json: Path, ref_transforms: Path,
 
 
 def _render_metal_bg_path(
-    splat_irgs2_path: Path,
+    splat_irgs_path: Path,
     poses: list[dict[str, Any]],
     out_w: int,
     out_h: int,
@@ -127,8 +100,10 @@ def _render_metal_bg_path(
     shader_copy: Path,
     work_dir: Path,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], float]:
-    raw_bytes = splat_irgs2_path.read_bytes()
-    xyz = np.frombuffer(raw_bytes, dtype="<f4", offset=32).reshape(-1, 32)[:, :3]
+    raw_bytes = splat_irgs_path.read_bytes()
+    ver, cnt, _, flags = struct.unpack_from("<IIII", raw_bytes, 4)
+    stride_f32 = 32 if (ver == 2 or (ver == 3 and (flags & 1))) else 8
+    xyz = np.frombuffer(raw_bytes, dtype="<f4", offset=32, count=cnt * stride_f32).reshape(cnt, stride_f32)[:, :3]
     tmp_splat = work_dir / "bg_path.splat"
     tmp_splat.write_bytes(raw_bytes)
     zero_gtz = np.zeros((out_h, out_w), dtype="<f4").tobytes()
@@ -233,7 +208,7 @@ def measure_hybrid_temporal_flicker(
     }
 
 
-def run_p4_suite(out_root: Path, n_frames: int = 30, out_w: int = 960, out_h: int = 720) -> dict[str, Any]:
+def run_p4_suite(out_root: Path, n_frames: int = 30, out_w: int = 960, out_h: int = 720, atlas_mode: str = "mc_top1") -> dict[str, Any]:
     out_root.mkdir(parents=True, exist_ok=True)
     bins = build_v2_binaries(STEP1_ROOT / "bin")
     _, render_bin, shader_copy, _ = bins
@@ -245,7 +220,7 @@ def run_p4_suite(out_root: Path, n_frames: int = 30, out_w: int = 960, out_h: in
     for scene in ("S1_bookshelf", "S2_tea_table", "S3_sideboard"):
         sc_out = out_root / scene
         sc_out.mkdir(parents=True, exist_ok=True)
-        best_code, atlas_dir = _select_best_p2_atlas(scene, P1P2_ROOT)
+        best_code, atlas_dir = _resolve_frozen_atlas_dir(scene, atlas_mode, P1P2_ROOT)
         charts_direct = load_multichart_atlas(atlas_dir)
         cheap_ply = P0_ROOT / "models" / scene / "cheap_3dgs" / "model_1000.ply"
         ihyb_path = sc_out / f"{scene}_cheap_{best_code}.ihyb"
@@ -296,10 +271,10 @@ def run_p4_suite(out_root: Path, n_frames: int = 30, out_w: int = 960, out_h: in
             poses = _build_slerp_path_from_shared(shared_p, ref_tr, n_frames=n_frames, out_w=out_w, out_h=out_h)
             with tempfile.TemporaryDirectory() as td:
                 td_p = Path(td)
-                bg_irgs2 = td_p / "cheap_irgs2.splat"
-                convert_ply_to_splat(cheap_ply, bg_irgs2, format_mode="irgs2")
+                ex_bg_roam = td_p / "bg_v3.splat"
+                load_hybrid_ihyb(ihyb_path, extract_bg_splat_path=ex_bg_roam)
                 bg_rgbs, bg_deps, bg_alps, metal_ms = _render_metal_bg_path(
-                    bg_irgs2, poses, out_w, out_h, render_bin, shader_copy, td_p,
+                    ex_bg_roam, poses, out_w, out_h, render_bin, shader_copy, td_p,
                 )
             # Composite .ihyb charts with jointZ-v2 over the 30-frame trajectory
             hyb_rgbs, hyb_deps, hyb_masks = [], [], []
@@ -381,8 +356,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-root", type=Path, default=ROOT / "artifacts/studio/private_runs/p4_hybrid_system_20261230")
     ap.add_argument("--frames", type=int, default=30)
+    ap.add_argument("--atlas-mode", type=str, default="mc_top1", help="Frozen atlas mode (no test-set peeking)")
     args = ap.parse_args(argv)
-    run_p4_suite(args.out_root.resolve(), n_frames=args.frames)
+    run_p4_suite(args.out_root.resolve(), n_frames=args.frames, atlas_mode=args.atlas_mode)
     return 0
 
 

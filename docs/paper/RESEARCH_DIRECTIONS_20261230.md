@@ -202,18 +202,19 @@
 
 ---
 
-## 八、验证状态台账（平台边界）
+## 八、验证状态台账（平台边界 · 2026-12-30 晚审计闭环更新）
 
 - **代码完成 & 单测通过（Windows）**：`test_s1_attribution_eval.py`、`test_s1_competitors_win.py`、`test_p0_int8_codec.py`。
-- **代码完成 & 单测/GPU 梯度核对通过（Mac）**：`test_mac_p0_dual_ocr.py`（2/2）、`test_e3_multichart_atlas.py`（3/3，含 `jointZ` 与 `jointZ-v2`）、`test_p0_hybrid_ablation.py`（4/4，含 `S2` QR 旋转方向）、`test_hybrid_container.py`（1/1，`.ihyb` v1 打包/回读/损坏检测）、`test_p1_p2_competitors_and_seam.py`（4/4，Dinic/梯度 graph-cut/亚像素配准/Poisson）、`test_p3_eval_protocol.py`（3/3，扩展可读性/Bootstrap CI/盲测包）、`test_eval_competitor_renders_mac.py` 及 `IROOM_RUN_GPU_TESTS=1 test_paper_eval_mac`（**8/8，含 `108/108` FP32 梯度检验**）。
-- **Windows RTX 5080 已实测（全程 `0` 次新增 `nvlddmkm` 153 事件）**：Phase 1 取证（`S1/S2/S3`）、`S1` 全部 `E1–E5` 探针、`S2` Stage-1 `2DGS 7k` + `TG16 混合 3k` + `E1 3k` + `E3v3/E3 h128` 冻结验证、统一 `RapidOCR PP-OCRv4` 评测与 4 张对比/Pareto 图（无镜框人脸泄漏）。
-- **Mac M3 Pro 已实测（P0–P4 全部当前可执行项）**：
-  - **P0**：统一背景与全成本混合消融矩阵、`PSNR` 误差分解、`VisionBarcode` QR 解码（`iRoom` `f1e9afe` / `iRoom-data` `fc56272`）。
-  - **P1**：`V2 w/o LiDAR` 对称消融（6 次 Metal 训练，证实纯高斯文字优势高度依赖 LiDAR 先验：`S1` `V2 F` Vis `75.4%→41.0%`、`V2 F+E1` `82.0%→36.1% / Rap 82.0%→27.9%`；`S2` `V2 F+E1` `16.7%/31.0% → 0%/0%`；`S3` `0%/0%`）；`LTBC Mesh+Tex`（ECCV 2014 风格，`S1 34.4%/29.5%`、`S2 31.0%/45.2%`、`S3 0%/0%`）；`Hybrid-MG 1024 Avg/LTBC`（IJCAI 2025 风格，`S2` `Avg 0%/0%`、`LTBC 45.2%/54.8%` vs `MC Top1 69.0%/92.9%`；`S1` `Hybrid-MG 1024 LTBC` `70.5%/77.0%`）。
-  - **P2**：`jointZ-v2`（`S1` `OccBg 13.97%→9.49%`、`ROICov 0.554→0.595`、OCR 零掉点）+ 6 臂消缝/配准矩阵（`S2` 彻底消除斜向接缝，`LocReg+Poisson` Vis `69.0%→73.8%`、整词 `20%→40%`、整短语 `0/4→1/4`，QR 仍 `0/3`）。
-  - **P3**：协议统一（`CAPTURE_CHECKLIST_8SCENES.md` 与 `experiments.md`）、`S1` 3-Seed 双引擎稳定性（`V2_F_highcap` Vis `75.4% [75.4–83.6]` / Rap `55.7% [52.5–57.4]` / Zh `44.7% [36.8–52.6]`）与 `54` 项匿名盲测人类抄录包。
-  - **P4**：真实单文件 `.ihyb` v1（`S1` **`3.31 MiB` / `36.9 ms`**、`S2` **`4.73 MiB` / `66.6 ms`**、`S3` **`3.11 MiB` / `49.7 ms`**，相对 `TG16 4K 7k` `47.79 MiB` 为 **`10–14.4×` 真实单文件缩小**）与 30 帧连续漫游基准（Metal BG **`13.57–13.92 ms/f`**，CPU 版 `MC+jointZ-v2` `264.8–328.9 ms/f`；闪烁 MAE `S1 0.00211→0.01005`、`S2 0.00173→0.00588`）。
-  - 私有归档：`iRoom-data/mac/{p1_p2_20261230,p3_protocol_20261230,p4_hybrid_system_20261230}/`（`78 MiB`，`882` 条 `SHA256SUMS` 全通过）。
+- **代码完成 & 单测/GPU 梯度核对通过（Mac，9 个套件共 22 项全部通过）**：`test_e3_multichart_atlas.py`（4/4，含 `jointZ`、`jointZ-v2` 与 `mipmap` 抗混叠）、`test_mac_p0_dual_ocr.py`（2/2）、`test_p0_hybrid_ablation.py`（4/4）、`test_hybrid_container.py`（1/1）、`test_p1_p2_competitors_and_seam.py`（4/4）、`test_p3_eval_protocol.py`（3/3，含 `extra_char_ratio_vs_targets_pct`）、`test_ihyb_strict_eval.py`（2/2）、`test_cylindrical_chart.py`（1/1）、`test_stage_b_adaptive_budget.py`（1/1）及 `IROOM_RUN_GPU_TESTS=1 test_paper_eval_mac`（**8/8，含 `108/108` FP32 梯度检验**）。
+- **口径收紧说明**：① `.ihyb` 相对 P0 `IRGS2` 估算**整体缩小 `1.8–2.3×`**（`~4×` 仅指背景从 `128 B` 降至 `32 B/splat`）；② `OccBg%` 统一称为**图集拒绝占比（`Rej%`）**；③ `LTBC` / `Hybrid-MG 1024` 标为**受控风格基线**（非官方原版复现）；④ 评测入口已清除 `range(3)` 与测试集挑法逻辑。
+- **Mac M3 Pro 阶段 A（证据闭环与公平性修正）已实测**：
+  - **2×2 LiDAR 对称消融**（纯光学初值 vs 融合初值 × 训练期 LiDAR 监督 OFF/ON，`seed 42`）：证实**训练期 LiDAR 几何监督是文字恢复主因**——`S1` 纯光学 `OFF→ON` PSNR `15.31→20.24 (+4.93 dB)`、Vis `32.8%→68.9% (+36.1 pp)`、Rap `29.5%→63.9% (Zh 10.5%→60.5%)`；`S2` 纯光学 `OFF→ON` `0%/0% → 14.3%/26.2% (Zh 15.8%)`（超融合+ON `11.9%/19.0%`）；`S3` 纯光学 `OFF` 崩溃（PSNR `8.95`）→ `ON` `18.51 (+9.56 dB)`。
+  - **严格 `.ihyb`-Only 全链路闭环 + SH0 32B 原生直渲 30 帧漫游 + Mipmap 抗混叠**：`S1` `mc_top1`（`3.31 MiB`）`77.0% (3/5) / 75.4% (2/5)`；`S2` `mc_top1`（`4.73 MiB`）`66.7% / 92.9% (Zh 94.7%, 2/4)`、`mc_grad_graphcut`（`4.55 MiB`）`71.4% (1/4) / 85.7% (2/4)`；全部 8 组**静态重复 MAE `0.00000`**、可见切换 **`0.06%–0.12%`**；**Mipmap 降闪烁 MAE `37–54%`**（`S1 0.01003→0.00462`, 内 `-63%`, PathOCR `60.7%→62.3%`；`S2 0.00587→0.00368`, PathOCR `48.8%→53.6%`）。
+  - **Per-Plane Best-Still 基线 & `jointZ-v2` 因子拆解**：`S1` 打平（`1.27M` `77.0%/75.4%`）；**`S2` 暴跌至 `26.2%/33.3%`**（vs `MC Top1` `69.0%/92.9%`, **`+42.8/+59.6 pp`**），确证逐纹素多视角选择净收益；`jointZ-v2` 双因子在 `S1` 独立下降 `Rej%`（`13.97% → 10.66% / 12.41% → 9.49%`），`S2` 稳定 `20.8%`。
+- **Mac M3 Pro 阶段 B（等预算与创新探索）已实测**：
+  - **`1 / 2 / 4 / 8 MiB` 等预算曲线**（零泄漏预测器在 `S2` 把药盒 `1.161` 与桌面 `0.051` 拉开 `22.7×`）：`S1` 上 `Adaptive-Legib v1` 在 `B=1 MiB`（`0.91M`）达 Rap `77.0%`（vs `UniformPhys 62.3%`, `+14.7 pp`；`FixedRes 73.8%`）、`B=2 MiB`（`1.58M`）达 Vis `77.0% (62.5%词)`；`S2` 上 `FixedRes Top1` 表现极强（`1M: 54.8%/78.6%`, `4M: 66.7%/95.2%`），而 `Adaptive-Legib v1` 因 `du/db` 过度偏好小碎片面片而饿死大药盒主面（`chart 1` 仅分配 `1.0 mm`），需改为面积/信息量加权效益与主面保底后再跨新场景复验。
+  - **`S3` 竖直圆柱图集初试**：提取 4 圆柱（`0.22 MiB`, `cyl_roi_cov 0.0275`, `0%/0%`），目视定位 `up_axis` 误选水平方向（待改用 ARKit 重力垂直轴）。
+  - 私有归档：`iRoom-data/mac/stage_ab_20261230/`（`25 MiB` 含 6 份严格 `.ihyb` 单文件，`908` 条 `SHA256SUMS` 全通过）。
 - **尚未完成 & 需在 Windows 执行的工作**：
-  - **Windows（RTX 5080 / 3070）**：`S2` `TG16 4K 7k+7k` 强基线补跑；`TG16/A²TG` 静态帧 `--stage2-stills-only` 复验；RTX 3070（8 GiB）最低配置基准与 `.ihyb` 跨平台加载核验。
-  - **Mac / iPhone / 人工**：`S2` QR 真实解码突破（`0/3 → ≥ 1/3`）；6–8 个独立新场景采集（≥ 12 留出机位 + 漫游路径）与公开数据集（ScanNet++/STRinGS）外部验证；`54` 项盲测人类抄录打分与逐行人工 CER；`MC+jointZ-v2` Metal/CUDA GPU 着色器实时化与 iPhone 17 Pro Max 真机帧率/峰值内存测试；`S3` 曲面标签/非平面文字专项方案。
+  - **Windows（RTX 5080 / 3070）**：W1 `S2` `TG16 4K 7k+7k` + `E1 7k`；W2 官方传统 MVS 纹理重建（OpenMVS / `mvs-texturing`）与官方 `Hybrid Mesh-Gaussian` 复现；W3 `A²TG + E1` 交叉消融与纯光学初值 `TG16`；W4 RTX 3070（8 GiB）最低配置基准与 `.ihyb` 跨平台校验。
+  - **Mac / iPhone / 人工**：修复 `Adaptive-Legib v2` 小碎片饿死主面问题与 `S3` 重力轴圆柱提取；6–8 个独立新场景采集（≥ 12 留出视角 + 漫游路径）与公开数据集外部验证；多参与者平衡随机盲测抄录与逐行全标注 CER；`MC+jointZ-v2+Mipmap` Metal 着色器移植（第一阶段目标稳定 **30 FPS**）与 iPhone 真机验收。

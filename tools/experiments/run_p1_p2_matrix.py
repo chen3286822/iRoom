@@ -192,10 +192,11 @@ def train_v2_nolidar_suite(out_root: Path, ocr_python: Path, scenes: list[str]) 
         rot_ccw = int(spec.get("rotate_ccw") or 0)
         gt_imgs = [np.asarray(Image.open(ref_hd / f["file_path"]).convert("RGB")) for f in frames]
 
+        n_views = len(frames)
         with tempfile.TemporaryDirectory() as td:
             paths, kmap = [], {}
             for code, _, edir, _ in export_entries:
-                for i in range(3):
+                for i in range(n_views):
                     im = Image.fromarray(np.asarray(Image.open(edir / f"shared_aligned_{i}.png").convert("RGB"))[ry0:ry1, rx0:rx1])
                     if rot_ccw:
                         im = im.rotate(rot_ccw, expand=True)
@@ -203,7 +204,7 @@ def train_v2_nolidar_suite(out_root: Path, ocr_python: Path, scenes: list[str]) 
                     im.save(p)
                     paths.append(str(p))
                     kmap[str(p)] = (code, i)
-            for i in range(3):
+            for i in range(n_views):
                 im = Image.fromarray(gt_imgs[i][ry0:ry1, rx0:rx1])
                 if rot_ccw:
                     im = im.rotate(rot_ccw, expand=True)
@@ -214,12 +215,12 @@ def train_v2_nolidar_suite(out_root: Path, ocr_python: Path, scenes: list[str]) 
             vis_res = run_vision_ocr_batch(paths, ocr_bin)
             rap_res, _ = _run_rapidocr_batch(paths, ocr_python=ocr_python)
 
-        gt_vis_n = [_norm_ocr_alnum(vis_res[next(k for k, v in kmap.items() if v == ("GT", i))]["text"]) for i in range(3)]
-        gt_rap_n = [_norm_ocr_alnum(rap_res[next(k for k, v in kmap.items() if v == ("GT", i))]["text"]) for i in range(3)]
+        gt_vis_n = [_norm_ocr_alnum(vis_res[next(k for k, v in kmap.items() if v == ("GT", i))]["text"]) for i in range(n_views)]
+        gt_rap_n = [_norm_ocr_alnum(rap_res[next(k for k, v in kmap.items() if v == ("GT", i))]["text"]) for i in range(n_views)]
         scene_rows = []
         for code, lbl, edir, est in export_entries:
             psnrs, ssims, rpsnrs, ews, vis_s, rap_s, vis_tok, rap_tok, vis_ext, rap_ext = [], [], [], [], [], [], [], [], [], []
-            for i in range(3):
+            for i in range(n_views):
                 arr = np.asarray(Image.open(edir / f"shared_aligned_{i}.png").convert("RGB"))
                 m = eval_rgb_metrics(arr, gt_imgs[i], roi)
                 psnrs.append(m["full_psnr"])
@@ -303,19 +304,20 @@ def run_p1_p2_scene(
     rot_ccw = int(spec.get("rotate_ccw") or 0)
     gt_imgs = [np.asarray(Image.open(ref_hd / f["file_path"]).convert("RGB")) for f in frames]
 
-    # Reuse cached cheap_3dgs background from P0 matrix
-    bg_dir = P0_ROOT / scene / "bg_exports" / "cheap_3dgs"
-    bg_stats = json.loads((bg_dir / "stats.json").read_text(encoding="utf-8"))
-    bg_rgb = [np.asarray(Image.open(bg_dir / f"shared_aligned_{i}.png").convert("RGB")) for i in range(3)]
-    bg_depth = [np.load(bg_dir / f"shared_aligned_{i}_depth.npy") for i in range(3)]
-    bg_alpha = [np.load(bg_dir / f"shared_aligned_{i}_alpha.npy") for i in range(3)]
-    bg_mib = float(bg_stats["MiB"])
-    bg_sec = float(bg_stats["train_sec"] or 0.0)
-
     # Load training COLMAP & extract frozen E3-MultiChart planes once
     colmap_dir = data_repo / "datasets" / scene / scene / "colmap_full4k"
     eval_poses_p = data_repo / "datasets" / scene / scene / "eval_heldout" / "eval_poses.json"
     eval_data = json.loads(eval_poses_p.read_text(encoding="utf-8"))
+    n_views = len(eval_data["views"])
+
+    # Reuse cached cheap_3dgs background from P0 matrix
+    bg_dir = P0_ROOT / scene / "bg_exports" / "cheap_3dgs"
+    bg_stats = json.loads((bg_dir / "stats.json").read_text(encoding="utf-8"))
+    bg_rgb = [np.asarray(Image.open(bg_dir / f"shared_aligned_{i}.png").convert("RGB")) for i in range(n_views)]
+    bg_depth = [np.load(bg_dir / f"shared_aligned_{i}_depth.npy") for i in range(n_views)]
+    bg_alpha = [np.load(bg_dir / f"shared_aligned_{i}_alpha.npy") for i in range(n_views)]
+    bg_mib = float(bg_stats["MiB"])
+    bg_sec = float(bg_stats["train_sec"] or 0.0)
     pts, stills = load_colmap_training_data(colmap_dir)
     cam_centers = np.stack([s["cam_c"] for s in stills], axis=0)
     base_charts = extract_multichart_planes(
@@ -393,9 +395,9 @@ def run_p1_p2_scene(
     # P1.1: LTBC Mesh+Texture 2.5D
     _save_arm(
         "ltbc_mesh_tex", "P1: LTBC Mesh+Tex (ECCV14)",
-        [np.asarray(Image.open(ltbc_dir / f"shared_aligned_{i}.png").convert("RGB")) for i in range(3)],
-        [np.load(ltbc_dir / f"shared_aligned_{i}_mask.npy") for i in range(3)],
-        float(ltbc_stats["MiB"]), 0.0, float(ltbc_stats["train_sec"]), 0.0, [0.0, 0.0, 0.0], ltbc_stats.get("mrf"),
+        [np.asarray(Image.open(ltbc_dir / f"shared_aligned_{i}.png").convert("RGB")) for i in range(n_views)],
+        [np.load(ltbc_dir / f"shared_aligned_{i}_mask.npy") for i in range(n_views)],
+        float(ltbc_stats["MiB"]), 0.0, float(ltbc_stats["train_sec"]), 0.0, [0.0] * n_views, ltbc_stats.get("mrf"),
     )
 
     # P1.2 & P1.3: Hybrid Mesh-Gaussian (IJCAI 2025 style, 1024 cap)
@@ -431,9 +433,9 @@ def run_p1_p2_scene(
 
     # Dual-OCR + extended word accuracy + extra chars + QR + PSNR error decomp
     all_eval = [{
-        "code": "GT", "label": "GT 原图", "imgs": gt_imgs, "masks": [None, None, None],
+        "code": "GT", "label": "GT 原图", "imgs": gt_imgs, "masks": [None] * n_views,
         "atlas_mib": None, "bg_mib": None, "total_est_mib": None,
-        "atlas_sec": None, "bg_sec": None, "e2e_sec": None, "occ_pcts": [0.0, 0.0, 0.0],
+        "atlas_sec": None, "bg_sec": None, "e2e_sec": None, "occ_pcts": [0.0] * n_views,
     }] + arms
 
     with tempfile.TemporaryDirectory() as td:
@@ -450,19 +452,19 @@ def run_p1_p2_scene(
         vis_res = run_vision_ocr_batch(paths, ocr_bin)
         rap_res, _ = _run_rapidocr_batch(paths, ocr_python=ocr_python)
 
-    gt_vis_n = [_norm_ocr_alnum(vis_res[next(k for k, v in kmap.items() if v == ("GT", i))]["text"]) for i in range(3)]
-    gt_rap_n = [_norm_ocr_alnum(rap_res[next(k for k, v in kmap.items() if v == ("GT", i))]["text"]) for i in range(3)]
-    gt_qr = _decode_s2_qr_payloads(gt_imgs, roi, barcode_bin, rot_ccw=rot_ccw) if scene == "S2_tea_table" else [[], [], []]
+    gt_vis_n = [_norm_ocr_alnum(vis_res[next(k for k, v in kmap.items() if v == ("GT", i))]["text"]) for i in range(n_views)]
+    gt_rap_n = [_norm_ocr_alnum(rap_res[next(k for k, v in kmap.items() if v == ("GT", i))]["text"]) for i in range(n_views)]
+    gt_qr = _decode_s2_qr_payloads(gt_imgs, roi, barcode_bin, rot_ccw=rot_ccw) if scene == "S2_tea_table" else [[] for _ in range(n_views)]
     gt_qr_targets = [x[0] for x in gt_qr if x]
 
     rows: list[dict[str, Any]] = []
     for a in all_eval:
         code = a["code"]
-        qr_res = _decode_s2_qr_payloads(a["imgs"], roi, barcode_bin, rot_ccw=rot_ccw) if scene == "S2_tea_table" else [[], [], []]
+        qr_res = _decode_s2_qr_payloads(a["imgs"], roi, barcode_bin, rot_ccw=rot_ccw) if scene == "S2_tea_table" else [[] for _ in range(n_views)]
         qr_hits = sum(1 for x in qr_res if x and (not gt_qr_targets or x[0] == gt_qr_targets[0]))
         views_rgb, views_dec, views_vis, views_rap, fcovs, rcovs = [], [], [], [], [], []
         v_tok, r_tok, v_ext, r_ext = [], [], [], []
-        for i in range(3):
+        for i in range(n_views):
             sp = next(k for k, v in kmap.items() if v == (code, i))
             vt, rt = vis_res[sp]["text"], rap_res[sp]["text"]
             views_vis.append(score_ocr_extended(vt, gt_text, gt_vis_n[i] or None))
@@ -569,14 +571,14 @@ def run_p1_p2_scene(
             "subheader": f"{r['total_est_mib']:.1f}M | V:{r['vis_ocr_pct']:.0f}% R:{r['rap_ocr_pct']:.0f}%",
             "accent": (90, 155, 255) if pc.startswith("mc_") else (235, 165, 75),
             "images": [_prep(x) for x in a["imgs"]],
-            "captions": [f"v{i} | occ {a['occ_pcts'][i]:.1f}%" for i in range(3)],
+            "captions": [f"v{i} | occ {a['occ_pcts'][i]:.1f}%" for i in range(n_views)],
         })
     rh, rw = cols[0]["images"][0].shape[:2]
     build_labeled_roi_grid(
         out_png=out_root / f"fig_p1_p2_{scene}.png",
         title=f"{scene} · P1 强竞品与 P2 消缝/配准矩阵（jointZ-v2）",
-        subtitle="严格 ROI 裁剪，零锐化/零增强；对比 ECCV14/IJCAI25 基线 vs Top1/Grad-GC/LocReg+GC/Poisson",
-        row_labels=["v0", "v1", "v2"],
+        subtitle="严格 ROI 裁剪，零锐化/零增强；对比 ECCV14/IJCAI25 受控基线 vs Top1/Grad-GC/LocReg+GC/Poisson",
+        row_labels=[f"v{i}" for i in range(n_views)],
         columns=cols,
         roi=[0, 0, rw, rh],
         col_width=340,
