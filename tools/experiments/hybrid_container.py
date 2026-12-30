@@ -46,19 +46,28 @@ def _sha256_bytes(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
 
-def _encode_chart_blobs(charts: list[PlaneChart], jpeg_quality: int = 95) -> tuple[list[dict[str, Any]], bytes]:
+def _encode_chart_blobs(charts: list[PlaneChart], jpeg_quality: int = 95, *,
+                        encoded: list[tuple[bytes, bytes]] | None = None) -> tuple[list[dict[str, Any]], bytes]:
     meta_charts: list[dict[str, Any]] = []
     chunks: list[bytes] = []
     cursor = 0
-    for ch in charts:
-        assert ch.rgb is not None and ch.mask is not None
-        jb = io.BytesIO()
-        Image.fromarray(ch.rgb).save(jb, format="JPEG", quality=jpeg_quality, subsampling=0)
-        jpg_bytes = jb.getvalue()
-
-        mb = io.BytesIO()
-        Image.fromarray(ch.mask.astype(np.uint8) * 255, mode="L").save(mb, format="PNG")
-        msk_bytes = mb.getvalue()
+    if encoded is not None and len(encoded) != len(charts):
+        raise ValueError("Each chart needs one JPEG/PNG pair")
+    for index, ch in enumerate(charts):
+        if encoded is None:
+            assert ch.rgb is not None and ch.mask is not None
+            jb, mb = io.BytesIO(), io.BytesIO()
+            Image.fromarray(ch.rgb).save(jb, format="JPEG", quality=jpeg_quality, subsampling=0)
+            Image.fromarray(ch.mask.astype(np.uint8) * 255).save(mb, format="PNG")
+            jpg_bytes, msk_bytes = jb.getvalue(), mb.getvalue()
+        else:
+            # Preserve measured bytes without another lossy JPEG generation.
+            jpg_bytes, msk_bytes = encoded[index]
+            for blob, fmt in ((jpg_bytes, "JPEG"), (msk_bytes, "PNG")):
+                with Image.open(io.BytesIO(blob)) as im:
+                    if im.size != (ch.width, ch.height) or im.format != fmt:
+                        raise ValueError("Encoded chart dimensions or format mismatch")
+                    im.load()
 
         mc = ch.to_meta()
         mc["jpg_offset"] = cursor
@@ -82,6 +91,7 @@ def pack_hybrid_ihyb(
     has_sh3: bool = False,
     jpeg_quality: int = 95,
     extra_meta: dict[str, Any] | None = None,
+    encoded: list[tuple[bytes, bytes]] | None = None,
 ) -> dict[str, Any]:
     """Pack background PLY (+ optional .itex) as IRGS v3 + MultiChart atlas into a single atomic `.ihyb` file."""
     out_path = Path(out_path)
@@ -93,7 +103,7 @@ def pack_hybrid_ihyb(
         bg_info = pack_irgs_v3(Path(ply_path), bg_splat, itex_path=itex_path, has_sh3=has_sh3)
         bg_bytes = bg_splat.read_bytes()
 
-    meta_charts, atlas_bytes = _encode_chart_blobs(charts, jpeg_quality=jpeg_quality)
+    meta_charts, atlas_bytes = _encode_chart_blobs(charts, jpeg_quality=jpeg_quality, encoded=encoded)
     meta_doc: dict[str, Any] = {
         "format": "IHYB_v1",
         "jpeg_quality": int(jpeg_quality),

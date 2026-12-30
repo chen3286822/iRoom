@@ -3,7 +3,7 @@
 Measures end-to-end strictly from a single `.ihyb` file:
   - Build: `swiftc -O` -> `artifacts/studio/private_runs/paper_v2_step1_diag/bin/render_hybrid_metal`
   - Equivalence: RGB MAE vs CPU `render_multichart_view` + Dual-OCR (`Vision` + `RapidOCR`) on held-out views
-  - Real-time roaming: 30-frame continuous SLERP path at `960x720` (and `1920x1440`) — wall FPS, GPU-only FPS,
+  - Real-time roaming: 30-frame continuous SLERP path at `960x720` — wall FPS, GPU-only FPS,
     static repeat MAE, mipmap OFF vs ON flicker MAE, and PathOCR stability!
 """
 
@@ -13,7 +13,6 @@ import argparse
 import json
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -21,7 +20,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from tools.experiments.e3_multichart_atlas import load_multichart_atlas, render_multichart_view
+from tools.experiments.e3_multichart_atlas import load_multichart_atlas
 from tools.experiments.eval_competitor_renders_mac import eval_rgb_metrics
 from tools.experiments.hybrid_container import pack_hybrid_ihyb
 from tools.experiments.ihyb_strict_eval import render_ihyb_poses_strict
@@ -94,11 +93,11 @@ def run_metal_hybrid_cli(
     return stats, imgs
 
 
-def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
+def run_benchmark_suite(out_root: Path, ocr_python: Path, models_root: Path | None = None) -> dict[str, Any]:
     out_root.mkdir(parents=True, exist_ok=True)
     bin_path = build_metal_hybrid_binary()
     _, render_bin, shader_copy, ocr_bin = build_v2_binaries(STEP1_ROOT / "bin")
-    data_repo = Path("/Users/chenfeifei/Projects/iRoom-data")
+    data_repo = ROOT.parent / "iRoom-data"
 
     # Pack compact `.ihyb` files for best Adaptive-TALA v2 Top1 at B=2M & B=4M alongside Stage A mc_top1
     ihyb_dir = out_root / "ihybs"
@@ -106,7 +105,12 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
     targets: list[tuple[str, str, Path]] = []
 
     for sc in ("S1_bookshelf", "S2_tea_table"):
-        sa_ihyb = STAGE_AB_ROOT / "ihyb_strict" / f"{sc}_mc_top1.ihyb"
+        if models_root is not None:
+            for b in (1, 2):
+                path = models_root / sc / "guarded" / f"b{b}_joint_dp.ihyb"
+                targets.append((sc, f"tala21_b{b}M", path))
+            continue
+        sa_ihyb = STAGE_AB_ROOT / "ihyb_strict" / sc / f"{sc}_cheap_mc_top1.ihyb"
         if sa_ihyb.is_file():
             targets.append((sc, "mc_top1", sa_ihyb))
         cheap_ply = P0_ROOT / "models" / sc / "cheap_3dgs" / "model_1000.ply"
@@ -121,6 +125,8 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
                     pack_hybrid_ihyb(cheap_ply, charts, out_ihyb, has_sh3=False, jpeg_quality=int(meta.get("jpeg_q", 95)))
                 targets.append((sc, f"tala_v2_{btag}", out_ihyb))
 
+    if not targets:
+        raise FileNotFoundError("No hybrid benchmark inputs found")
     results: list[dict[str, Any]] = []
     for sc, tag, ihyb_path in targets:
         sc_out = out_root / f"{sc}_{tag}"
@@ -157,7 +163,9 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
                     if rot_ccw:
                         im = im.rotate(rot_ccw, expand=True)
                     p = Path(td) / f"{lbl}_{i}.png"
-                    im.save(p); paths.append(str(p)); kmap[str(p)] = (lbl, i)
+                    im.save(p)
+                    paths.append(str(p))
+                    kmap[str(p)] = (lbl, i)
             vis_res = run_vision_ocr_batch(paths, ocr_bin)
             rap_res, _ = _run_rapidocr_batch(paths, ocr_python=ocr_python)
         v_scores, r_scores = [], []
@@ -170,7 +178,7 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
         # 2. 30-frame continuous SLERP roaming at 960x720 (real-time preview target)
         W_rt, H_rt = 960, 720
         sx, sy = W_rt / float(W_hd), H_rt / float(H_hd)
-        path_poses = _build_slerp_path_from_shared(eval_data["views"], n_frames=30, out_w=W_rt, out_h=H_rt)
+        path_poses = _build_slerp_path_from_shared(STEP1_ROOT / sc / "shared_eval_poses.json", ref_hd / "transforms.json", n_frames=30, out_w=W_rt, out_h=H_rt)
         for pp in path_poses:
             pp["w"], pp["h"] = W_rt, H_rt
 
@@ -182,10 +190,15 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
         _, rep_mip = run_metal_hybrid_cli(bin_path, ihyb_path, [path_poses[0], path_poses[0]], sc_out / "static_rep_mip", dump_pngs=True, use_mipmap=True, warmup=1)
         static_mae_mip = float(np.mean(np.abs(rep_mip[0].astype(np.float32) - rep_mip[1].astype(np.float32))))
 
-        # Flicker MAE along 30-frame path (using CPU BG depths solely for reprojection check!)
+        # Use the reference composite depth for both versions (same geometry).
         rt_cpu_bg = render_ihyb_poses_strict(ihyb_path, path_poses, render_bin, shader_copy, joint_z_mode="coherent", joint_depth_margin_m=0.020, use_mipmap=False)
-        f_nomip = measure_hybrid_temporal_flicker(rt_nomip_imgs, rt_cpu_bg["bg_deps"], rt_cpu_bg["bg_alps"], rt_cpu_bg["masks"], path_poses)
-        f_mip = measure_hybrid_temporal_flicker(rt_mip_imgs, rt_cpu_bg["bg_deps"], rt_cpu_bg["bg_alps"], rt_cpu_bg["masks"], path_poses)
+        f_nomip = measure_hybrid_temporal_flicker(rt_nomip_imgs, rt_cpu_bg["depths"], rt_cpu_bg["bg_alps"], rt_cpu_bg["masks"], path_poses)
+        f_mip = measure_hybrid_temporal_flicker(rt_mip_imgs, rt_cpu_bg["depths"], rt_cpu_bg["bg_alps"], rt_cpu_bg["masks"], path_poses)
+
+        rt_cpu_mip = render_ihyb_poses_strict(ihyb_path, path_poses, render_bin, shader_copy, joint_z_mode="coherent", joint_depth_margin_m=0.020, use_mipmap=True)
+        def path_mae(images, reference):
+            return round(float(median(float(np.abs(a.astype(np.float32) - b).mean())
+                                      for a, b in zip(images, reference["rgbs"], strict=True))), 4)
 
         # Along-path Vision OCR stability (mip vs nomip)
         rx0_s, ry0_s, rx1_s, ry1_s = int(rx0 * sx), int(ry0 * sy), int(rx1 * sx), int(ry1 * sy)
@@ -198,7 +211,8 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
                     if rot_ccw:
                         im = im.rotate(rot_ccw, expand=True)
                     p = Path(td) / f"f_{fi:03d}.png"
-                    im.save(p); ppaths.append(str(p))
+                    im.save(p)
+                    ppaths.append(str(p))
                 vr = run_vision_ocr_batch(ppaths, ocr_bin)
             f_scs = [score_ocr_extended(vr[p]["text"], gt_text, None)["legacy_ocr_pct"] for p in ppaths]
             path_ocr[mtag] = {
@@ -218,6 +232,9 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
             "hd_vis_ocr": round(float(median(v_scores)), 1),
             "hd_rap_ocr": round(float(median(r_scores)), 1),
             "hd_fps_wall": gpu_hd_stats["fps_wall"],
+            "rt960_mae_nomip": path_mae(rt_nomip_imgs, rt_cpu_bg),
+            "rt960_mae_mip": path_mae(rt_mip_imgs, rt_cpu_mip),
+            "rt960_fps_wall_nomip": rt_nomip_stats["fps_wall"],
             "rt960_sort_ms": rt_mip_stats["mean_sort_ms"],
             "rt960_gpu_ms": rt_mip_stats["mean_gpu_ms"],
             "rt960_wall_ms": rt_mip_stats["mean_wall_ms"],
@@ -225,20 +242,26 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
             "rt960_fps_gpu": rt_mip_stats["fps_gpu_only"],
             "static_mae_nomip": round(static_mae_nomip, 5),
             "static_mae_mip": round(static_mae_mip, 5),
-            "flicker_nomip": round(f_nomip["all_mae"], 5),
-            "flicker_mip": round(f_mip["all_mae"], 5),
+            "flicker_nomip": round(f_nomip["global_mae_med"], 5),
+            "flicker_mip": round(f_mip["global_mae_med"], 5),
             "path_ocr_nomip": path_ocr["nomip"]["median_pct"],
             "path_ocr_mip": path_ocr["mip"]["median_pct"],
             "ge60_mip_pct": path_ocr["mip"]["ge60_frac_pct"],
             "device": rt_mip_stats["device_name"],
         }
         results.append(row)
+        (sc_out / "result.json").write_text(json.dumps(row, indent=2))
         print(f"[metal] {sc} {tag}: {row['ihyb_mib']:.2f}M MAE={row['gpu_vs_cpu_mae']:.2f} "
               f"HD Vis={row['hd_vis_ocr']:.1f}% Rap={row['hd_rap_ocr']:.1f}% "
               f"960x720={row['rt960_fps_wall']:.1f} FPS wall ({row['rt960_fps_gpu']:.1f} GPU) "
               f"flicker {row['flicker_nomip']:.5f}->{row['flicker_mip']:.5f}", flush=True)
 
     (out_root / "metal_hybrid_bench.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_report(out_root, results)
+    return {"results": results}
+
+
+def write_report(out_root, results):
     md = [
         "# Native Metal GPU `.ihyb` 端到端混合渲染基准（Mac M3 Pro）",
         "",
@@ -253,17 +276,60 @@ def run_benchmark_suite(out_root: Path, ocr_python: Path) -> dict[str, Any]:
             f"**{r['rt960_fps_wall']:.1f}**|{r['rt960_fps_gpu']:.1f}|{r['static_mae_nomip']:.5f}/{r['static_mae_mip']:.5f}|"
             f"{r['flicker_nomip']:.5f}→{r['flicker_mip']:.5f}|{r['path_ocr_mip']:.1f}%|{r['ge60_mip_pct']:.1f}%|"
         )
+    md.extend(["", "30 帧 SLERP，预热 3 帧。耗时含排序、提交和 GPU 等待，排除 PNG 回读、写盘和屏幕呈现。", "",
+               "|场景|配置|960 FPS 关/开|960 RGB MAE 关/开 (0–255)|Path Vision 关/开|Path Rapid 关/开|",
+               "|---|---|---:|---:|---:|---:|"])
+    for r in results:
+        md.append(f"|{r['scene']}|{r['tag']}|{r['rt960_fps_wall_nomip']}/{r['rt960_fps_wall']}|"
+                  f"{r['rt960_mae_nomip']}/{r['rt960_mae_mip']}|{r['path_ocr_nomip']}/{r['path_ocr_mip']}|"
+                  f"{r.get('rapid_path_nomip', '—')}/{r.get('rapid_path_mip', '—')}|")
     (out_root / "METAL_HYBRID_REPORT.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n".join(md), flush=True)
-    return {"results": results}
+
+
+def path_rapid(directory: Path, scene: str, ocr_python: Path):
+    """Score archived 960x720 frames outside the timed section."""
+    spec = json.loads((SCANS_DIR / f"{scene}.spec.json").read_text())
+    frames = json.loads((V1_ROOT / scene / "reference_1920/transforms.json").read_text())["frames"]
+    w, h = frames[0]["w"], frames[0]["h"]
+    roi = spec.get("roi") or _default_roi(w, h)
+    crop = tuple(int(p * factor) for p, factor in zip(roi, (960/w,720/h)*2))
+    with tempfile.TemporaryDirectory(dir=directory) as td:
+        paths = []
+        for key in ("nomip", "mip"):
+            for i in range(30):
+                with Image.open(directory / f"rt_960_{key}/frame_{i:03d}.png") as im:
+                    dst = Path(td) / f"{key}_{i}.png"
+                    im.convert("RGB").crop(crop).rotate(spec.get("rotate_ccw", 0),expand=True).save(dst)
+                    paths.append(str(dst))
+        rap, _ = _run_rapidocr_batch(paths, ocr_python=ocr_python)
+    scores = [score_ocr_extended(rap[f]["text"], spec["gt_text"])["legacy_ocr_pct"] for f in paths]
+    return {"nomip": scores[:30], "mip": scores[30:]}
+
+
+def score_saved_paths(out_root, ocr_python):
+    results = json.loads((out_root / "metal_hybrid_bench.json").read_text())
+    for row in results:
+        directory = out_root / (row["scene"] + "_" + row["tag"])
+        scores = path_rapid(directory, row["scene"], ocr_python)
+        (directory / "rapid_path.json").write_text(json.dumps(scores,indent=2))
+        for key, values in scores.items():
+            row["rapid_path_" + key] = round(float(median(values)),1)
+    (out_root / "metal_hybrid_bench.json").write_text(json.dumps(results,indent=2))
+    write_report(out_root, results)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-root", type=Path, default=ROOT / "artifacts/studio/private_runs/stage_b_v2_20261230/metal_gpu")
     ap.add_argument("--ocr-python", type=Path, default=ROOT / "artifacts/studio/cache/rapidocr_venv/bin/python")
+    ap.add_argument("--models-root", type=Path, help="TALA 2.1 allocation root for frozen joint DP packages")
+    ap.add_argument("--score-saved-paths", action="store_true", help="Add RapidOCR scores for both sets of 30 saved frames")
     args = ap.parse_args(argv)
-    run_benchmark_suite(args.out_root.resolve(), args.ocr_python.absolute())
+    if args.score_saved_paths:
+        score_saved_paths(args.out_root.resolve(), args.ocr_python.absolute())
+        return 0
+    run_benchmark_suite(args.out_root.resolve(), args.ocr_python.absolute(), args.models_root)
     return 0
 
 
