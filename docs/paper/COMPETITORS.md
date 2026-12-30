@@ -278,3 +278,5 @@ gh release create s1-controls-20261229 \
 ```
 
 > 说明：`package` 默认把校验清单写到同目录的 `SHA256SUMS.txt`；打包多个 zip 时若要保留全部校验行，可分别传 `--sums ~/iroom_s1_3070/SHA256SUMS_<tag>.txt`。如在 8 GiB 卡上跑 `colmap_full4k` 遇到 OOM，不要改竞品逻辑，如实保留日志并改在 5080 上跑即可。
+
+> **2026-12-30 Windows 全量复核进度**：三份正式包（`T1..T3, A1..A3`）已在 RTX 5080 完成 `<1e-12` 数值复算、统一 `RapidOCR PP-OCRv4` 评测、1:1/3× 细节放大与交互式 HTML 对比（工具见 [s1_attribution_eval.py](../../tools/experiments/s1_attribution_eval.py)，详见 [交接记录](../reconstruction/README.md)）。回 Mac 后仅需对 `A1 / A3` 补跑 `eval_competitor_renders_mac.py` 即可补齐 Apple Vision 指标；同时建议在 `S1` 补做等纹素/量化字节与无 LiDAR 对照后再推进 8 场景扩展。

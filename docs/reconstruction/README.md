@@ -2,6 +2,17 @@
 
 目标是让用户在 iPhone 上看见哪些表面需要补拍，回到家在 MacBook 36 GB 或桌面 RTX 3070 上一键完成本地重建，最后在手机漫游中辨认真实面板、字样和接缝。禁用生成式补字作为验收证据。公司 5080 不参与最低配置定义。已确认本机为 M3 Pro、36 GiB 统一内存。完整训练可用预算仍需实测。
 
+## 2026-12-30 · S1 六项归因对照 Windows 全量复核、RapidOCR 统一评测与论文归因定论
+
+- **范围与平台边界**：因 MacBook 位于家中，本轮在 Windows RTX 5080 上同步 `iRoom-data` 至 `62d963b`，核验 [s1-controls-20261229](https://github.com/chen3286822/iRoom-data/releases/tag/s1-controls-20261229) 三份正式 ZIP 的 SHA-256 并分目录解压（排除重复的 `4of6` 阶段包），完成 36/36 张 `1920×1440` RGB PNG、日志与 `cfg.yml` 完整性审计。用 `eval_competitor_renders_mac.py` 核心复算 PSNR/SSIM 最大绝对偏差 **`3.553e-15`**（`< 1e-12`）。**未伪造平台能力**：Apple Vision OCR 仅在 macOS 可用（`A1 / A3` 仍待回 Mac 补测）；`iRoom E / F / F_chroma` 渲染 PNG 仅存于家用 MacBook（对比图与 HTML 如实以指标卡标注）。
+- **新增工具与测试（代码完成 / 单测通过）**：新增 [s1_attribution_eval.py](../../tools/experiments/s1_attribution_eval.py)（双轨分离 Mac Apple Vision 与 Windows `rapidocr-onnxruntime 1.4.4` PP-OCRv4、中文/英数召回率、完整短语命中数、人工 CER 与 GT 图 CER、Spearman 相关、图 1–5/8 并排对比与 `1:1 / 3×` 细节图及离线交互式 HTML）与单测 [test_s1_attribution_eval.py](../../AITest/Integration/test_s1_attribution_eval.py)。私有产物与归档包仅留本机 `artifacts/studio/private_runs/s1_win_attribution_20261230/`（不含任何公开仓库提交）。
+- **Windows RapidOCR 全量同口径核心发现（`shared_aligned` 三视角中位数，`83/84` 划分，`test_every=999999`）**：
+  - **GT 原图上限**：`v0`（存在运动模糊）`55.7%`；`v1 / v2` 为 **`86.9% / 88.5%`**（中文目标字召回 **`100.0%`**）。
+  - **步数效应（4K `1.5k → 7k`）**：`T2 → T3` `PSNR +0.482 dB`、`SSIM +0.0216`、`EW -0.753 px`、`CER vs GT图 93.6% → 88.2% (-5.42 pp)`、`字数 19 → 32`；`A2 → A3` `PSNR +0.603 dB`、`SSIM +0.0244`、`EW -0.614 px`、`CER/GT 93.6% → 89.2% (-4.43 pp)`、`字数 18 → 30`。
+  - **分辨率效应（7k 半分辨率 `2016×1512` → 原生 4K `4032×3024`）**：**未能改善清晰度反而微降且代价暴涨**——`T1 → T3` `PSNR -0.076 dB`、`SSIM -0.0021`、`CER/GT +1.97 pp`（耗时 `2.0×`、显存 `6.6×`）；`A1 → A3` `PSNR -0.253 dB`、`SSIM -0.0014`、`CER/GT +0.49 pp`（显存 `2.6×`，且 4K 上 `A²TG` 触发上采样点数由 `5,419` 降至 `4,385`，体积由 `44.96` 降至 `41.83 MiB`）。
+  - **文字可读性与肉眼结论**：全部 6 组正式对照（`40.9–45.0 MiB`）与 5 组历史基线在 RapidOCR 下中文目标字召回均为 **`0.0%`**（仅粗体英文 `Photoshop` 可读，地板 `29.5%`）；`3×` 最近邻放大确认中文笔画粘连断裂、`WOW!` 严重糊化、木纹与金属合页糊平，`A3` 合页出现斜向黑线伪影，而高对比书脊边框依然锐利（解释跨族指标倒挂）。
+- **审稿边界与未验证项**：① `A1 / A3` 的 Apple Vision OCR 与含真实 `iRoom E/F/F_chroma` PNG 的同引擎对比待回 Mac 补齐；② 须明确区分 FP32 checkpoint 与量化 `IRGS` 的等纹素预算差异、LiDAR 先验不对称、竞品未达作者 `30k+30k` 及 A²TG 上游 `max_tex_res` 截断限制；③ `S1` 仍为单场景，`F_chroma` 在 `S3` 仍存在淡色文字退化风险，**不足以宣称全面 SOTA**。下一步优先级：回 Mac 补测 A1/A3 + 上传 18 张 iRoom PNG → 在 `S1` 补跑“竞品量化/等纹素 + TG 30k + iRoom w/o LiDAR” → 若优势稳固再采集 6–8 个独立文字场景。
+
 ## 2026-12-29 · S1 六项归因加测完成
 
 [私有 Release](https://github.com/chen3286822/iRoom-data/releases/tag/s1-controls-20261229) 三份正式 `*_renders.zip` 分目录解压，排除重复的 4of6 阶段包。六项均在 RTX 5080 训练并回读，83/84 张，未新增 153。36 张留出 PNG 经 Mac 评测脚本的 Python 部分复算，整图与区域 PSNR、SSIM 最大绝对偏差低于 1e-12。未在 Windows 运行 Apple Vision。
