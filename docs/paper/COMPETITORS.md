@@ -279,4 +279,4 @@ gh release create s1-controls-20261229 \
 
 > 说明：`package` 默认把校验清单写到同目录的 `SHA256SUMS.txt`；打包多个 zip 时若要保留全部校验行，可分别传 `--sums ~/iroom_s1_3070/SHA256SUMS_<tag>.txt`。如在 8 GiB 卡上跑 `colmap_full4k` 遇到 OOM，不要改竞品逻辑，如实保留日志并改在 5080 上跑即可。
 
-> **2026-12-30 Windows 全量复核进度**：三份正式包（`T1..T3, A1..A3`）已在 RTX 5080 完成 `<1e-12` 数值复算、统一 `RapidOCR PP-OCRv4` 评测、1:1/3× 细节放大与交互式 HTML 对比（工具见 [s1_attribution_eval.py](../../tools/experiments/s1_attribution_eval.py)，详见 [交接记录](../reconstruction/README.md)）。回 Mac 后仅需对 `A1 / A3` 补跑 `eval_competitor_renders_mac.py` 即可补齐 Apple Vision 指标；同时建议在 `S1` 补做等纹素/量化字节与无 LiDAR 对照后再推进 8 场景扩展。
+> **2026-12-30 Windows P1 公平性对照完成（0 次 153 事件）**：已完成 `T1/T3/A1/A3` `int8` 量化审计（实际仅 `2.13–2.39M` 纹素 ≈ `11.0–11.6 MiB` RGB `int8`）、等纹素 **`TG 16×16` (`11.14M` 纹素)**、`TG 7×7 30k+30k` 收敛曲线及 **`iRoom V1 CUDA` 有/无 LiDAR 消融**（详见 [交接记录](../reconstruction/README.md)）。核心结论：**`TG 16×16`（无 LiDAR）已反超 `iRoom V1 CUDA`（有 LiDAR，`1.5k` 步）**，而 `LiDAR` 对 V1 贡献巨大（`+1.07 dB / +4.9 pp`）。下一步必须在 Mac 将 `iRoom V2 (MAP-GN* + AdaptiveRD)` 与 `TG 16×16` 做同引擎双 OCR 正面对决，再决定是否启动 8 场景扩展。

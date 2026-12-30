@@ -2,6 +2,15 @@
 
 目标是让用户在 iPhone 上看见哪些表面需要补拍，回到家在 MacBook 36 GB 或桌面 RTX 3070 上一键完成本地重建，最后在手机漫游中辨认真实面板、字样和接缝。禁用生成式补字作为验收证据。公司 5080 不参与最低配置定义。已确认本机为 M3 Pro、36 GiB 统一内存。完整训练可用预算仍需实测。
 
+## 2026-12-30 · S1 P1 公平性对照完成（RTX 5080，全程 0 次 153 错误）
+
+- **驱动稳定性与范围**：16 项 GPU 任务全程由 `p1_guard_host.py` 双端心跳监控（`nvlddmkm` 13/14/153/4101 新增 **`0` 次**，全局最高温度 **`56.57°C`**，最低剩余显存 **`9,887 MiB`**）。私有产物：`artifacts/studio/private_runs/s1_p1_fairness_20261230/`（`P1_FAIRNESS_REPORT.md`、`fig_p1_*.png`、`compare_p1_interactive.html`、`p1_summary.csv`）。
+- **三项关键定量反转（同机、同 `30,707` 点云、同 `RapidOCR PP-OCRv4`、`shared_aligned` 三视角中位数）**：
+  1. **P1-A 量化与等纹素公平性（重大发现）**：此前 `T1/T3`（`TG 7×7`, FP32 `42.32 MiB`）实际仅含 **`2.13M` 纹素**，对称 `int8` 量化后仅 **`11.41 MiB`（RGB+IRGS2）/ `13.44 MiB`（RGBA）**，`A1/A3` 仅 **`2.19–2.39M` 纹素（`11.02–11.60 MiB`）**，量化损失 `< 0.003 dB`（`ΔOCR = 0.0 pp`）。将**无 LiDAR** 的 `TG` 拉平至等纹素 **`16×16`（`11.14M` 纹素，等效 `int8` RGB `37.17 MiB` / RGBA `47.79 MiB`，FP32 `179.72 MiB`）** 跑 `7k` Stage-2 后，**全面反超 `iRoom V1 CUDA`（`1.5k` / `11.70M` 纹素 / `39.05 MiB`）**：`PSNR 21.88 vs 19.75 dB`、`SSIM 0.7444 vs 0.6907`、`EW 2.65 vs 4.81 px`、**`RapidOCR 37.7% vs 34.4%`、`中文召回 13.2% vs 0.0%`、`CER/GT 82.9% vs 87.2%`**（但耗时约 `16.7×`、显存 `4.5×`，且仍远低于 GT `86.9% / 中文 100%`）。
+  2. **P1-C `iRoom V1 CUDA` LiDAR 消融**：与 Mac `V1_3s` 对齐至 `0.09 dB / 0.003 SSIM / 0.05 px`（证实 CUDA E07 移植一致）。去掉 LiDAR 深度/法线/surfel-init 后暴跌 **`PSNR -1.07 dB` (`19.75→18.68`)、`SSIM -0.045` (`0.691→0.646`)、`EW 4.81→6.52 px`、`RapidOCR 34.4%→29.5%`、`CER/GT 87.2%→95.6%`（`39→10` 字）**，左墙出现明显崩坏伪影。
+  3. **P1-B `TG 7×7` 作者完整预算 `30k+30k`（`colmap_vram8g`，总 `6,098 s`）**：`RapidOCR` 随步数升至 `29.5% (7k) → 31.1% (15k) → 34.4% (30k)`、`Zh 0.0% → 7.9%`、`Sharp 0.420 → 0.499`、`EW 2.83 → 2.70 px`，但 **`PSNR` 在 `7k`（`21.805`）达峰后于 `30k` 回落至 `21.128 (-0.68 dB)`**，受限于 `7×7` 容量，`WOW!` 与木纹/合页仍破损模糊。
+- **Go / No-Go 更新与下一步**：**暂停“同字节碾压 TG”叙事**。在扩大 6–8 个场景采集前，唯一决定性动作是回 Mac 后将 **`iRoom V2 (MAP-GN* + AdaptiveRD)`**（Mac Vision `75.4%–77.0%`）与 **`TG 16×16 (7k int8)`** 及 **`TG 7×7 (30k+30k int8)`** 在**双 OCR（Apple Vision + RapidOCR）**上直接正面对决，验证 V2 相对等纹素 TG 是否仍保持 ≥ 15 pp 领先及 10× 收敛优势。
+
 ## 2026-12-30 · S1 六项归因对照 Windows 全量复核、RapidOCR 统一评测与论文归因定论
 
 - **范围与平台边界**：因 MacBook 位于家中，本轮在 Windows RTX 5080 上同步 `iRoom-data` 至 `62d963b`，核验 [s1-controls-20261229](https://github.com/chen3286822/iRoom-data/releases/tag/s1-controls-20261229) 三份正式 ZIP 的 SHA-256 并分目录解压（排除重复的 `4of6` 阶段包），完成 36/36 张 `1920×1440` RGB PNG、日志与 `cfg.yml` 完整性审计。用 `eval_competitor_renders_mac.py` 核心复算 PSNR/SSIM 最大绝对偏差 **`3.553e-15`**（`< 1e-12`）。**未伪造平台能力**：Apple Vision OCR 仅在 macOS 可用（`A1 / A3` 仍待回 Mac 补测）；`iRoom E / F / F_chroma` 渲染 PNG 仅存于家用 MacBook（对比图与 HTML 如实以指标卡标注）。
