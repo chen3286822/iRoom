@@ -612,10 +612,18 @@ def render_multichart_view(
     width: int,
     height: int,
     background_rgb: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact ray-plane Z-buffered rendering of multi-chart atlas with optional background compositing.
+    background_depth: np.ndarray | None = None,
+    background_alpha: np.ndarray | None = None,
+    joint_depth_margin_m: float = 0.015,
+    return_occluded_mask: bool = False,
+) -> tuple[Any, ...]:
+    """Exact ray-plane Z-buffered rendering of multi-chart atlas with optional joint depth compositing.
 
-    Returns (rgb uint8 HxWx3, depth float32 HxW, chart_hit bool HxW).
+    Because `dirs_cam = [(x-cx)/fx, (y-cy)/fy, 1.0]` has unit Z component, the ray parameter `z_t`
+    equals exact optical-axis camera depth `Z_cam` in meters. When `background_depth` is provided,
+    opaque background pixels strictly closer than `z_t - joint_depth_margin_m` occlude the chart.
+
+    Returns (rgb uint8 HxWx3, depth float32 HxW, chart_hit bool HxW[, occluded_by_bg bool HxW]).
     """
     fx, fy, cx, cy = intrinsics
     R = w2c_cv[:3, :3]
@@ -629,6 +637,16 @@ def render_multichart_view(
     out_rgb = background_rgb.copy() if background_rgb is not None else np.zeros((height, width, 3), dtype=np.uint8)
     best_z = np.full((height, width), np.inf, dtype=np.float32)
     hit_any = np.zeros((height, width), dtype=bool)
+    raw_hit_any = np.zeros((height, width), dtype=bool)
+    raw_best_z = np.full((height, width), np.inf, dtype=np.float32)
+
+    bg_fg_valid = None
+    bg_z = None
+    if background_depth is not None:
+        bg_z = np.asarray(background_depth, dtype=np.float32)
+        bg_fg_valid = np.isfinite(bg_z) & (bg_z > 0.05)
+        if background_alpha is not None:
+            bg_fg_valid &= (np.asarray(background_alpha, dtype=np.float32) >= 0.5)
 
     for ch in charts:
         if ch.rgb is None or ch.mask is None:
@@ -640,7 +658,7 @@ def render_multichart_view(
             continue
         z_t = np.full((height, width), np.inf, dtype=np.float64)
         z_t[valid_d] = num / denom[valid_d]
-        cand = (z_t > 0.08) & (z_t < best_z)
+        cand = (z_t > 0.08) & (z_t < raw_best_z)
         if not np.any(cand):
             continue
         cy_i, cx_i = np.nonzero(cand)
@@ -665,11 +683,29 @@ def render_multichart_view(
             continue
         cy_v, cx_v = cy_b[vis], cx_b[vis]
         up_v, vp_v = u_f[inb][vis], v_f[inb][vis]
-        samp = _bilinear_sample(ch.rgb, up_v, vp_v)
-        out_rgb[cy_v, cx_v] = np.clip(np.round(samp), 0, 255).astype(np.uint8)
-        best_z[cy_v, cx_v] = z_t[cy_v, cx_v].astype(np.float32)
-        hit_any[cy_v, cx_v] = True
+        zv = z_t[cy_v, cx_v].astype(np.float32)
 
+        raw_hit_any[cy_v, cx_v] = True
+        raw_best_z[cy_v, cx_v] = zv
+
+        keep = np.ones(len(zv), dtype=bool)
+        if bg_fg_valid is not None and bg_z is not None:
+            occluded = bg_fg_valid[cy_v, cx_v] & (bg_z[cy_v, cx_v] < (zv - float(joint_depth_margin_m)))
+            keep = ~occluded
+        if not np.any(keep):
+            continue
+        cy_k, cx_k = cy_v[keep], cx_v[keep]
+        samp = _bilinear_sample(ch.rgb, up_v[keep], vp_v[keep])
+        out_rgb[cy_k, cx_k] = np.clip(np.round(samp), 0, 255).astype(np.uint8)
+        best_z[cy_k, cx_k] = zv[keep]
+        hit_any[cy_k, cx_k] = True
+
+    if return_occluded_mask:
+        # Mark pixels where a chart hit existed, yet the closest chart hit was occluded by a closer bg Gaussian
+        occ_by_bg = np.zeros((height, width), dtype=bool)
+        if bg_fg_valid is not None and bg_z is not None:
+            occ_by_bg = raw_hit_any & (~hit_any) & bg_fg_valid & (bg_z < (raw_best_z - float(joint_depth_margin_m)))
+        return out_rgb, best_z, hit_any, occ_by_bg
     return out_rgb, best_z, hit_any
 
 

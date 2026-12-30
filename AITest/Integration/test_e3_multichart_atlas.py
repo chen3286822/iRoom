@@ -118,6 +118,45 @@ class TestE3MultiChartAtlas(unittest.TestCase):
             mae = float(np.mean(np.abs(pred[hit].astype(np.float32) - gt[hit].astype(np.float32))))
             self.assertLess(mae, 18.0)
 
+    def test_joint_gaussian_depth_occlusion(self) -> None:
+        from tools.experiments.e3_multichart_atlas import PlaneChart
+        ch = PlaneChart(
+            chart_id=0,
+            origin=np.array([0.0, 0.0, 0.55]),
+            u_axis=np.array([1.0, 0.0, 0.0]),
+            v_axis=np.array([0.0, 1.0, 0.0]),
+            normal=np.array([0.0, 0.0, -1.0]),
+            u_min=-0.30, v_min=-0.30, texel_m=0.01,
+            width=60, height=60, inlier_count=500,
+            rgb=np.full((60, 60, 3), (255, 0, 0), dtype=np.uint8),
+            mask=np.ones((60, 60), dtype=bool),
+        )
+        w2c = np.eye(4, dtype=np.float64)
+        intr = (100.0, 100.0, 50.0, 40.0)
+        bg_rgb = np.full((80, 100, 3), (0, 255, 0), dtype=np.uint8)
+        bg_depth = np.full((80, 100), 0.70, dtype=np.float32)   # behind chart (0.55 m)
+        bg_alpha = np.ones((80, 100), dtype=np.float32)
+        # Foreground non-planar object at 0.40 m inside [25:55, 35:65]
+        bg_depth[25:55, 35:65] = 0.40
+        # Transparent pixel at [25:35, 35:45] must NOT occlude chart
+        bg_alpha[25:35, 35:45] = 0.2
+
+        rgb, _, hit, occ = render_multichart_view(
+            [ch], w2c, intr, 100, 80,
+            background_rgb=bg_rgb, background_depth=bg_depth, background_alpha=bg_alpha,
+            joint_depth_margin_m=0.015, return_occluded_mask=True,
+        )
+        # Opaque foreground pixel keeps green bg & is marked occluded
+        self.assertTrue(np.all(rgb[40, 50] == np.array([0, 255, 0], dtype=np.uint8)))
+        self.assertFalse(bool(hit[40, 50]))
+        self.assertTrue(bool(occ[40, 50]))
+        # Transparent foreground pixel lets red chart show through
+        self.assertTrue(np.all(rgb[30, 40] == np.array([255, 0, 0], dtype=np.uint8)))
+        self.assertTrue(bool(hit[30, 40]))
+        # Far background (0.70 m) is overwritten by red chart (0.55 m)
+        self.assertTrue(np.all(rgb[40, 20] == np.array([255, 0, 0], dtype=np.uint8)))
+        self.assertTrue(bool(hit[40, 20]))
+
 
 if __name__ == "__main__":
     unittest.main()

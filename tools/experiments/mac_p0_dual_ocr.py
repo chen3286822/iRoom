@@ -203,6 +203,9 @@ def export_single_checkpoint(
         for i, rr in enumerate(renders):
             rgb = rr[0]
             Image.fromarray(rgb).save(out_dir / f"{pose_tag}_{i}.png")
+            if pose_tag == "shared_aligned":
+                np.save(out_dir / f"{pose_tag}_{i}_depth.npy", np.asarray(rr[1], dtype=np.float32))
+                np.save(out_dir / f"{pose_tag}_{i}_alpha.npy", np.asarray(rr[3], dtype=np.float32))
             m = eval_rgb_metrics(rgb, actuals[i], roi)
             m["view"] = i
             m["frame"] = int(plan["evaluation"][i])
