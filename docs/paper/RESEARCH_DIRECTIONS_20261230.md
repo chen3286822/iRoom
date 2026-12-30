@@ -205,7 +205,15 @@
 ## 八、验证状态台账（平台边界）
 
 - **代码完成 & 单测通过（Windows）**：`test_s1_attribution_eval.py`、`test_s1_competitors_win.py`、`test_p0_int8_codec.py`。
-- **代码完成 & 单测/GPU 梯度核对通过（Mac）**：`test_mac_p0_dual_ocr.py`（2/2）、`test_e3_multichart_atlas.py`（2/2，含联合高斯深度遮挡）、`test_p0_hybrid_ablation.py`（4/4，含 `S2` QR 旋转方向测试）、`test_eval_competitor_renders_mac.py` 及 `IROOM_RUN_GPU_TESTS=1 test_paper_eval_mac`（**8/8，含 `108/108` FP32 梯度检验**）。
+- **代码完成 & 单测/GPU 梯度核对通过（Mac）**：`test_mac_p0_dual_ocr.py`（2/2）、`test_e3_multichart_atlas.py`（3/3，含 `jointZ` 与 `jointZ-v2`）、`test_p0_hybrid_ablation.py`（4/4，含 `S2` QR 旋转方向）、`test_hybrid_container.py`（1/1，`.ihyb` v1 打包/回读/损坏检测）、`test_p1_p2_competitors_and_seam.py`（4/4，Dinic/梯度 graph-cut/亚像素配准/Poisson）、`test_p3_eval_protocol.py`（3/3，扩展可读性/Bootstrap CI/盲测包）、`test_eval_competitor_renders_mac.py` 及 `IROOM_RUN_GPU_TESTS=1 test_paper_eval_mac`（**8/8，含 `108/108` FP32 梯度检验**）。
 - **Windows RTX 5080 已实测（全程 `0` 次新增 `nvlddmkm` 153 事件）**：Phase 1 取证（`S1/S2/S3`）、`S1` 全部 `E1–E5` 探针、`S2` Stage-1 `2DGS 7k` + `TG16 混合 3k` + `E1 3k` + `E3v3/E3 h128` 冻结验证、统一 `RapidOCR PP-OCRv4` 评测与 4 张对比/Pareto 图（无镜框人脸泄漏）。
-- **Mac M3 Pro 已实测**：P0-3 双引擎 OCR（Apple Vision + RapidOCR `1.4.4`）主对照（`S1/S2/S3`）、`V2 + E1`（`--stage2-stills-only 1`）三场景训练评测、`E3-MultiChart v2`（`top_k=1/4`）、**P0 统一背景与全成本混合消融矩阵（`cheap_3dgs`、`v2_F`、`v2_F+E1`、`jointZ` vs `chartZ`、`Mesh+Texture 2.5D`、`Best-Still Homography`、`PSNR` 误差分解与 `VisionBarcode` QR 解码）**，私有归档校验通过（`iRoom-data/mac/` `632` 条 `SHA256SUMS`）。
-- **未验证（待下一步）**：统一单文件混合序列化、Windows CUDA / RTX 3070 同矩阵与 `--stage2-stills-only`、P1 强竞品（`Let There Be Color!` 全局选图、`Hybrid Mesh-Gaussian`、`S2 TG16 4K 7k+7k`、`V2` 无 LiDAR 消融）、P2 MRF/graph-cut 消缝与 QR 恢复、P3 6–8 个独立新场景采集与多种子/人工逐行 CER、Xcode / iPhone LiDAR 真机采集与漫游端到端性能。
+- **Mac M3 Pro 已实测（P0–P4 全部当前可执行项）**：
+  - **P0**：统一背景与全成本混合消融矩阵、`PSNR` 误差分解、`VisionBarcode` QR 解码（`iRoom` `f1e9afe` / `iRoom-data` `fc56272`）。
+  - **P1**：`V2 w/o LiDAR` 对称消融（6 次 Metal 训练，证实纯高斯文字优势高度依赖 LiDAR 先验：`S1` `V2 F` Vis `75.4%→41.0%`、`V2 F+E1` `82.0%→36.1% / Rap 82.0%→27.9%`；`S2` `V2 F+E1` `16.7%/31.0% → 0%/0%`；`S3` `0%/0%`）；`LTBC Mesh+Tex`（ECCV 2014 风格，`S1 34.4%/29.5%`、`S2 31.0%/45.2%`、`S3 0%/0%`）；`Hybrid-MG 1024 Avg/LTBC`（IJCAI 2025 风格，`S2` `Avg 0%/0%`、`LTBC 45.2%/54.8%` vs `MC Top1 69.0%/92.9%`；`S1` `Hybrid-MG 1024 LTBC` `70.5%/77.0%`）。
+  - **P2**：`jointZ-v2`（`S1` `OccBg 13.97%→9.49%`、`ROICov 0.554→0.595`、OCR 零掉点）+ 6 臂消缝/配准矩阵（`S2` 彻底消除斜向接缝，`LocReg+Poisson` Vis `69.0%→73.8%`、整词 `20%→40%`、整短语 `0/4→1/4`，QR 仍 `0/3`）。
+  - **P3**：协议统一（`CAPTURE_CHECKLIST_8SCENES.md` 与 `experiments.md`）、`S1` 3-Seed 双引擎稳定性（`V2_F_highcap` Vis `75.4% [75.4–83.6]` / Rap `55.7% [52.5–57.4]` / Zh `44.7% [36.8–52.6]`）与 `54` 项匿名盲测人类抄录包。
+  - **P4**：真实单文件 `.ihyb` v1（`S1` **`3.31 MiB` / `36.9 ms`**、`S2` **`4.73 MiB` / `66.6 ms`**、`S3` **`3.11 MiB` / `49.7 ms`**，相对 `TG16 4K 7k` `47.79 MiB` 为 **`10–14.4×` 真实单文件缩小**）与 30 帧连续漫游基准（Metal BG **`13.57–13.92 ms/f`**，CPU 版 `MC+jointZ-v2` `264.8–328.9 ms/f`；闪烁 MAE `S1 0.00211→0.01005`、`S2 0.00173→0.00588`）。
+  - 私有归档：`iRoom-data/mac/{p1_p2_20261230,p3_protocol_20261230,p4_hybrid_system_20261230}/`（`78 MiB`，`882` 条 `SHA256SUMS` 全通过）。
+- **尚未完成 & 需在 Windows 执行的工作**：
+  - **Windows（RTX 5080 / 3070）**：`S2` `TG16 4K 7k+7k` 强基线补跑；`TG16/A²TG` 静态帧 `--stage2-stills-only` 复验；RTX 3070（8 GiB）最低配置基准与 `.ihyb` 跨平台加载核验。
+  - **Mac / iPhone / 人工**：`S2` QR 真实解码突破（`0/3 → ≥ 1/3`）；6–8 个独立新场景采集（≥ 12 留出机位 + 漫游路径）与公开数据集（ScanNet++/STRinGS）外部验证；`54` 项盲测人类抄录打分与逐行人工 CER；`MC+jointZ-v2` Metal/CUDA GPU 着色器实时化与 iPhone 17 Pro Max 真机帧率/峰值内存测试；`S3` 曲面标签/非平面文字专项方案。

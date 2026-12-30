@@ -1,41 +1,53 @@
-# 8 组独立文字场景 iPhone 拍摄清单（论文新验证集草案）
+# 独立新场景 iPhone 采集清单与正式评测协议（已与 `experiments.md` 统一）
 
-> **目的**：对应 [REVIEW_v1.md](REVIEW_v1.md) 第三阶段，解决当前仅有 `S1_bookshelf` 单场景高 OCR 样本的局限，提前建立**零隐私、跨材质、跨字号、含负例**的独立测试集。所有原始 `.iroomscan` 仅保存于私有目录 `artifacts/studio/private_runs/paper_scans/`，确认无隐私后方可按需同步至私有 `iRoom-data`。
+> **目的**：与 [experiments.md](../reconstruction/experiments.md) 严格对齐，将既有 `S1_bookshelf`、`S2_tea_table`、`S3_sideboard` **正式冻结为开发集（Dev Set）**，并规范下一阶段 **6–8 个独立测试场景**（零隐私、跨材质、跨字号、含无文字负例 + 外部公开数据集）的采集、划分与统计验证标准。所有原始 `.iroomscan` 仅保存于私有目录 `artifacts/studio/private_runs/paper_scans/`，确认无隐私后方可按需同步至私有 `iRoom-data`。
 
-## 1. 通用采集硬性标准（每场景均须满足）
+## 1. 通用采集与冻结划分硬性标准（每场景均须满足）
 
 - **设备与模式**：iPhone（RoomPlan + 同帧 RGB-D + 独立 4K 静帧触发），**关闭闪光灯、避免剧烈运动模糊、避免入镜人脸/车牌/家庭地址/快递单/聊天界面/证件**。
 - **采集节奏与数量**：
   - RGB-D 扫描帧：**120–220 帧**（覆盖正面与左右 ±35° 弧形视角，慢速匀速移动）；
   - 独立 4K 停稳静帧：**20–30 张**（每拍一张**完全停稳 ≥ 0.5 s** 再触发，覆盖全部文字目标的不同距离与角度）；
   - 锁定曝光或避免大幅逆光/频闪灯直射。
-- **零泄漏留出规范**：
-  - 选 **3–5 个空间分离的留出视角**（不要只取连续 3 帧！建议左、中、右各取 1 个或远近各取 1 个）；
-  - 评测 ROI 提前冻结在 `spec.json` 中，并写明真实文字串 `gt_text`（多行以 `|` 分隔）与 `rotate_ccw`；
-  - 除目标文字外，**不修剪、不重跑超参挑种子**。
+- **零泄漏留出规范（已与 `experiments.md` 统一）**：
+  - **≥ 12 个清晰且空间分离的留出机位**（按轨迹段切分并去除近重复帧，禁止只取连续 3 帧或用留出帧做初始化/校色/对齐）；
+  - **+ 1 条连续漫游短路径**（30–60 帧匀速弧形移动，用于测量重投影非遮挡亮度闪烁 MAE 与图集边界时间一致性）；
+  - 评测 ROI、`gt_text`（多行以 `|` 分隔）、`rotate_ccw` 与 `split.json` 哈希在**运行任何方法前冻结**；
+  - 新场景开测前冻结方法超参，**禁止针对单场景调参或挑种子**。
 - **尺子/标定（可选加分）**：在 2 个以上场景边缘贴一把已知 `100 mm` 刻度尺或打印标定条，仅作局部物理尺度复核。
 
-## 2. 8 个高区分度场景清单
+## 2. 统计验证与多层次可读性指标（必报）
+
+- **开发集 vs 测试集**：`S1_bookshelf`、`S2_tea_table`、`S3_sideboard` 仅作开发集（Dev Set）；正式论文主表必须基于冻结后采集的 **6–8 个独立新场景 + 外部公开数据（如 ScanNet++ / STRinGS 公开子集）**。
+- **随机种子与置信区间**：凡含随机性的训练方法均跑 **3 个种子（`42, 43, 44`）**，报告中位数与最小–最大范围；**跨场景差异使用配对场景级 Bootstrap 95% 置信区间**（3 个随机种子不可替代 3 个独立场景）。
+- **多层次文字可读性指标（不只看目标短语子串 `OCR%`）**：
+  1. 双引擎 OCR（`Apple Vision` + `RapidOCR 1.4.4`）子串恢复率；
+  2. 人工逐行真值 **CER**（含替换/删除/插入分解）；
+  3. **整词 / 整句完全正确率**（`exact_token_acc_pct` / `exact_phrase_acc_pct`）；
+  4. **幻觉 / 多余字符率**（`hallucination_rate_pct`）；
+  5. **二维码 / 条形码真实解码成功率**（`VisionBarcode`）；
+  6. **盲测人类文字抄录准确率**与 1–5 主观可读性评分（由 `tools/experiments/p3_eval_protocol.py` 生成匿名抄录包与评分）。
+
+## 3. 8 个高区分度独立场景清单
 
 |编号|建议场景名|内容与材质|拍摄距离|4K 静帧建议|验证目标|
 |---|---|---|---|---:|---|
 |`N1`|`bookshelf_v2`|第二组不同书架（中英文混合竖/横排书脊，尽量与 `S1` 无重合书籍）|0.7–1.4 m|25–30|跨书架泛化能力（排除对 `S1` 过拟合）|
 |`N2`|`cn_manual`|摊开的**中文说明书或技术书内页**（固定在桌面，无透明覆盖）|0.35–0.65 m|20–25|密集中文小字与排版保持|
 |`N3`|`en_retail_box`|英文零售包装盒（如键盘/耳机/咖啡盒，无强镜面覆膜）|0.4–0.9 m|20–25|英文高频字形与大小写细节|
-|`N4`|`serial_label`|**随机打印的字母数字序列号 + 二维码/条码**（非真实敏感信息！）|0.35–0.6 m|20–25|排除语言模型猜测，严测替换/插入/删除错误|
+|`N4`|`serial_label`|**随机打印的字母数字序列号 + 二维码/条码**（非真实敏感信息！）|0.35–0.6 m|20–25|排除语言模型猜测，严测替换/插入/删除错误与真实扫码率|
 |`N5`|`appliance_panel`|家用电器控制面板（微波炉/电饭煲/路由器/温控器，含数字、图标与刻度）|0.4–0.8 m|20–25|实际室内产品核心目标（面板文字+符号可读性）|
 |`N6`|`medbox_clear`|无塑料袋遮挡的药品/保健品纸盒正反面|0.35–0.6 m|20–25|与 `S2` 对照，剥离透明包装反光对文字重建的干扰|
 |`N7`|`curved_bottle`|哑光或半哑光曲面瓶身标签（水杯/洗护瓶/饮料罐，避免全镜面）|0.4–0.7 m|20–25|非平面曲面几何与纹理贴合|
 |`N8`|`blank_wall_neg`|**纯白/浅灰哑光空墙面或纯色柜门**（几乎无文字、无强高频纹理）|0.8–1.5 m|15–20|**负例验收**：严测彩色斑点噪声、虚假高频伪影与全图 `SSIM` 退化|
 
-## 3. 采集后校验命令
-
-每传回一个 `.iroomscan` 到 `artifacts/studio/private_runs/paper_scans/`，先运行采集协议校验与 SHA-256 存档：
+## 4. 采集后校验与盲测包生成命令
 
 ```bash
-PY="/Users/chenfeifei/Library/Application Support/iRoom/tests/run.cLjFEAzZ/env/bin/python"
+PY="/Users/chenfeifei/Library/Application Support/iRoom/tests/run.cLjFEAzZ/mac/bin/python"
 PYTHONPATH=. "$PY" -m tools.splat.check_capture artifacts/studio/private_runs/paper_scans/<scene>.iroomscan
 shasum -a 256 artifacts/studio/private_runs/paper_scans/<scene>.iroomscan
-```
 
-确认通过后再编写对应 `<scene>.spec.json` 并冻结 `split.json`，避免任何事后调参或数据泄漏。
+# 生成匿名盲测人类抄录包（含随机化 ID 与私有答案表）与 3-seed 双引擎复核：
+PYTHONPATH=. "$PY" -m tools.experiments.p3_eval_protocol --run-3seed --build-blind-kit
+```

@@ -157,6 +157,58 @@ class TestE3MultiChartAtlas(unittest.TestCase):
         self.assertTrue(np.all(rgb[40, 20] == np.array([255, 0, 0], dtype=np.uint8)))
         self.assertTrue(bool(hit[40, 20]))
 
+    def test_coherent_joint_depth_rejects_speckles_preserves_object(self) -> None:
+        from tools.experiments.e3_multichart_atlas import PlaneChart
+        ch = PlaneChart(
+            chart_id=0,
+            origin=np.array([0.0, 0.0, 0.60]),
+            u_axis=np.array([1.0, 0.0, 0.0]),
+            v_axis=np.array([0.0, 1.0, 0.0]),
+            normal=np.array([0.0, 0.0, -1.0]),
+            u_min=-0.40, v_min=-0.40, texel_m=0.01,
+            width=80, height=80, inlier_count=500,
+            rgb=np.full((80, 80, 3), (255, 0, 0), dtype=np.uint8),
+            mask=np.ones((80, 80), dtype=bool),
+        )
+        w2c = np.eye(4, dtype=np.float64)
+        intr = (100.0, 100.0, 50.0, 40.0)
+        bg_rgb = np.full((80, 100, 3), (0, 255, 0), dtype=np.uint8)
+        bg_depth = np.full((80, 100), 0.61, dtype=np.float32)  # flat surface just behind chart
+        bg_alpha = np.ones((80, 100), dtype=np.float32)
+        # Isolated 1-px depth spike speckle on flat text
+        bg_depth[35, 30] = 0.45
+        # Thin 1-px strip noise (should be opened away by coherent mode)
+        bg_depth[38, 25:33] = 0.50
+        # Genuine 3D foreground object [25:55, 55:75] at 0.40 m (20 cm closer)
+        bg_depth[25:55, 55:75] = 0.40
+        # Semi-transparent halo at 0.40 m (alpha=0.6 < 0.75) should NOT occlude
+        bg_depth[45:55, 25:35] = 0.40
+        bg_alpha[45:55, 25:35] = 0.60
+
+        rgb_raw, _, hit_raw, _ = render_multichart_view(
+            [ch], w2c, intr, 100, 80,
+            background_rgb=bg_rgb, background_depth=bg_depth, background_alpha=bg_alpha,
+            joint_depth_margin_m=0.015, joint_z_mode="raw", return_occluded_mask=True,
+        )
+        rgb_coh, _, hit_coh, occ_coh = render_multichart_view(
+            [ch], w2c, intr, 100, 80,
+            background_rgb=bg_rgb, background_depth=bg_depth, background_alpha=bg_alpha,
+            joint_depth_margin_m=0.020, joint_z_mode="coherent", return_occluded_mask=True,
+        )
+        # Raw mode gets punched by the 1-px spike and thin strip
+        self.assertFalse(bool(hit_raw[35, 30]))
+        self.assertFalse(bool(hit_raw[38, 28]))
+        # Coherent mode rejects both speckles AND semi-transparent halo
+        self.assertTrue(bool(hit_coh[35, 30]))
+        self.assertTrue(bool(hit_coh[38, 28]))
+        self.assertTrue(bool(hit_coh[50, 30]))
+        self.assertTrue(np.all(rgb_coh[35, 30] == np.array([255, 0, 0], dtype=np.uint8)))
+        # Genuine 3D foreground object stays cleanly occluded in coherent mode
+        self.assertFalse(bool(hit_coh[40, 65]))
+        self.assertTrue(bool(occ_coh[40, 65]))
+        self.assertTrue(np.all(rgb_coh[40, 65] == np.array([0, 255, 0], dtype=np.uint8)))
+        self.assertGreater(int(occ_coh.sum()), 400)
+
 
 if __name__ == "__main__":
     unittest.main()

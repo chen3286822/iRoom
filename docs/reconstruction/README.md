@@ -4,6 +4,35 @@
 
 跨会话先检查 git 状态和本表。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。
 
+## 2026-12-30 · P1 强竞品与 LiDAR 对称消融、P2 消缝/配准矩阵、P3 协议统一与 P4 单文件 `.ihyb` + 30 帧漫游完成（Mac M3 Pro）
+
+- **P1/P2/P3/P4 新增工具与单测（全部通过，纯 Python/NumPy/PIL，无额外重依赖）**：
+  - P4：[e3_multichart_atlas.py](../../tools/experiments/e3_multichart_atlas.py) 新增 `jointZ-v2`（`joint_z_mode="coherent"`：3×3 中值尖峰剔除、`alpha >= 0.75`、距离自适应阈值 `max(20 mm, 2.5% z)`、1 px 形态学开运算）；新增单文件原子混合容器 `.ihyb` v1 [hybrid_container.py](../../tools/experiments/hybrid_container.py)（96B 32B 对齐头 + `IRGS v3` 背景 + JSON 元数据 + 图集二进制块 + 全载荷 SHA-256）与 30 帧连续漫游/性能脚本 [p4_roaming_and_perf.py](../../tools/experiments/p4_roaming_and_perf.py)。
+  - P1/P2：新增 [p1_p2_competitors_and_seam.py](../../tools/experiments/p1_p2_competitors_and_seam.py)（精确 Dinic s-t 最小割 + 零辅助节点次模 alpha-expansion MRF、梯度感知/笔画保护 graph-cut、逐平面 `dz` + 亚像素 UV 配准、Red-Black SOR Poisson 融合、`LTBC Mesh+Tex` ECCV 2014 风格、`Hybrid-MG 1024 Avg/LTBC` IJCAI 2025 风格）与运行器 [run_p1_p2_matrix.py](../../tools/experiments/run_p1_p2_matrix.py)。
+  - P3：统一 [CAPTURE_CHECKLIST_8SCENES.md](../paper/CAPTURE_CHECKLIST_8SCENES.md) 与 [experiments.md](experiments.md)（`S1–S3` 正式冻结为 Dev Set，新场景要求 ≥ 12 清晰留出机位 + 漫游路径 + 3 种子 + 场景级 Bootstrap CI）；新增 [p3_eval_protocol.py](../../tools/experiments/p3_eval_protocol.py)（整短语/整词率、幻觉率、Bootstrap CI、`S1` 3-Seed 双引擎复核、54 项匿名盲测人类抄录包与评分 CLI）。
+- **核心定量结果（私有归档 `iRoom-data/mac/{p1_p2_20261230,p3_protocol_20261230,p4_hybrid_system_20261230}/`，共 `78 MiB`，`882` 条 `SHA256SUMS` 全通过）**：
+  1. **P1 `V2` 对称 LiDAR 消融（`seed 42, gn_chroma=0`，重大诚实结论）**：
+     - `S1`：`V2 F` 去 LiDAR 后 Vis `75.4% → 41.0% (-34.4 pp)`、Rap `52.5% → 39.3%`、SSIM `0.6850 → 0.5658`、EW `4.44 → 6.42 px`；`V2 F+E1` 去 LiDAR 后 Vis `82.0% → 36.1% (-45.9 pp)`、Rap `82.0% → 27.9% (-54.1 pp)`。
+     - `S2`：`V2 F` Vis `11.9% → 0.0%`、Rap `19.0% → 2.4%`；`V2 F+E1` Vis `16.7% → 0.0%`、Rap `31.0% → 0.0%`（SSIM `0.7717 → 0.6539`）。
+     - `S3`：`V2 F` Vis `16.7% → 0.0%`（PSNR `-2.46 dB`）；`V2 F+E1` Rap `16.7% → 0.0%`（PSNR `-2.15 dB`）。
+     - **定论**：纯高斯文字恢复优势高度依赖 **LiDAR 深度/法线/surfel 几何锚定**；无 LiDAR 时 `V2 F`（`41.0%/39.3%`）与 `TG16 4K 7k`（`54.1%/36.1%`）同量级，不可将其全部归因于渲染或优化器。
+  2. **P1 强竞品 vs `E3-MultiChart`（统一 `cheap_3dgs` + `jointZ-v2`）**：
+     - `S1`：`LTBC Mesh+Tex (ECCV14, 0.98 MiB)` Vis `34.4% / Rap 29.5% (Zh 0%)`（2.5D 撕裂）；`Hybrid-MG 1024 Avg (5.98 MiB)` `47.5% / 54.1%`；`Hybrid-MG 1024 LTBC (6.11 MiB)` `70.5% (50.0%词, 2/5) / 77.0% (Zh 73.7%, 3/5)`；`MC Top1 (7.50 MiB 估算)` `77.0% (62.5%词, 3/5) / 75.4% (Zh 76.3%, 2/5)`。
+     - `S2`：`LTBC Mesh+Tex (2.22 MiB)` `31.0% / 45.2% (Zh 21.1%, 0/4)`（药盒边缘严重撕裂）；`Hybrid-MG 1024 Avg (5.54 MiB)` **`0.0% / 0.0%`**；`Hybrid-MG 1024 LTBC (5.78 MiB)` `45.2% / 54.8% (Zh 36.8%, 0/4)`；`MC Top1 (8.46 MiB 估算)` **`69.0% / 92.9% (Zh 89.5%, 2/4)`**；`S3` 全平面/Hybrid-MGArms `ROICov=0`（`0%/0%`），`LTBC Mesh+Tex` 严重撕裂曲面瓶罐（`0%/0%`）。
+  3. **P2 消缝/配准与 `jointZ-v2` 消融**：
+     - **`jointZ-v2`**：`S1` 过遮挡 `OccBg` 从 `13.97%` 降至 **`9.49%`**、`ROICov` `0.554 → 0.595`、`ChartP 14.14 → 14.25`、OCR 零掉点（`77.0%/75.4%`）；`S2` 完整保留前景 3D 物体（`OccBg 20.79%`, PSNR `16.56`, SSIM `0.6890`, OCR `69.0%/92.9%`）。
+     - **`S2` 接缝肉眼质变 + 整词翻倍**：`MC Top1` 左下角与二维码旁存在明显斜向黑蓝接缝；**`MC Grad-GC` / `MC LocReg+Grad-GC` / `MC LocReg+Poisson` 彻底消除该接缝**——`MC LocReg+Poisson` 将 `S2` Vision OCR 从 `69.0%` 升至 **`73.8%`**、整词 **`20.0% → 40.0%`**、整短语 **`0/4 → 1/4`**（RapidOCR `85.7% / Zh 84.2% / 2/4`，`Top4` 仅 `40.5% / 61.9%`）。**`S2` 二维码真实解码仍为 `0/3`（`GT 1/3`）**。
+  4. **P3 `S1` 3-Seed（`42/43/44`）双引擎稳定性 + 匿名盲测包**：
+     - `V2_E_compact`：Vision `65.6% [65.6–70.5]`、RapidOCR `55.7% [47.5–57.4]`、RapZh `42.1% [28.9–52.6]`、整词 `25.0% / 37.5%`。
+     - `V2_F_highcap`：Vision `75.4% [75.4–83.6]`、RapidOCR `55.7% [52.5–57.4]`、RapZh `44.7% [36.8–52.6]`、整词 `37.5% / 62.5%`（最差种子仍稳胜 `TG16 4K 7k` `54.1%/36.1%/18.4%`）。
+     - 已生成 `54` 项匿名盲测人类抄录包（`p3_protocol_20261230/blind_human_kit/`），待人工填写评分。
+  5. **P4 真实单文件 `.ihyb` v1 封装与 30 帧连续漫游（Mac M3 Pro, `960×720`）**：
+     - 因 SH0 `IRGS v3` 仅占 `32 B/splat`（非 `IRGS2` 的 `128 B/splat`），**真实落盘单文件 `.ihyb` 体积较 P0 估算再小 ~4×**：`S1` **`3.31 MiB`**（BG `1.40` + Atlas `1.92` + `3,319 B`, 冷加载 **`36.9 ms`**, 掩膜一致 `✅`, `reload_mae 0.056`）、`S2` **`4.73 MiB`**（BG `1.24` + Atlas `3.48` + `3,351 B`, 冷加载 **`66.6 ms`**）、`S3` **`3.11 MiB`**（BG `1.11` + Atlas `2.00` + `3,344 B`, 冷加载 **`49.7 ms`**）。相对 `TG16 4K 7k`（`47.79 MiB`）实现 **`10–14.4×` 真实单文件压缩**！
+     - 30 帧连续漫游：`Metal BG` **`13.57–13.92 ms/f`（~72 fps）**，纯 NumPy CPU 版 `MC+jointZ-v2` 为 `264.75–328.92 ms/f`（待移植 Metal/CUDA 着色器以达成实时）；重投影亮度闪烁 MAE：`S1` BG `0.00211` → Hybrid `0.01005`（内部 `0.03262` / 边界 `0.01737`）、`S2` BG `0.00173` → Hybrid `0.00588`（内部 `0.00794` / 边界 `0.01298`），峰值 RSS `1,490–1,862 MiB`。
+- **尚未完成 & 需在 Windows（RTX 5080 / 3070）执行的工作**：
+  - **Windows**：`S2` `TG16 4K 7k+7k` 强基线补跑；`TG16/A²TG` 静态帧 `--stage2-stills-only` CUDA 版复验；RTX 3070（8 GiB）最低配置耗时/显存与 `.ihyb` 跨平台加载复现。
+  - **Mac / iPhone / 人工**：`S2` QR 真实解码突破（`0/3 → >= 1/3`）；6–8 个独立新场景采集（含 ≥ 12 留出机位 + 漫游路径）与公开数据集（ScanNet++/STRinGS）外部验证；完成 `54` 项盲测人类抄录评分与逐行人工 CER；`MC+jointZ-v2` Metal/CUDA 着色器移植与 iPhone 17 Pro Max 真机实时帧率/峰值内存验收；`S3` 曲面标签/非平面文字专项方案。
+
 ## 2026-12-30 · P0 统一背景与全成本混合消融矩阵完成（Mac M3 Pro · Apple Vision + RapidOCR 1.4.4）
 
 - **实验设计与代码/单测状态**：

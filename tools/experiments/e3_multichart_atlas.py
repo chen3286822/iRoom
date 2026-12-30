@@ -605,6 +605,35 @@ def load_multichart_atlas(atlas_dir: Path) -> list[PlaneChart]:
     return charts
 
 
+def _erode_1px_2d(mask: np.ndarray) -> np.ndarray:
+    """Fast 8-neighbor 1-pixel binary erosion (border pixels treated as False)."""
+    h, w = mask.shape
+    if h < 3 or w < 3:
+        return np.zeros_like(mask, dtype=bool)
+    out = np.zeros_like(mask, dtype=bool)
+    core = mask[1:-1, 1:-1].copy()
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            core &= mask[1 + dy:h - 1 + dy, 1 + dx:w - 1 + dx]
+    out[1:-1, 1:-1] = core
+    return out
+
+
+def _median_3x3_depth(depth: np.ndarray) -> np.ndarray:
+    """Pure-NumPy 3x3 sliding median filter for float32 depth maps (ignores non-finite borders via edge pad)."""
+    pad = np.pad(np.asarray(depth, dtype=np.float32), ((1, 1), (1, 1)), mode="edge")
+    h, w = depth.shape
+    stack = np.empty((9, h, w), dtype=np.float32)
+    k = 0
+    for dy in range(3):
+        for dx in range(3):
+            stack[k] = pad[dy:dy + h, dx:dx + w]
+            k += 1
+    return np.nanmedian(stack, axis=0).astype(np.float32)
+
+
 def render_multichart_view(
     charts: list[PlaneChart],
     w2c_cv: np.ndarray,
@@ -615,16 +644,24 @@ def render_multichart_view(
     background_depth: np.ndarray | None = None,
     background_alpha: np.ndarray | None = None,
     joint_depth_margin_m: float = 0.015,
+    joint_z_mode: str = "raw",
     return_occluded_mask: bool = False,
 ) -> tuple[Any, ...]:
     """Exact ray-plane Z-buffered rendering of multi-chart atlas with optional joint depth compositing.
 
     Because `dirs_cam = [(x-cx)/fx, (y-cy)/fy, 1.0]` has unit Z component, the ray parameter `z_t`
-    equals exact optical-axis camera depth `Z_cam` in meters. When `background_depth` is provided,
-    opaque background pixels strictly closer than `z_t - joint_depth_margin_m` occlude the chart.
+    equals exact optical-axis camera depth `Z_cam` in meters.
+    When `joint_z_mode == "raw"` (default, P0 compatible): opaque (`alpha >= 0.5`) background pixels
+    closer than `z_t - joint_depth_margin_m` occlude the chart.
+    When `joint_z_mode == "coherent"` (P4 jointZ-v2): requires `alpha >= 0.75`, rejects isolated
+    depth spikes (`|bg_z - med3x3| > 0.015`), uses distance-aware margin `max(margin, 0.025 * z_t)`,
+    and applies a 1-px binary opening (erode 1 px then dilate 1 px) on the occlusion mask so thin
+    noisy depth speckles over flat text do not punch holes in charts while 3D objects stay occluded.
 
     Returns (rgb uint8 HxWx3, depth float32 HxW, chart_hit bool HxW[, occluded_by_bg bool HxW]).
     """
+    if joint_z_mode not in ("raw", "coherent"):
+        raise ValueError(f"Unsupported joint_z_mode: {joint_z_mode}")
     fx, fy, cx, cy = intrinsics
     R = w2c_cv[:3, :3]
     t = w2c_cv[:3, 3]
@@ -645,8 +682,75 @@ def render_multichart_view(
     if background_depth is not None:
         bg_z = np.asarray(background_depth, dtype=np.float32)
         bg_fg_valid = np.isfinite(bg_z) & (bg_z > 0.05)
+        alpha_thresh = 0.75 if joint_z_mode == "coherent" else 0.5
         if background_alpha is not None:
-            bg_fg_valid &= (np.asarray(background_alpha, dtype=np.float32) >= 0.5)
+            bg_fg_valid &= (np.asarray(background_alpha, dtype=np.float32) >= alpha_thresh)
+        if joint_z_mode == "coherent":
+            bg_z_safe = np.where(np.isfinite(bg_z) & (bg_z > 0.05), bg_z, np.nan)
+            med_z = _median_3x3_depth(bg_z_safe)
+            bg_fg_valid &= np.isfinite(med_z) & (np.abs(bg_z - med_z) <= 0.015)
+
+    # In coherent mode, first find the closest chart hit per pixel across all charts,
+    # then run morphological opening on the global occlusion mask for clean object edges.
+    if joint_z_mode == "coherent":
+        cand_rgb = out_rgb.copy()
+        cand_z = np.full((height, width), np.inf, dtype=np.float32)
+        cand_hit = np.zeros((height, width), dtype=bool)
+        for ch in charts:
+            if ch.rgb is None or ch.mask is None:
+                continue
+            denom = dirs_w @ ch.normal
+            num = float(np.dot(ch.origin - cam_c, ch.normal))
+            valid_d = np.abs(denom) > 1e-6
+            if not np.any(valid_d):
+                continue
+            z_t = np.full((height, width), np.inf, dtype=np.float64)
+            z_t[valid_d] = num / denom[valid_d]
+            cand = (z_t > 0.08) & (z_t < cand_z)
+            if not np.any(cand):
+                continue
+            cy_i, cx_i = np.nonzero(cand)
+            hits = cam_c[None, :] + z_t[cy_i, cx_i, None] * dirs_w[cy_i, cx_i]
+            rel = hits - ch.origin[None, :]
+            u_px = ((rel @ ch.u_axis) - ch.u_min) / ch.texel_m - 0.5
+            v_px = ((rel @ ch.v_axis) - ch.v_min) / ch.texel_m - 0.5
+            fin = np.isfinite(u_px) & np.isfinite(v_px)
+            if not np.any(fin):
+                continue
+            cy_f, cx_f = cy_i[fin], cx_i[fin]
+            u_f, v_f = u_px[fin], v_px[fin]
+            ix = np.round(u_f).astype(np.int32)
+            iy = np.round(v_f).astype(np.int32)
+            inb = (ix >= 0) & (ix < ch.width) & (iy >= 0) & (iy < ch.height)
+            if not np.any(inb):
+                continue
+            cy_b, cx_b = cy_f[inb], cx_f[inb]
+            ix_b, iy_b = ix[inb], iy[inb]
+            vis = ch.mask[iy_b, ix_b]
+            if not np.any(vis):
+                continue
+            cy_v, cx_v = cy_b[vis], cx_b[vis]
+            up_v, vp_v = u_f[inb][vis], v_f[inb][vis]
+            zv = z_t[cy_v, cx_v].astype(np.float32)
+            samp = _bilinear_sample(ch.rgb, up_v, vp_v)
+            cand_rgb[cy_v, cx_v] = np.clip(np.round(samp), 0, 255).astype(np.uint8)
+            cand_z[cy_v, cx_v] = zv
+            cand_hit[cy_v, cx_v] = True
+
+        occ_by_bg = np.zeros((height, width), dtype=bool)
+        if bg_fg_valid is not None and bg_z is not None and np.any(cand_hit):
+            margin = np.maximum(float(joint_depth_margin_m), 0.025 * cand_z)
+            raw_occ = cand_hit & bg_fg_valid & (bg_z < (cand_z - margin))
+            if np.any(raw_occ):
+                opened = _binary_dilate_2d(_erode_1px_2d(raw_occ), radius=1)
+                occ_by_bg = opened & raw_occ
+        keep_mask = cand_hit & (~occ_by_bg)
+        out_rgb[keep_mask] = cand_rgb[keep_mask]
+        best_z[keep_mask] = cand_z[keep_mask]
+        hit_any = keep_mask
+        if return_occluded_mask:
+            return out_rgb, best_z, hit_any, occ_by_bg
+        return out_rgb, best_z, hit_any
 
     for ch in charts:
         if ch.rgb is None or ch.mask is None:
