@@ -44,7 +44,8 @@ def _synth_cyl_view(w2c: np.ndarray, intr: tuple[float, float, float, float], w:
     ok = disc >= 0.0
     t0 = np.full((h, w), np.inf)
     t0[ok] = (-b[ok] - np.sqrt(disc[ok])) / (2.0 * a[ok])
-    p = cam_c[None, None, :] + t0[..., None] * dw
+    p = np.zeros((h, w, 3), dtype=np.float64)
+    p[ok] = cam_c[None, :] + t0[ok, None] * dw[ok]
     m = ok & (t0 > 0.1) & (p[..., 1] >= -0.08) & (p[..., 1] <= 0.08)
     th = np.arctan2(p[..., 2], p[..., 0])
     stripe = (np.floor((th + np.pi) / 0.25).astype(np.int32) + np.floor((p[..., 1] + 0.1) / 0.025).astype(np.int32)) % 2 == 0
@@ -97,6 +98,34 @@ class TestCylindricalChart(unittest.TestCase):
             self.assertGreater(float(hit.mean()), 0.1)
             mae = float(np.mean(np.abs(pred[hit].astype(np.float32) - gt[hit].astype(np.float32))))
             self.assertLess(mae, 20.0)
+
+    def test_height_banded_ransac_ignores_distant_clutter(self) -> None:
+        rng = np.random.default_rng(13)
+        r_true = 0.035
+        thetas = np.linspace(-2.4, -0.7, 28)
+        hs = np.linspace(-0.075, 0.075, 12)
+        tt, hh = np.meshgrid(thetas, hs)
+        bottle = np.column_stack([r_true * np.cos(tt.ravel()), hh.ravel(), r_true * np.sin(tt.ravel())])
+        bottle += rng.normal(0.0, 0.0005, bottle.shape)
+
+        # Add distant vertical clutter arc spanning a completely different height band (y in [0.45, 0.95])
+        ct = np.linspace(-2.0, 1.0, 40)
+        ch = np.linspace(0.45, 0.95, 14)
+        ctt, chh = np.meshgrid(ct, ch)
+        clutter = np.column_stack([0.08 * np.cos(ctt.ravel()), chh.ravel(), 0.08 * np.sin(ctt.ravel())])
+
+        pts = np.vstack([bottle, clutter])
+        cams = np.array([[0.0, 0.0, -0.40], [0.1, 0.0, -0.38]])
+        cyls = extract_cylindrical_charts(
+            pts, np.array([0.0, 1.0, 0.0]), cams,
+            max_cylinders=2, r_min_m=0.020, r_max_m=0.085, dist_thresh_m=0.004,
+            min_inliers=80, min_arc_deg=35.0, max_height_band_m=0.24,
+            ransac_iters=900, texel_mm=1.0, max_dim=256, seed=42,
+        )
+        self.assertGreaterEqual(len(cyls), 1)
+        # Compact bottle cylinder must be recovered cleanly without merging y>=0.45 clutter!
+        hits_bottle = [c for c in cyls if abs(c.radius - r_true) < 0.004 and (c.h_max - c.h_min) < 0.22]
+        self.assertGreaterEqual(len(hits_bottle), 1)
 
 
 if __name__ == "__main__":

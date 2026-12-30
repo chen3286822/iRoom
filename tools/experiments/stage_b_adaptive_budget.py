@@ -67,6 +67,7 @@ from tools.experiments.v2_ablation_mac import ROOT, build_v2_binaries
 
 P0_ROOT = ROOT / "artifacts/studio/private_runs/p0_hybrid_matrix_20261230"
 CAND_TEXEL_MM: tuple[float | None, ...] = (None, 1.60, 1.00, 0.65, 0.45, 0.32, 0.24)
+CAND_TILE_MM: tuple[float | None, ...] = (None, 1.50, 0.85, 0.45, 0.28, 0.20)
 
 
 def _resize_chart_to_texel_mm(ch: PlaneChart, texel_mm: float, max_dim: int = 3600) -> PlaneChart:
@@ -240,6 +241,270 @@ def allocate_budget_knapsack(
     return choice
 
 
+def _weighted_median(values: list[float], weights: list[float]) -> float:
+    pairs = sorted(zip(values, weights), key=lambda x: x[0])
+    total = sum(max(0.0, w) for _, w in pairs)
+    if total <= 0.0:
+        return pairs[len(pairs) // 2][0]
+    acc = 0.0
+    for v, w in pairs:
+        acc += max(0.0, w)
+        if acc >= 0.5 * total:
+            return v
+    return pairs[-1][0]
+
+
+def score_tiles_training_utility(
+    base_charts: list[PlaneChart],
+    stills: list[dict[str, Any]],
+    *,
+    probe_texel_mm: float = 1.20,
+    tile_m: float = 0.10,
+    cand_scales_mm: tuple[float | None, ...] = CAND_TILE_MM,
+) -> tuple[list[dict[str, Any]], list[list[float]], list[list[int]]]:
+    """ZERO-LEAKAGE training-only spatial tile readability predictor (TALA v2).
+
+    Partitions each coarse training-only probe chart into physical `tile_m x tile_m` tiles
+    so large mostly-blank planes (e.g. a table around a small pillbox) stop diluting text density
+    and stop wasting bytes on smooth empty area.
+    """
+    probe_charts = [_resize_chart_to_texel_mm(c, probe_texel_mm, max_dim=1024) for c in base_charts]
+    baked_probe, _ = bake_multichart_p2(probe_charts, stills, "top1")
+
+    tile_records: list[dict[str, Any]] = []
+    utilities: list[list[float]] = []
+    byte_costs: list[list[int]] = []
+
+    for plane_idx, (bc, pc) in enumerate(zip(base_charts, baked_probe)):
+        assert pc.rgb is not None and pc.mask is not None
+        if int(pc.mask.sum()) < 40:
+            continue
+        gray = _to_gray_f32(pc.rgb)
+        grad = _sobel_mag_f32(gray)
+        tpx = max(16, int(round(tile_m / max(pc.texel_m, 1e-6))))
+        u_span = float(bc.width) * float(bc.texel_m)
+        v_span = float(bc.height) * float(bc.texel_m)
+        geom_conf = min(1.0, math.sqrt(max(bc.inlier_count, 1) / 800.0))
+
+        for y0 in range(0, pc.height, tpx):
+            y1 = min(pc.height, y0 + tpx)
+            for x0 in range(0, pc.width, tpx):
+                x1 = min(pc.width, x0 + tpx)
+                m_tile = pc.mask[y0:y1, x0:x1]
+                n_val = int(m_tile.sum())
+                if n_val < 40:
+                    continue
+                gv = grad[y0:y1, x0:x1][m_tile]
+                lv = gray[y0:y1, x0:x1][m_tile]
+                gp90 = float(np.percentile(gv, 90))
+                gp50 = float(np.percentile(gv, 50))
+                spiky = min(gp90 / max(gp50 + 8.0, 1.0), 5.0)
+                contrast = float(np.percentile(lv, 95) - np.percentile(lv, 5))
+
+                u0 = float(bc.u_min) + (x0 / float(pc.width)) * u_span
+                u1 = float(bc.u_min) + (x1 / float(pc.width)) * u_span
+                v0 = float(bc.v_min) + (y0 / float(pc.height)) * v_span
+                v1 = float(bc.v_min) + (y1 / float(pc.height)) * v_span
+                c3 = bc.origin + (0.5 * (u0 + u1)) * bc.u_axis + (0.5 * (v0 + v1)) * bc.v_axis
+
+                best_gsd = 0.0
+                for st in stills:
+                    xc = st["R"] @ c3 + st["t"]
+                    if float(xc[2]) < 0.12:
+                        continue
+                    ih, iw = st["image"].shape[:2]
+                    ux = float(st["fx"]) * float(xc[0]) / float(xc[2]) + float(st["cx"])
+                    vy = float(st["fy"]) * float(xc[1]) / float(xc[2]) + float(st["cy"])
+                    if not (0.0 <= ux < iw and 0.0 <= vy < ih):
+                        continue
+                    v2c = st["cam_c"] - c3
+                    dist = float(np.linalg.norm(v2c))
+                    if dist < 0.12:
+                        continue
+                    cos_th = float(np.dot(v2c, bc.normal)) / dist
+                    if cos_th < 0.30:
+                        continue
+                    f_px = 0.5 * (float(st["fx"]) + float(st["fy"]))
+                    gsd = (f_px * cos_th / dist) * 1e-3
+                    if gsd > best_gsd:
+                        best_gsd = gsd
+                if best_gsd < 0.5:
+                    continue
+
+                valid_area_m2 = float(n_val) * (pc.texel_m ** 2)
+                w_t = (gp90 / 100.0) * (contrast / 150.0) * (spiky ** 0.85) * (min(best_gsd, 6.0) / 4.0) * geom_conf
+                tile_probe_b = max(120, _estimate_chart_disk_bytes(pc.rgb[y0:y1, x0:x1], m_tile, jpeg_quality=95) - 260)
+
+                tile_records.append({
+                    "plane_idx": int(plane_idx),
+                    "chart_id": int(bc.chart_id),
+                    "probe_w": int(pc.width),
+                    "probe_h": int(pc.height),
+                    "x0": int(x0), "x1": int(x1),
+                    "y0": int(y0), "y1": int(y1),
+                    "u0": float(u0), "u1": float(u1),
+                    "v0": float(v0), "v1": float(v1),
+                    "valid_area_m2": float(valid_area_m2),
+                    "grad_p90": round(gp90, 2),
+                    "contrast": round(contrast, 2),
+                    "spiky": round(spiky, 3),
+                    "best_gsd_px_per_mm": round(best_gsd, 3),
+                    "score": round(float(w_t), 5),
+                })
+
+                u_row, b_row = [], []
+                for s_mm in cand_scales_mm:
+                    if s_mm is None:
+                        u_row.append(0.0)
+                        b_row.append(0)
+                    else:
+                        samp_px_per_mm = 1.0 / s_mm
+                        nyq_eff = min(samp_px_per_mm, max(best_gsd * 1.15, 0.5))
+                        u_val = w_t * (valid_area_m2 ** 0.75) * (nyq_eff / (nyq_eff + 1.20))
+                        scale_area = (pc.texel_m / (s_mm * 1e-3)) ** 2
+                        est_b = max(350, int(round(tile_probe_b * (scale_area ** 0.86))))
+                        u_row.append(float(u_val))
+                        b_row.append(est_b)
+                utilities.append(u_row)
+                byte_costs.append(b_row)
+
+    return tile_records, utilities, byte_costs
+
+
+def _tile_tier(s_mm: float) -> str:
+    if s_mm <= 0.35:
+        return "fine"
+    if s_mm <= 0.95:
+        return "mid"
+    return "coarse"
+
+
+def build_tile_adaptive_charts(
+    base_charts: list[PlaneChart],
+    tile_records: list[dict[str, Any]],
+    chosen_scales_mm: list[float | None],
+    *,
+    max_dim: int = 3200,
+) -> list[PlaneChart]:
+    """Group chosen tiles per plane into strictly disjoint `fine / mid / coarse` sub-charts."""
+    if not tile_records:
+        return []
+    scales = list(chosen_scales_mm)
+    if all(s is None for s in scales):
+        top_i = max(range(len(tile_records)), key=lambda i: tile_records[i]["score"])
+        scales[top_i] = 0.85
+
+    # Build per-plane tier ownership grid over probe coordinates to guarantee ZERO UV overlap
+    plane_groups: dict[int, dict[str, list[tuple[dict[str, Any], float]]]] = {}
+    plane_probe_dims: dict[int, tuple[int, int]] = {}
+    for rec, s_mm in zip(tile_records, scales):
+        if s_mm is None:
+            continue
+        pidx = int(rec["plane_idx"])
+        tier = _tile_tier(float(s_mm))
+        plane_groups.setdefault(pidx, {}).setdefault(tier, []).append((rec, float(s_mm)))
+        plane_probe_dims[pidx] = (int(rec["probe_w"]), int(rec["probe_h"]))
+
+    out_charts: list[PlaneChart] = []
+    tier_code = {"fine": 1, "mid": 2, "coarse": 3}
+
+    for pidx in sorted(plane_groups.keys()):
+        bc = base_charts[pidx]
+        assert bc.mask is not None
+        pw, ph = plane_probe_dims[pidx]
+        owner = np.zeros((ph, pw), dtype=np.uint8)
+        for tier, items in plane_groups[pidx].items():
+            tc = tier_code[tier]
+            for rec, _ in items:
+                owner[rec["y0"]:rec["y1"], rec["x0"]:rec["x1"]] = tc
+
+        u_span = float(bc.width) * float(bc.texel_m)
+        v_span = float(bc.height) * float(bc.texel_m)
+        for tier in ("fine", "mid", "coarse"):
+            items = plane_groups[pidx].get(tier)
+            if not items:
+                continue
+            tc = tier_code[tier]
+            t_scales = [s for _, s in items]
+            t_areas = [float(r["valid_area_m2"]) for r, _ in items]
+            tier_mm = float(np.clip(_weighted_median(t_scales, t_areas), 0.20, 1.50))
+            u0 = min(float(r["u0"]) for r, _ in items)
+            u1 = max(float(r["u1"]) for r, _ in items)
+            v0 = min(float(r["v0"]) for r, _ in items)
+            v1 = max(float(r["v1"]) for r, _ in items)
+            w_m = max(1e-4, u1 - u0)
+            h_m = max(1e-4, v1 - v0)
+            tm = max(tier_mm * 1e-3, max(w_m, h_m) / max(1, max_dim))
+            nw = max(8, int(math.ceil(w_m / tm)))
+            nh = max(8, int(math.ceil(h_m / tm)))
+
+            # Map sub-chart pixel centers back into probe ownership grid & base chart mask
+            us = u0 + (np.arange(nw, dtype=np.float64) + 0.5) * tm
+            vs = v0 + (np.arange(nh, dtype=np.float64) + 0.5) * tm
+            px_idx = np.clip(np.floor((us - bc.u_min) / max(u_span, 1e-9) * pw).astype(np.int32), 0, pw - 1)
+            py_idx = np.clip(np.floor((vs - bc.v_min) / max(v_span, 1e-9) * ph).astype(np.int32), 0, ph - 1)
+            owned_mask = owner[py_idx[:, None], px_idx[None, :]] == tc
+
+            bx_idx = np.clip(np.floor((us - bc.u_min) / max(bc.texel_m, 1e-9)).astype(np.int32), 0, bc.width - 1)
+            by_idx = np.clip(np.floor((vs - bc.v_min) / max(bc.texel_m, 1e-9)).astype(np.int32), 0, bc.height - 1)
+            base_m = bc.mask[by_idx[:, None], bx_idx[None, :]]
+            sub_mask = owned_mask & base_m
+            if int(sub_mask.sum()) < 16:
+                continue
+
+            out_charts.append(PlaneChart(
+                chart_id=len(out_charts),
+                origin=bc.origin.copy(),
+                normal=bc.normal.copy(),
+                u_axis=bc.u_axis.copy(),
+                v_axis=bc.v_axis.copy(),
+                u_min=float(u0),
+                v_min=float(v0),
+                texel_m=float(tm),
+                width=int(nw),
+                height=int(nh),
+                inlier_count=int(bc.inlier_count),
+                rgb=np.zeros((nh, nw, 3), dtype=np.uint8),
+                mask=sub_mask,
+            ))
+    return out_charts
+
+
+def _bake_tile_adaptive_under_budget(
+    base_charts: list[PlaneChart],
+    tile_records: list[dict[str, Any]],
+    chosen_scales_mm: list[float | None],
+    stills: list[dict[str, Any]],
+    bake_mode: str,
+    budget_b: int,
+    *,
+    patch_px: int = 24,
+) -> tuple[list[PlaneChart], list[float | None]]:
+    """Bake TALA v2 disjoint sub-charts with a 1-step budget-fill refinement at JPEG q=95."""
+    scales = list(chosen_scales_mm)
+    src = build_tile_adaptive_charts(base_charts, tile_records, scales, max_dim=3200)
+    baked, _ = bake_multichart_p2(src, stills, bake_mode, patch_px=patch_px)
+    est_b = sum(
+        _estimate_chart_disk_bytes(c.rgb, c.mask, 95)
+        for c in baked if c.rgb is not None and c.mask is not None
+    )
+    if est_b > 0 and est_b < int(0.72 * budget_b) and any(s is not None and s > 0.22 for s in scales):
+        factor = float(np.clip(math.sqrt(est_b / max(1.0, 0.90 * budget_b)), 0.72, 0.98))
+        refined = [
+            (max(0.20, s * factor) if s is not None else None)
+            for s in scales
+        ]
+        src2 = build_tile_adaptive_charts(base_charts, tile_records, refined, max_dim=3200)
+        baked2, _ = bake_multichart_p2(src2, stills, bake_mode, patch_px=patch_px)
+        est_b2 = sum(
+            _estimate_chart_disk_bytes(c.rgb, c.mask, 95)
+            for c in baked2 if c.rgb is not None and c.mask is not None
+        )
+        if est_b2 <= int(budget_b * 1.05):
+            return baked2, refined
+    return baked, scales
+
+
 def _save_under_budget(charts: list[PlaneChart], out_dir: Path, budget_bytes: int) -> dict[str, Any]:
     """Serialize active charts to disk and calibrate JPEG quality down cleanly if slightly over budget."""
     active = [c for c in charts if c.mask is not None and int(c.mask.sum()) >= 16]
@@ -324,10 +589,19 @@ def run_isobudget_curve(
             bg_rgbs, bg_deps, bg_alps, _, _ = render_irgs_views_strict(bg_v3, eval_poses_cv, render_bin, shader_copy, Path(td))
         bg_sh0_mib = float(bg_v3_info["size_mib"])
 
-        # Zero-leakage training-only readability profiling
+        # Zero-leakage training-only readability profiling (plane v1 + spatial tile TALA v2)
         feats, utils, bcosts = score_charts_training_utility(base_charts, stills, probe_texel_mm=1.20)
         (sc_out / "training_utility_features.json").write_text(json.dumps(feats, indent=2), encoding="utf-8")
-        print(f"[util] {scene}: {[(f['chart_id'], f['stroke_ratio'], f['best_gsd_px_per_mm'], f['score']) for f in feats]}", flush=True)
+        print(f"[util-v1] {scene}: {[(f['chart_id'], f['stroke_ratio'], f['best_gsd_px_per_mm'], f['score']) for f in feats]}", flush=True)
+
+        tile_recs, tile_utils, tile_bcosts = score_tiles_training_utility(
+            base_charts, stills, probe_texel_mm=1.20, tile_m=0.10, cand_scales_mm=CAND_TILE_MM,
+        )
+        top_tiles = sorted(tile_recs, key=lambda r: r["score"], reverse=True)[:12]
+        (sc_out / "training_tile_features_v2.json").write_text(
+            json.dumps({"num_tiles": len(tile_recs), "top12": top_tiles}, indent=2), encoding="utf-8",
+        )
+        print(f"[util-v2] {scene}: tiles={len(tile_recs)} top10_charts={[t['chart_id'] for t in top_tiles[:10]]}", flush=True)
 
         # Build all (budget x method) arms
         arms_meta: list[dict[str, Any]] = []
@@ -357,10 +631,9 @@ def run_isobudget_curve(
                 baked, _ = bake_multichart_p2(cand, stills, "top1")
                 return baked
 
-            # Zero-leakage Adaptive Legibility knapsack allocator
+            # Zero-leakage Adaptive Legibility knapsack allocator (plane v1)
             knap_choice = allocate_budget_knapsack(utils, bcosts, budget_bytes=int(budget_b * 0.96))
             chosen_scales = [CAND_TEXEL_MM[idx] for idx in knap_choice]
-            # Guarantee at least top-1 scored chart stays active on tiny 1 MiB budget
             if all(s is None for s in chosen_scales) and feats:
                 top_i = max(range(len(feats)), key=lambda i: feats[i]["score"])
                 chosen_scales[top_i] = 1.00
@@ -370,26 +643,47 @@ def run_isobudget_curve(
                 for bc, s_mm in zip(base_charts, chosen_scales) if s_mm is not None
             ]
 
+            # Zero-leakage Spatial Tile-Adaptive Legibility Allocator (TALA v2)
+            tile_choice = allocate_budget_knapsack(tile_utils, tile_bcosts, budget_bytes=int(budget_b * 0.95))
+            chosen_tile_scales = [CAND_TILE_MM[idx] for idx in tile_choice]
+
+            def _build_tala_v2(bmode: str) -> tuple[list[PlaneChart], list[float | None]]:
+                return _bake_tile_adaptive_under_budget(
+                    base_charts, tile_recs, chosen_tile_scales, stills, bmode, budget_b, patch_px=24,
+                )
+
             method_specs = [
-                ("fixed_res_ltbc", "FixedRes LTBC", lambda: _pick_fixed_dim("hybrid_ltbc")),
-                ("fixed_res_top1", "FixedRes Top1", lambda: _pick_fixed_dim("top1")),
-                ("uniform_phys_mc", "UniformPhys MC", _pick_uniform_mm),
-                ("adaptive_top1", "Adaptive-Legib Top1", lambda: bake_multichart_p2(adapt_src, stills, "top1")[0]),
-                ("adaptive_gradgc", "Adaptive-Legib GradGC", lambda: bake_multichart_p2(adapt_src, stills, "grad_graphcut", patch_px=24)[0]),
+                ("fixed_res_ltbc", "FixedRes LTBC", lambda: (_pick_fixed_dim("hybrid_ltbc"), None)),
+                ("fixed_res_top1", "FixedRes Top1", lambda: (_pick_fixed_dim("top1"), None)),
+                ("uniform_phys_mc", "UniformPhys MC", lambda: (_pick_uniform_mm(), None)),
+                ("adaptive_top1", "Adaptive-Legib v1 Top1", lambda: (bake_multichart_p2(adapt_src, stills, "top1")[0], chosen_scales)),
+                ("adaptive_gradgc", "Adaptive-Legib v1 GradGC", lambda: (bake_multichart_p2(adapt_src, stills, "grad_graphcut", patch_px=24)[0], chosen_scales)),
+                ("adaptive_v2_top1", "Adaptive-TALA v2 Top1", lambda: _build_tala_v2("top1")),
+                ("adaptive_v2_gradgc", "Adaptive-TALA v2 GradGC", lambda: _build_tala_v2("grad_graphcut")),
             ]
             for mcode, mlbl, builder in method_specs:
                 adir = sc_out / f"b{bmib:.0f}M_{mcode}"
                 meta_p = adir / "iso_meta.json"
                 if not meta_p.is_file():
                     t0 = time.time()
-                    baked = builder()
+                    baked, used_scales = builder()
                     dinfo = _save_under_budget(baked, adir, budget_b)
                     meta = {
                         "atlas_mib": round(dinfo["disk_mib"], 3),
                         "jpeg_q": dinfo["jpeg_quality"],
                         "num_charts": dinfo["num_charts"],
                         "sec": round(time.time() - t0, 2),
-                        "chosen_scales_mm": chosen_scales if mcode.startswith("adaptive") else None,
+                        "chosen_scales_mm": (
+                            None if used_scales is None else (
+                                used_scales if mcode in ("adaptive_top1", "adaptive_gradgc") else {
+                                    "active_tiles": sum(1 for s in used_scales if s is not None),
+                                    "total_tiles": len(used_scales),
+                                    "fine_tiles": sum(1 for s in used_scales if s is not None and s <= 0.35),
+                                    "mid_tiles": sum(1 for s in used_scales if s is not None and 0.35 < s <= 0.95),
+                                    "coarse_tiles": sum(1 for s in used_scales if s is not None and s > 0.95),
+                                }
+                            )
+                        ),
                     }
                     meta_p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
                 else:
@@ -463,29 +757,30 @@ def run_isobudget_curve(
             scene_rows.append(rec)
             all_rows.append(rec)
 
-        # Save safe ROI comparison figure at B=2 MiB (the tight budget where adaptive allocation shines!)
+        # Save safe ROI comparison figures at B=1 MiB and B=2 MiB
         if scene in ("S1_bookshelf", "S2_tea_table"):
             def _prep(arr: np.ndarray) -> np.ndarray:
                 c = arr[ry0:ry1, rx0:rx1]
                 return np.asarray(Image.fromarray(c).rotate(rot_ccw, expand=True)) if rot_ccw else c
-            cols = [{"header": "GT 原图", "subheader": "参考上限", "accent": (88, 200, 120), "images": [_prep(gt_imgs[1])], "captions": ["v1"]}]
-            for mc in ("fixed_res_ltbc", "fixed_res_top1", "uniform_phys_mc", "adaptive_top1", "adaptive_gradgc"):
-                a = next(x for x in arms_meta if x["budget_mib"] == 2.0 and x["method"] == mc)
-                r = next(x for x in scene_rows if x["budget_mib"] == 2.0 and x["method"] == mc)
-                cols.append({
-                    "header": r["label"][:18],
-                    "subheader": f"{r['atlas_mib']:.2f}M | V:{r['vis_ocr_pct']:.0f}% R:{r['rap_ocr_pct']:.0f}%",
-                    "accent": (90, 155, 255) if mc.startswith("adaptive") else (235, 165, 75),
-                    "images": [_prep(a["imgs"][1])],
-                    "captions": [f"q={r['jpeg_q']} | ch={r['num_charts']}"],
-                })
-            rh, rw_p = cols[0]["images"][0].shape[:2]
-            build_labeled_roi_grid(
-                out_png=iso_root / f"fig_isobudget_2M_{scene}.png",
-                title=f"{scene} · 等图集预算 2.0 MiB 对照（SH0 32B 背景 + jointZ-v2）",
-                subtitle="严格 ROI 裁剪，零锐化/零增强；全部方法实际落盘图集字节数均 ≤ 2.00 MiB",
-                row_labels=["v1"], columns=cols, roi=[0, 0, rw_p, rh], col_width=360,
-            )
+            for b_fig in (1.0, 2.0):
+                cols = [{"header": "GT 原图", "subheader": "参考上限", "accent": (88, 200, 120), "images": [_prep(gt_imgs[1])], "captions": ["v1"]}]
+                for mc in ("fixed_res_ltbc", "fixed_res_top1", "uniform_phys_mc", "adaptive_v2_top1", "adaptive_v2_gradgc"):
+                    a = next(x for x in arms_meta if x["budget_mib"] == b_fig and x["method"] == mc)
+                    r = next(x for x in scene_rows if x["budget_mib"] == b_fig and x["method"] == mc)
+                    cols.append({
+                        "header": r["label"].replace("Adaptive-", "A-"),
+                        "subheader": f"{r['atlas_mib']:.2f}M | V:{r['vis_ocr_pct']:.0f}% R:{r['rap_ocr_pct']:.0f}%",
+                        "accent": (90, 155, 255) if mc.startswith("adaptive_v2") else (235, 165, 75),
+                        "images": [_prep(a["imgs"][1])],
+                        "captions": [f"q={r['jpeg_q']} | ch={r['num_charts']}"],
+                    })
+                rh, rw_p = cols[0]["images"][0].shape[:2]
+                build_labeled_roi_grid(
+                    out_png=iso_root / f"fig_isobudget_{b_fig:.0f}M_{scene}.png",
+                    title=f"{scene} · 等图集预算 {b_fig:.1f} MiB 对照（TALA v2 · SH0 32B 背景 + jointZ-v2）",
+                    subtitle="严格 ROI 裁剪，零锐化/零增强；全部方法实际落盘图集字节数均 ≤ 目标预算",
+                    row_labels=["v1"], columns=cols, roi=[0, 0, rw_p, rh], col_width=360,
+                )
 
     csv_keys = [k for k in all_rows[0].keys() if k != "chosen_scales_mm"]
     with (iso_root / "isobudget_curve.csv").open("w", encoding="utf-8-sig", newline="") as f:
@@ -541,22 +836,20 @@ def run_s3_cylindrical_experiment(out_root: Path, ocr_python: Path) -> dict[str,
     for pl in planes:
         res_mask &= (np.abs((pts - pl.origin[None, :]) @ pl.normal) > 0.012)
     residual_pts = pts[res_mask]
-    # Use dominant plane normal (tabletop) as upright axis hypothesis, fallback to median camera Y axis
-    up_axis = planes[0].normal if planes else np.array([0.0, 1.0, 0.0])
-    # Also test camera-up (-mean R[1,:]) since sideboard tabletop is horizontal while back wall is vertical!
-    cam_up = -np.mean([s["R"][1, :] for s in stills], axis=0)
-    cam_up /= max(float(np.linalg.norm(cam_up)), 1e-12)
-    # Pick the axis closest to upright camera direction among dominant planes or cam_up
-    up_cand = cam_up
-    for pl in planes:
-        if abs(float(np.dot(pl.normal, cam_up))) > 0.85:
-            up_cand = pl.normal if float(np.dot(pl.normal, cam_up)) > 0 else -pl.normal
-            break
+    # Use true ARKit world gravity UP (+Y = [0, 1, 0]), snapping to the best-supported horizontal plane normal
+    world_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    up_cand = world_up.copy()
+    horiz_planes = [pl for pl in planes if abs(float(np.dot(pl.normal, world_up))) > 0.85]
+    if horiz_planes:
+        best_pl = max(horiz_planes, key=lambda pl: pl.inlier_count)
+        up_cand = best_pl.normal if float(np.dot(best_pl.normal, world_up)) > 0.0 else -best_pl.normal
+        up_cand = up_cand / max(float(np.linalg.norm(up_cand)), 1e-12)
 
     cyls = extract_cylindrical_charts(
         residual_pts, up_cand, cam_centers,
-        max_cylinders=4, r_min_m=0.020, r_max_m=0.140, dist_thresh_m=0.006,
-        min_inliers=90, min_arc_deg=35.0, ransac_iters=900, texel_mm=0.35, max_dim=1400, seed=42,
+        max_cylinders=6, r_min_m=0.018, r_max_m=0.085, dist_thresh_m=0.006,
+        min_inliers=50, min_arc_deg=35.0, max_height_band_m=0.26,
+        ransac_iters=1200, texel_mm=0.30, max_dim=1400, seed=42,
     )
     bake_info = bake_cylindrical_charts(cyls, stills)
     cyl_dir = c_root / "cyl_atlas_disk"
@@ -633,9 +926,21 @@ def run_s3_cylindrical_experiment(out_root: Path, ocr_python: Path) -> dict[str,
         subtitle="严格 ROI 裁剪，零锐化/零增强；从非平面残差点自动拟合竖直圆柱",
         row_labels=[f"v{i}" for i in range(n_views)], columns=cols, roi=[0, 0, rw_p, rh], col_width=380,
     )
-    out = {"residual_pts": int(len(residual_pts)), "cylinders": bake_info["charts"], "cyl_disk_mib": round(d_info["disk_mib"], 3), "results": res_rows}
+    for c_st, ch_obj in zip(bake_info["charts"], cyls):
+        c_st["h_span_m"] = round(float(ch_obj.h_max - ch_obj.h_min), 3)
+        c_st["inliers"] = int(ch_obj.inlier_count)
+    out = {
+        "up_axis": [round(float(v), 5) for v in up_cand.tolist()],
+        "residual_pts": int(len(residual_pts)),
+        "cylinders": bake_info["charts"],
+        "cyl_disk_mib": round(d_info["disk_mib"], 3),
+        "cyl_roi_cov_per_view": [round(float(v), 4) for v in cyl_covs],
+        "results": res_rows,
+    }
     (c_root / "s3_cylindrical.json").write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[s3-cyl] residual={len(residual_pts)} cyls={len(cyls)} ({d_info['disk_mib']:.2f} MiB) -> {res_rows}", flush=True)
+    print(f"[s3-cyl] up_axis={out['up_axis']} residual={len(residual_pts)} cyls={len(cyls)} ({d_info['disk_mib']:.2f} MiB) -> {res_rows}", flush=True)
+    for c_st in bake_info["charts"]:
+        print(f"  cyl {c_st['chart_id']}: r={c_st['radius_mm']}mm h_span={c_st['h_span_m']}m arc={c_st['arc_deg']}deg inl={c_st['inliers']}", flush=True)
     return out
 
 

@@ -4,6 +4,34 @@
 
 跨会话先检查 git 状态和本表。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。
 
+## 2026-12-30 · TALA v2 空间分块等预算分配、S3 重力轴圆柱修正、Metal 混合渲染原型与审计口径修正（Mac M3 Pro）
+
+- **代码与测试状态（10 个测试套件共 `25/25` 通过，`1.313 s`，零警告）**：
+  - [stage_b_adaptive_budget.py](../../tools/experiments/stage_b_adaptive_budget.py)：新增零泄漏空间分块可读性预测与分层互斥子图集分配器 **`TALA v2`**（`10 cm` 物理分块 Sobel p90/对比度/尖锐度/`best_gsd` 评分 → 贪心背包 → 每平面 `fine/mid/coarse` 严格互斥无重叠子图集 + 1 步 `q=95` 预算回填精修）。[test_stage_b_adaptive_budget.py](../../AITest/Integration/test_stage_b_adaptive_budget.py) **2/2** 通过。
+  - [cylindrical_chart.py](../../tools/experiments/cylindrical_chart.py)：新增高度分带紧凑圆柱 RANSAC（`max_height_band_m`）与 `S3` ARKit 世界重力轴 `+Y = [0, 1, 0]` 对齐。[test_cylindrical_chart.py](../../AITest/Integration/test_cylindrical_chart.py) **2/2** 通过（已消除旧 `inf` 射线警告）。
+  - [RenderHybridMetal.swift](../../tools/experiments/RenderHybridMetal.swift) + [metal_hybrid_bench.py](../../tools/experiments/metal_hybrid_bench.py)：**代码完成 + 编译通过 + 合成 `.ihyb` 像素对齐单测通过**（[test_metal_hybrid_bench.py](../../AITest/Integration/test_metal_hybrid_bench.py) **1/1**，`MAE < 5.0/255`，64-splat 合成帧 `Apple M3 Pro` 热加载 `1,900.9 FPS` wall / `0.11 ms` GPU；端到端单文件 `.ihyb` 直读、单遍 MRT `IRGS v3` 背景 + 24 图集射线求交 + `jointZ-v2` 形态学开运算 + 掩膜 Trilinear Mipmap）。**真实场景 `S1/S2` `metal_hybrid_bench.py` 基准尚未运行**。
+- **独立审阅关键修正（全部纳入正式口径）**：
+  1. **`S2` `chart 0` vs `chart 1` 根因修正（推翻旧表述）**：此前误称 `chart 1` 为主药盒面、`chart 0` 为空白桌面；实际留出 ROI 几何重投影证实 **`chart 0` 覆盖 `82.0%` 文字 ROI（`v1` 预测得分仅 `0.051`）**，而 **`chart 1` 仅覆盖 `0.3%`（得分 `1.161`）**。独立审阅单面替换实验确证：固定 2 MiB 自适应图集，仅替换 `chart 0` 即令 Vision **`26.2% → 64.3% (+38.1 pp)`**、RapidOCR **`71.4% → 81.0% (+9.6 pp)`**（估算约 `1.76 MiB`）；仅替换 `chart 1` 三个视角成绩完全不变（`0 pp`）。**结论**：`v1` 失败根源是整面统计稀释了局部文字信号，而非“大平面保底不足”。
+  2. **等预算口径修正（预算上限 vs 实际落盘字节，主对手定为 `FixedRes Top1`）**：`S1 B=1 MiB` 下 `v1` 对 `UniformPhys` 为 `+14.7 pp`，但对更强的 `FixedRes Top1`（`0.88M: 75.4%/73.8%`）仅 RapidOCR `+3.2 pp`、Vision `-1.6 pp`。正式论文按**实际字节数**绘制质量–存储曲线。
+  3. **LiDAR 2×2 消融表述收紧**：`ON/OFF` 为几何先验组合（surfel + 深度 + 自由空间 + 法线 + 扁平化），与初始点云存在交互；不可笼统称“文字恢复完全由训练期 LiDAR 监督决定”——`S3` 纯光学 `OFF → ON` PSNR 暴涨 `+9.56 dB`（`8.95 → 18.51`）但 OCR 仍双 `0%`。
+  4. **Stage A 静态重复与 Mipmap 补充说明**：Stage A `ihyb_strict_eval.py` 静态重复误差 `0.00000` 实际在 Mipmap 关闭条件下测得 `4` 组独立配置（复用至开关两行）；`S2 GradGC` 开启 Mipmap 后 PathOCR 由 `52.4%` 降至 `48.8%`（短语命中 `13.3% → 6.7%`）。`Per-Plane Best-Still` 在 `S2` 尚存覆盖率与体积差异，待补共同覆盖区与等字节版本。
+- **TALA v2 空间分块等预算曲线实测结果（`iRoom-data/mac/stage_b_v2_20261230/`，全部 `q=95`，零测试集泄漏）**：
+  - 零泄漏分块排名彻底纠正了旧平面误判：`S1` top-10 分块全部命中 `chart 0`（书脊）；`S2` top-10 分块命中 `[0, 2, 4, 4, 2, 2, 4, 1, 4, 0]`（把 `ch0/ch4/ch2` 药盒局部显著抬高、剔除 `ch3` 干扰）。
+  - **`S1_bookshelf`**（实际图集 MiB，`Vis / Rap / 词%`）：
+    - `B=1 MiB`：`TALA v2 Top1`（`0.82M`）`73.8% / 77.0% (62.5%)`、`TALA v2 GradGC`（`0.82M`）`75.4% / 73.8%` vs `FixedRes Top1`（`0.88M`）`75.4% / 73.8% (50.0%)`、`UniformPhys`（`0.83M`）`62.3% / 62.3%`。
+    - **`B=2 MiB`：`TALA v2 Top1/GradGC`（`1.48M`）`77.0% / 75.4%` — 较 `FixedRes Top1`（`1.81M`: `75.4% / 73.8%`）省 `18%` 字节且双引擎均反超 `+1.6 pp`。**
+    - `B=4 MiB`：`TALA v2 Top1`（`2.15M`）`77.0% / 77.0% (62.5%/75.0%)` 与 `FixedRes Top1`（`2.66M`）持平（省 `19%` 字节）。
+  - **`S2_tea_table`**（相对 `v1` 全面跃升，全部保持 `q=95`）：
+    - `B=1 MiB`：`v1` `0.0% / 0.0%` → **`TALA v2 Top1`（`0.83M`）`38.1% / 76.2% (Zh 63.2%, 20%词)`**（vs `FixedRes Top1` `0.96M`: `54.8% / 78.6%`；RapidOCR 仅差 `2.4 pp` 且省 `14%` 字节）。
+    - `B=2 MiB`：`v1` `26.2% / 71.4%` → **`TALA v2 Top1`（`1.74M`）`47.6% / 76.2% (Zh 73.7%, 20%词)`**、`GradGC`（`1.71M`）`52.4% / 61.9%`（仍低于 `FixedRes Top1` `1.45M`: `64.3% / 83.3%`）。
+    - `B=4 MiB`：`v1` `33.3% / 69.0%` → **`TALA v2 Top1`（`3.32M`）`69.0% / 90.5%`**、`GradGC`（`3.18M`）**`71.4% (40%词) / 83.3% (60%词)`**（vs `FixedRes Top1` `3.17M`: `66.7% / 95.2%`）。
+    - **`B=8 MiB`：`v1` `59.5% / 81.0%` → `TALA v2 Top1`（`5.61M`）`73.8% (40%词) / 95.2% (Zh 94.7%, 60%词)`；`TALA v2 GradGC`（`5.35M`）`81.0% / 85.7%`（`S2` 历史最高 Vision OCR）。**
+  - **`S3_sideboard`**：全部平面臂仍 `0.0% / 0.0%`；修正 `up_axis=[0.0381, 0.99837, 0.04251]` 后，高度分带圆柱 RANSAC 提取 6 根紧凑圆柱（`r=19.7–80.0 mm`, `0.587 MiB`），但 **`cyl_roi_cov=0.0`（诚实负结果）**——稀疏/反光瓶罐 ROI 点云不足以自动命中目标圆柱。
+- **剩余工作清单（下次会话直接接续）**：
+  - **Mac 优先**：① **`TALA v2.1`**（按审阅建议改为 **4K 源图尺度分块高频评分 + 多视角可见性加权**，消除 `1.2 mm` 探测模糊与 `S2 1–2 MiB` 差距，并把胜出配置重打包 `.ihyb` 独立回读评价；顺带补 6 面 DP/枚举最优解对比贪心求解器）；② 运行真实场景 **`metal_hybrid_bench.py`**（`S1/S2` `960×720` 30 帧 FPS、`gpu_vs_cpu_mae`、双 OCR、开/关 Mipmap 各自独立的静态重复 MAE 与闪烁 MAE）；③ 补 `Per-Plane Best-Still` 共同覆盖区与等字节版本；④ 视觉复查 `fig_isobudget_{1M,2M}_{S1,S2}.png` 与 `fig_s3_cylindrical.png`；⑤ 后续研究：联合决策「每平面单视角 vs 多视角 + 纹理分辨率」。
+  - **Windows（并行）**：W1 `S2` `TG16 4K 7k+7k` + `E1 7k`；W2 官方传统 MVS 纹理重建（OpenMVS / `mvs-texturing`）与官方 `Hybrid Mesh-Gaussian` 复现；W3 `A²TG + E1` 与纯光学 `TG16`；W4 RTX 3070（8 GiB）最低配置基准与 `.ihyb` 跨平台加载校验。
+  - **采集 / 人工 / 真机**：冻结后采集 **6–8 个独立新场景**（≥ 12 清晰留出机位 + 漫游路径 + 公开基准 ScanNet++/STRinGS）；多参与者平衡随机盲测抄录与逐行全标注 CER；`S2` QR 解码专项（当前 `0/3` vs `GT 1/3`）；Xcode / iPhone 真机实时帧率、峰值内存与持续运行验收（均**未验证**）。
+
 ## 2026-12-30 · 阶段 A（证据闭环与口径修正）与阶段 B（等预算曲线、Mipmap 抗混叠与圆柱图集初试）完成（Mac M3 Pro）
 
 - **代码与工程卫生修正（全部单测通过，零产品默认路径改动）**：

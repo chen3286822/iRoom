@@ -142,12 +142,13 @@ def extract_cylindrical_charts(
     dist_thresh_m: float = 0.005,
     min_inliers: int = 120,
     min_arc_deg: float = 40.0,
+    max_height_band_m: float = 0.24,
     ransac_iters: int = 700,
     texel_mm: float = 0.40,
     max_dim: int = 1400,
     seed: int = 42,
 ) -> list[CylinderChart]:
-    """Iteratively fit upright cylinders to non-planar residual points via 2D circle RANSAC."""
+    """Iteratively fit upright height-banded cylinders to non-planar residual points via 2D circle RANSAC."""
     rng = np.random.default_rng(seed)
     axis = np.asarray(up_axis, dtype=np.float64)
     axis = axis / max(float(np.linalg.norm(axis)), 1e-12)
@@ -174,14 +175,17 @@ def extract_cylindrical_charts(
         n = len(cur_xy)
         best_inl: np.ndarray | None = None
         best_cnt = 0
+        best_score = -1.0
+        best_h0 = 0.0
 
-        # Local-neighborhood triplet sampling boosts hit rate on small bottles!
+        # Height-banded local-neighborhood triplet sampling boosts hit rate on compact bottles!
         for _ in range(ransac_iters):
             i0 = int(rng.integers(0, n))
             p0 = cur_xy[i0]
-            # Pick two points within 0.25 m of p0
+            h0 = float(cur_h[i0])
             d2 = np.sum((cur_xy - p0[None, :]) ** 2, axis=1)
-            near = np.nonzero((d2 > 1e-5) & (d2 <= (2.2 * r_max_m) ** 2))[0]
+            dh = np.abs(cur_h - h0)
+            near = np.nonzero((d2 > 1e-5) & (d2 <= (2.2 * r_max_m) ** 2) & (dh <= 0.65 * max_height_band_m))[0]
             if len(near) < 2:
                 continue
             j1, j2 = rng.choice(near, size=2, replace=False)
@@ -192,17 +196,24 @@ def extract_cylindrical_charts(
             if not (r_min_m <= rad <= r_max_m):
                 continue
             dist = np.abs(np.linalg.norm(cur_xy - c2[None, :], axis=1) - rad)
-            inl = dist <= dist_thresh_m
+            inl = (dist <= dist_thresh_m) & (dh <= max_height_band_m)
             cnt = int(inl.sum())
-            if cnt > best_cnt:
-                # Quick height consistency check: keep contiguous height band
+            if cnt < min_inliers:
+                continue
+            hs_c = cur_h[inl]
+            h_span_c = max(float(hs_c.max() - hs_c.min()), 0.03)
+            # Favor compact, dense cylinders over diffuse room clutter
+            sc = float(cnt) / math.sqrt(max(rad * h_span_c, 0.004))
+            if sc > best_score:
+                best_score = sc
                 best_cnt = cnt
                 best_inl = inl
+                best_h0 = h0
 
         if best_inl is None or best_cnt < min_inliers:
             break
 
-        # Algebraic Kasa refinement + re-selection
+        # Algebraic Kasa refinement + height-banded re-selection
         fit_r = _fit_circle_2d_kasa(cur_xy[best_inl])
         if fit_r is None:
             remaining = remaining[~best_inl]
@@ -212,7 +223,7 @@ def extract_cylindrical_charts(
             remaining = remaining[~best_inl]
             continue
         dist = np.abs(np.linalg.norm(cur_xy - c2[None, :], axis=1) - rad)
-        inl_ref = dist <= dist_thresh_m
+        inl_ref = (dist <= dist_thresh_m) & (np.abs(cur_h - best_h0) <= max_height_band_m)
         if int(inl_ref.sum()) < min_inliers:
             remaining = remaining[~inl_ref]
             continue
