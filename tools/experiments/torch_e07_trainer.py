@@ -408,6 +408,7 @@ def main():
     parser.add_argument("--split-scale-thresh", type=float, default=0.018)
     parser.add_argument("--max-per-refine", type=int, default=6500)
     parser.add_argument("--still-prob", type=float, default=0.25)
+    parser.add_argument("--stage2-stills-only", type=int, default=0, help="If 1, restrict Stage-2 texture optimization (step >= tex_start) exclusively to 4K stills (E1)")
     parser.add_argument("--init-scale", type=float, default=0.015)
     parser.add_argument("--surfel-init", action="store_true")
     parser.add_argument("--surfel-flat-ratio", type=float, default=0.10)
@@ -466,6 +467,7 @@ def main():
         split_scale_thresh=args.split_scale_thresh,
         max_per_refine=args.max_per_refine,
         still_prob=args.still_prob,
+        stage2_stills_only=args.stage2_stills_only,
         init_scale=args.init_scale,
         surfel_init=args.surfel_init,
         surfel_flat_ratio=args.surfel_flat_ratio,

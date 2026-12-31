@@ -364,9 +364,21 @@ class TrainConfig:
     split_scale_thresh: float = 0.018
     max_per_refine: int = 6500
     still_prob: float = 0.25
+    stage2_stills_only: int = 0
     init_scale: float = 0.015
     surfel_init: bool = False
     surfel_flat_ratio: float = 0.10
+
+
+def resolve_active_still_prob(cfg: TrainConfig, step: int, has_stills: bool) -> float:
+    """Resolve still-frame sampling probability for step (mirrors MetalV2Trainer.swift)."""
+    if not has_stills:
+        return 0.0
+    if cfg.tex_res > 0 and cfg.tex_freeze_geom and step < cfg.tex_start:
+        return min(cfg.still_prob, 0.15) if step > 120 else 0.0
+    if cfg.tex_res > 0 and cfg.stage2_stills_only and step >= cfg.tex_start:
+        return 1.0
+    return cfg.still_prob if step > 120 else 0.0
 
 
 class CudaSurfelTrainer:
@@ -1283,21 +1295,25 @@ def run_cuda_train(
     ord_s_ref, cur_s_ref = [order_s], [cursor_s]
 
     def next_view(step: int):
-        if cfg.tex_res > 0 and cfg.tex_freeze_geom and step < cfg.tex_start:
-            active_still_prob = min(cfg.still_prob, 0.15) if step > 120 else 0.0
-        else:
-            active_still_prob = cfg.still_prob if step > 120 else 0.0
+        active_still_prob = resolve_active_still_prob(cfg, step, bool(still_views))
         if still_views and active_still_prob > 0.0 and rng.next_float() < active_still_prob:
             return draw_from(still_views, ord_s_ref, cur_s_ref)
         return draw_from(primary_views, ord_r_ref, cur_r_ref)
 
     last_rgb_loss = 0.0
     last_geom_loss = 0.0
+    stage2_still_steps = 0
+    stage2_rgbd_steps = 0
 
     for step in range(1, cfg.steps + 1):
         view = next_view(step)
         m = view["meta"]
         is_still = bool(m.get("is_still", False))
+        if cfg.tex_res > 0 and step >= cfg.tex_start:
+            if is_still:
+                stage2_still_steps += 1
+            else:
+                stage2_rgbd_steps += 1
 
         if cfg.sh_degree == 0:
             active_sh = 0
@@ -1393,6 +1409,9 @@ def run_cuda_train(
             "final_geom_loss": float(last_geom_loss),
             "steps": int(cfg.steps),
             "seed": int(cfg.seed),
+            "stage2_stills_only": int(cfg.stage2_stills_only),
+            "stage2_still_steps": int(stage2_still_steps),
+            "stage2_rgbd_steps": int(stage2_rgbd_steps),
         }
         stats_path.parent.mkdir(parents=True, exist_ok=True)
         stats_path.write_text(json.dumps(stats, indent=2), encoding="utf8")
