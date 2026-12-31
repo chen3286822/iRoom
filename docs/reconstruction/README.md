@@ -4,6 +4,30 @@
 
 跨会话先检查 git 状态和本表。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。
 
+## 2026-12-31 · Windows 并行任务 W1 / W2 / W4 与 W3 首批完成（RTX 5080，0 次驱动异常）
+
+- **主机与约束说明**：本机为 Windows + WSL2（`NVIDIA GeForce RTX 5080`, 16 GiB），所有 GPU 任务经 `p1_guard_host.py` 串行守护，全程 **`0` 次 `nvlddmkm` 13/14/153/4101 事件**。所有 Windows 产物仅写入 `iRoom-data/win/`，未修改 `iRoom-data/mac/`，未提交 `.pt/.iq8/.ply/.obj/.mtl/.mvs/.db` 大文件或权重。
+- **已完成并归档至 `iRoom-data/win/` 的任务**：
+  1. **W1 · `S2_tea_table` 满容量 `TG16 7k+7k` 与 `E1` 纯 4K 静帧对照**（`iRoom-data/win/S2_tea_table/tg16_7k/`，上游 `bchao1/textured-gaussians @ b7ed080` 零改动，同源共享融合点云 `colmap_full4k`，Stage-1 7k ckpt `3df307e8...`，`IRGS2+i8` `47.79 MiB` / FP32 `179.72 MiB`，`RapidOCR 1.4.4`, `rotate_ccw=270`）：
+     - `S2_tg16_full4k_7k`（混训）：`shared_aligned` FP32 `PSNR 21.522 / SSIM 0.8366 / rPSNR 20.967 / EW 5.83 / OCR 0.0% / Zh 0.0% / En 0.0%`（`.iq8` `ΔPSNR -0.0021 dB`）；`raw_arkit` `.iq8` `OCR 2.4% / En 4.3%`。
+     - `S2_tg16_e1_stills_7k`（纯 4K 静帧 `E1`）：`shared_aligned` FP32 `PSNR 21.425 / SSIM 0.8201 / EW 4.48 / Sharp 0.262 / OCR 11.9% / Zh 26.3% / En 0.0%`（`.iq8` `21.426`, `ΔPSNR +0.0005 dB`, `OCR 7.1% / Zh 15.8%`）；`raw_arkit` `.iq8` `OCR 11.9% / Zh 26.3%`（`ΔPSNR -0.0006 dB`）。
+  2. **W2 · 官方传统 MVS 纹理映射 & 2DGS+OpenMVS 混合基线**（`iRoom-data/win/{S1_bookshelf,S2_tea_table}/competitors_mesh_hybrid/`，官方 `OpenMVS v2.3.0 @ ce03889e`；注：截至 `2026-12-31`，`Hybrid Mesh-Gaussian` IJCAI 2025 / arXiv:2506.06988 无公开官方仓库；`mvs-texturing @ f3374298` 已编译但在 Ubuntu 22.04 `oneTBB` 下 `mapmap_cpu` 死锁，故全部使用官方 `OpenMVS v2.3.0`）：
+     - **`S1_bookshelf`**（`GT 86.9% / 100.0% / 91.3%`，对比 `.ihyb 3.315 MiB`）：`openmvs_textured`（84 帧）`107.18 MiB` `534.4s` `PSNR 13.316 / OCR 75.4% / Zh 81.6%`；`openmvs_stills_only`（28 静帧）`118.17 MiB` `15.8s` `PSNR 12.986 / OCR 86.9% / Zh 100.0%`；`2dgs_tsdf_openmvs_mesh` `193.58 MiB` `31.8s` `PSNR 16.105 / OCR 85.2%`；`2dgs_plus_openmvs_hybrid` `198.89 MiB`（`JPG95 213.31`，约 `.ihyb` 的 `60.0×`）`PSNR 16.342 / SSIM 0.4404 / OCR 86.9% / Zh 100.0%`。
+     - **`S2_tea_table`**（`GT 100.0% / 100.0% / 100.0%`，对比 `.ihyb 4.733 MiB`）：`openmvs_textured`（83 帧）`127.48 MiB` `688.6s` `PSNR 10.469 / OCR 19.0% / Zh 10.5%`；`openmvs_stills_only`（27 静帧）`151.11 MiB` `28.3s` `PSNR 10.236 / OCR 76.2% / Zh 68.4%`；`2dgs_tsdf_openmvs_mesh` `171.96 MiB` `34.1s` `PSNR 18.169 / OCR 28.6%`；`2dgs_plus_openmvs_hybrid` `177.27 MiB`（`JPG95 185.81`，约 `.ihyb` 的 `37.5×`）`PSNR 18.317 / SSIM 0.5897 / OCR 31.0% / Zh 42.1%`。
+  3. **W4 · `.ihyb` 跨平台字节校验与 CUDA E07 `--stage2-stills-only` `< 8 GiB` 基准**（`iRoom-data/win/rtx3070_baseline_20261230/`，代码提交 `617c0c8`，单测 `4/4` 通过）：
+     - Mac `.ihyb` v1 跨平台 SHA-256 与 5× 冷加载全部通过：`S1 3.315 MiB`（`62.06 ms`）、`S2 4.733 MiB`（`93.62 ms`）、`S3 3.113 MiB`（`74.06 ms`）。
+     - CUDA E07（1,500 steps, seed 42, `IRGS v3 SH3`, 峰值显存 `1,294.9–1,322.6 MiB << 8 GiB`, `0` OOM）：`S1` `mixed 34.4% / Zh 0.0%` → `stills 47.5% / Zh 26.3%`；`S2` `mixed 4.8% → stills 0.0%`（无 MAP-GN* 下 Sparse-Tex-Adam 下降）；`S3` 双 `0.0%`。**明确标记 `physical_rtx3070_verified: false`（实测于 RTX 5080）**。
+  4. **W3 首批 · `S1_a2tg_e1_7k` + W3b 代码与点云审计**（`iRoom-data/win/S1_bookshelf/a2tg_e1_7k/`，`23` 文件 `SHA256SUMS` 全通过）：
+     - `S1_a2tg_e1_7k`（`A2TG @ 90108a6` 零改动，纯 4K 静帧 28 图，7k 步，`43,500` pts，`tex 12→48`，`7,343,712` texels，`3,457.7 s`，峰值 `6,501 MiB`，`IRGS2+i8 33.82 MiB` / FP32 `122.35 MiB`，`reloaded_from_disk=true`，`reload_sha256_verified=true`）：`shared_aligned` FP32 `PSNR 21.220 / SSIM 0.7211 / rPSNR 18.455 / EW 2.29 / Sharp 0.486 / OCR 32.8% / Zh 5.3% / En 82.6% / CER/GT 83.3%`（`.iq8` `21.219`, `ΔPSNR -0.0008 dB`）；`raw_arkit` `.iq8` `PSNR 14.413 / OCR 36.1% / Zh 13.2% / En 82.6%`（`ΔPSNR -0.0001 dB`）。
+     - **W3b 代码与点云审计**：`TG16`（`simple_trainer_textured_gaussians.py:236-238`）与 `A2TG`（`trainer.py:254-256`）在 `init_type=="sfm"` 时直接读取 `colmap_full4k/sparse/0/points3D.bin`；实查 `S1`（`30,707` 点）与 `S2`（`25,778` 点）的 **`track_len > 0` 均为 `0`**（100% 融合点）。纯光学 `S1_colmap_full4k_optical` 已在 WSL2 构建完成（`84` 张训练图，0 留出 / 0 LiDAR，CPU SIFT 三角化 **`32,550`** 点，全部 `track>=2`，中位 track `4.0`，中位重投影误差 `1.1501 px`）。
+- **验证状态边界**：
+  - **已验证**：Windows RTX 5080 + WSL2（`iRoom5080`）、`RapidOCR 1.4.4`、`.ihyb` 跨平台 SHA-256 与冷加载、`.iq8` 落盘回读一致性、单测 `4/4`、`0` 次 `nvlddmkm` 13/14/153/4101 事件。
+  - **未验证**：macOS `Apple Vision OCR` 与 `S2` QR 解码（待 Mac 回补）、物理 `RTX 3070 (8 GiB)` 真机、Xcode 编译与 iPhone LiDAR 采集/真机漫游。
+- **下一批待办（Windows 续跑 + Mac 回补）**：
+  1. **W3a 第二组**：`S2_a2tg_e1_7k`（7k + `.iq8` 回读，specs 已就绪：`artifacts/studio/private_runs/w3_a2tg_optical_20261231/specs/w3a_S2_a2tg_e1_7k{,_int8}.json`），产出回传 `iRoom-data/win/S2_tea_table/a2tg_e1_7k/`。
+  2. **W3b 纯光学 GPU 对照**：基于已建好的 `/opt/w3_work/S1_colmap_full4k_optical`（`32,550` 纯光学稀疏点）补跑 `Stage-1 2DGS 7k` + `Stage-2 TG16 4K 7k` + 渲染与 `.iq8` 回读（specs 已就绪：`w3b_S1_optical_{stage1_2dgs,tg16_4k_7k,tg16_4k_7k_eval,tg16_4k_7k_int8}.json`），产出补入 `iRoom-data/win/S1_bookshelf/a2tg_e1_7k/tg16_full4k_7k_optical_init/`。
+  3. **Mac 回补 & 3070 真机**：Mac 端对全部 `iRoom-data/win/` 新留出 PNG 补测 `Apple Vision OCR` 与 `S2` QR 解码；在物理 `RTX 3070 8 GiB` 真机上复核 W4 基准。
+
 ## 2026-12-30 · [TALA v2.1 与 Metal 实测](../paper/TALA21_20261230.md)
 
 Mac 已编译实跑 12 组，32 项测试通过。私有 mac/tala21_20261230 含 24 个回读校验包、求解与双 OCR 结果。S2 对原档 FixedRes 在 1 MiB 打平、2 MiB 领先，但严格近等字节下 Metal Vision 未胜。共同区域优势收窄。下一步冻结方案测新场景与完整词框，移动端和 Windows 未验证。
