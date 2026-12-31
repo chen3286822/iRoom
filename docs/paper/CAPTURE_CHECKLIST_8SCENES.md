@@ -43,10 +43,13 @@
 
 ## 4. 采集后校验与盲测包生成命令
 
+N1–N8 的批量预检见[重建交接](../reconstruction/README.md)。预检输出仅供人工复核，不能作为正式训练划分。下方盲测命令针对既有开发集，不会读取新场景标注。
+
 ```bash
 PY="/Users/chenfeifei/Library/Application Support/iRoom/tests/run.cLjFEAzZ/mac/bin/python"
-PYTHONPATH=. "$PY" -m tools.splat.check_capture artifacts/studio/private_runs/paper_scans/<scene>.iroomscan
-shasum -a 256 artifacts/studio/private_runs/paper_scans/<scene>.iroomscan
+SCAN="artifacts/studio/private_runs/paper_scans/<scene>.iroomscan"
+PYTHONPATH=. "$PY" -m tools.studio.check_capture "$SCAN"
+shasum -a 256 "$SCAN"
 
 # 生成匿名盲测人类抄录包（含随机化 ID 与私有答案表）与 3-seed 双引擎复核：
 PYTHONPATH=. "$PY" -m tools.experiments.p3_eval_protocol --run-3seed --build-blind-kit

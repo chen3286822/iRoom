@@ -4,6 +4,32 @@
 
 跨会话先检查 git 状态和本表。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。
 
+## 2026-12-31 · N1–N8 三种子基线完成，N4 屏幕测试板与扫码正控复核
+
+- 17:33 队列正常结束，含预处理与守护共 2,419.36 s，996 次采样最高 50.29°C，新增驱动事件 0。Windows 独立复核协议、8 份划分、种子与步数，24/24 个 IRGS v3 SH3 模型结构和 SHA-256 均通过，体积 29.64–42.72 MiB。N1–N7 联合配准通过，均使用 4K 裁块；N8 返回 `mapping_empty`，三次均仅用 23 帧 RGB-D，第二阶段静帧步数为 0。只作负例，不能计作混合训练成功。
+- N4 的 100 帧 RGB-D 和 16 张 4K 全部注册，平均重投影误差 1.107 px。训练使用 56 帧、48 个原生静帧裁块和 31,576 个融合初始点。三个种子训练耗时中位 42.37 s（41.57–42.92，不含预处理），模型中位 39.53 MiB（39.48–39.69），峰值分配最高 1,032.46 MiB。未验证重建扫码或人眼可读性。
+- 用户确认不再补拍，保留 N1、N8 的路径并披露间隔，不把两者当成匀速实拍已验收。N8 仅作弱纹理负例，12 个固定机位中 4 个中央半宽半高区域满足此前的低边缘、有限亮度跨度、低过曝筛查；不假设整图无字，不与文字场景合算召回率。
+- 私有 `iRoom-data@a6c280e` 本地留档 `datasets/N4_serial_label/reference/`，原始 PNG 为 3456×2234，另存 JPEG 预览。`board_original.json` 记录原图字节哈希、14 个 QR、12 个 Code 128 的坐标和码值哈希。只用于评价，禁止进入训练、配准或选图。原图 QR 码值全部在实拍中复现。ZXing 3.1.1 逐帧至少匹配一个板上码：4K 28/28、RGB-D 58/169、固定留出 8/12；同一留出 OpenCV 2/12、ZBar 8/12 为非空解码，口径不同。4K 多出的 1 种未匹配值不作正解。中央裁图 RapidOCR 重现字符数中位 236.5、至少三个视角重复的混合串 39 条。以上均是原图，不是重建成绩。
+- 16:53 Windows RTX 5080 / 621.47、WSL2、PyCOLMAP 3.13.0、PyTorch 2.8.0+cu128，启动 [CUDA E07 混合基线](../../AITest/IndependentScenes/train_baseline.py)。`artifacts/studio/private_runs/n_scans_20261231/e07_mixed/` 下 `protocol.json`（SHA-256 `9dee88f8…`）锁定 8 份 `split.json`、预处理和超参。N4 先行，串行三种子 42/43/44，每次 1,500 步。只复制训练白名单到临时目录，按 Studio 联合 BA 预处理（最多 56 个注册视频视角；非历史 W4 外部 COLMAP 输入），配准未通过的 RGB-D 回退单列。`watch/` 保存守护和进度日志；仅各种子 `verified.json` 表示单文件结构及散列回读通过。
+- **仅训练，不作正式评分**：用户确认先开训，人工 ROI、完整行真值及独立复核尚未完成，偏离原定全部标注先冻结的顺序。保持机位不变，标注者不看模型输出，冻结标注后再开留出评测。只用 S1–S3 改方法；强网格、同字节图集、扫码、负例、手机和物理 3070 等证据待补。未决定正式内核，未改产品或发布房间。
+
+### 初始预检
+
+- 私有 `iRoom-data@238d195`，原包 `5266413`、`b837ad5`。在 Windows 逐包核对 54 个分片和 8 个整包（2,345,469,841 B），Studio v2 导入全部通过。1,432 帧 RGB-D 仅 N2 首帧缺完整 IMU 窗口，已排除；235 张 4K 静帧全部同步。未使用 S1–S3 做独立测试。
+- [预检脚本](../../AITest/IndependentScenes/)只按元数据提名：在同步的连续 30 帧移动窗口中优先最小化最大时间间隔，同值再按速度变异与绕行程度排序。去掉路径及两端邻帧，将剩余同步序列等分 12 段，按采集清晰度依次选非相邻机位，与路径和已选机位至少相隔 3 cm。留出及路径的关联静帧一并隔离；候选训练帧和静帧按各自时间、位姿排除最近帧落在留出或相邻保护区、距离 <3 cm 且转角 <3° 的近重复，任一不合格整对剔除。
+- 96 张候选原图逐字节核对，8 段路径，剩余 890 帧 RGB-D 和 157 张 4K 候选。独立复核通过不代表已经去除全部视觉近重复、人工确认清晰或验证匀速。N1、N8 段内最大间隔分别为 1.184、1.183 s；N8 原始 89 帧和 13 张静帧，划分后剩 23 帧和 5 张。
+- 私有证据 `artifacts/studio/private_runs/n_scans_20261231/`：`report.md`、`n4_qr.json`、`review/audit.json` 及各场景 `draft.json`、`annotations.json`。脚本编译通过，预检与相关回归 9 通过、2 项 macOS 专属跳过。未测 Xcode、iPhone LiDAR、漫游、Metal、物理 3070，未验收画质。
+
+复跑（仓库根目录，PowerShell，`$run` 须为不存在的私有目录；各命令成功后再运行下一条）：
+
+```powershell
+$run = 'artifacts/studio/private_runs/n_scans_recheck'
+python -m AITest.IndependentScenes.check_scans D:\GitProjects\iRoom-data $run
+python -m AITest.IndependentScenes.draft_views $run "$run/review"
+python -m AITest.IndependentScenes.verify_views $run "$run/review"
+python -m unittest AITest.IndependentScenes.test_views AITest.Integration.test_scan_motion AITest.Integration.test_paper_eval_mac.PaperEvalMacAndSwiftTests.test_leak_free_split_and_training_only_cloud AITest.Integration.test_capture_io AITest.Integration.test_coverage
+```
+
 ## 2026-12-31 · W3b 结束，TALA 完整行与字节对照已复现
 
 - **论文产物**：`f48612c` [三页英文附录](../paper/tala_evidence.pdf)、[方法、反例与复现命令](../paper/TALA_BOX_20261231.md)。私有 `iRoom-data`：`4e3d854` 完整行和同网格四组对照（322 项）、`6d6db94` OpenMVS 重编码（40 项）、`1f70b38` 1 MiB 大网格（14 项）。六张表可从私有逐行记录重算，PDF 编译与 26 项回归通过，原稿未变。
