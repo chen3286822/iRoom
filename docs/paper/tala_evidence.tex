@@ -1,0 +1,198 @@
+% Compile from the repository root. No image, label, or external package required.
+\documentclass[11pt,a4paper]{article}
+\setlength{\textwidth}{162mm}
+\setlength{\textheight}{246mm}
+\setlength{\oddsidemargin}{-1.4mm}
+\setlength{\topmargin}{-13mm}
+\setlength{\headheight}{0pt}
+\setlength{\headsep}{10mm}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.18}
+\newcommand{\topic}[1]{\par\medskip{\large\bfseries #1}\par\nobreak}
+\newcommand{\running}[1]{\noindent{\small\sffamily iRoom / TALA 2.1\hfill #1\quad 31 Dec 2026}\par
+\vspace{-5pt}\hrule\medskip}
+\input{docs/paper/tala_rows.tex}
+\begin{document}
+\running{Development study}
+{\LARGE\bfseries Does a better source view help when\\the surface is already covered?\par}
+
+On one of two scenes, choosing a training photo per texel reduced disagreement
+with camera-photo OCR even at fixed coverage. At JPEG quality 95, the
+advantage appeared only at the larger matched budget. Trading JPEG quality
+for a larger grid recovered much of that gain at 1 MiB (page 3).
+
+\topic{1. Measuring intact lines}
+We use three aligned, held-out camera views per development scene. RapidOCR
+1.4.4 detects lines only on the original photos. We retain detections with
+confidence at least 0.90 and at least two normalized characters. This yields
+0, 11 and 18 lines on the bookshelf (S1) and 7, 26 and 19 on the table (S2).
+The empty view contributes no observations. Every method uses the same
+quadrilaterals, angle classifier and recognizer, without redetection, masking
+or confidence filtering. We sum line-level Levenshtein distances including
+insertions and count exact normalized matches. The references are machine
+readings, not transcriptions. Re-reading the original crops costs one edit
+in total, a consistency check rather than an estimate of OCR accuracy.
+
+\topic{2. Actual packages at matched atlas rates}
+One selects one still per plane. Multi selects a source per texel. Both can
+vary plane resolution. A separate comparison pits a dense search over uniform
+resolution (Fixed) against joint resolution and source-mode allocation (Joint).
+The atlas sizes within each pair differ by less than 0.5\%. The nominal budget
+$B$ in MiB excludes the shared Gaussian background. On S2, Multi and Joint
+produce identical packages at both budgets, not two independent results.
+
+\begin{center}\small
+\begin{tabular}{lrrrrrr}
+\hline
+Scene & $B$ & One & Multi & Fixed & Joint & One $-$ Multi \\
+\hline
+\MatchedRows
+\hline
+\end{tabular}\par
+Edits / exact lines at center. Last column: range of edits saved across center\\
+and four translations of the boxes by two pixels along one axis. No best shift is selected.
+\end{center}
+
+\textbf{Where did the 136 edits go?} At 2 MiB on S2 the atlas sizes are
+2,050,526 and 2,051,288 bytes (whole packages: 3,358,269 and 3,359,005).
+On 39 lines fully covered by both atlases, edits drop from 300 to 223 over
+393 characters. On 13 lines fully covered only by Multi, edits drop from
+193 to 134 over 196 characters. Coverage requires every rasterized polygon
+pixel to hit the atlas. Relaxing this to 95\% gives 40 and 12 lines and
+retains both directions. No text is cut at a mask boundary.
+
+The total drops from 83.7\% to 60.6\% of reference length, saving 32, 55
+and 49 edits by view. Deletions fall from 295 to 105 but substitutions rise
+from 188 to 243 and insertions change from 10 to 9. Only one more line is
+exact. At 1 MiB the common lines instead cost 54 extra edits, outweighing
+37 saved elsewhere. These strata describe the result; changing resolution
+prevents attributing the difference to source choice alone.
+
+\newpage
+\running{Controlled comparison}
+{\LARGE\bfseries Separating source choice from filling gaps\par}
+
+\topic{3. Same grid, two coverage levels}
+We reuse the Multi plane grids, occupied regions, cameras and background,
+and reproject 28 (S1) or 27 (S2) training stills. Each visible texel scores
+a source by sharpness times squared incidence cosine divided by squared
+distance. The winning single photo maximizes the sum on a plane. We cross
+two choices on its support (that photo or the per-texel winner) with two
+choices outside it (leave gaps or fill from the per-texel winner).
+
+\textbf{One} and \textbf{Restricted} leave gaps; \textbf{Fill} and
+\textbf{Multi} cover the union. Only Restricted and Multi replace colors on
+the original support. The rendered masks match pixel for pixel within each
+pair. All arms reload JPEG-95 colors and lossless masks from disk. The grids
+$G$ come from the 1 and 2 MiB plans; encoded sizes are now free to vary.
+
+\begin{center}\small
+\begin{tabular}{lrrrrrr}
+\hline
+Scene & $G$ & One & Restricted & Fill & Multi & Fill $-$ Multi \\
+\hline
+\FactorRows
+\hline
+\end{tabular}\par
+Edits / actual atlas MiB including metadata. Last column: edits saved over the five crops.
+\end{center}
+
+On S2 grid 2, source choice saves 123 edits with gaps and 104 after filling.
+Filling saves 49 or 30, respectively. The effects overlap by 19 edits, so
+adding the two larger differences would overstate the gain. On the full
+support, exact lines rise from 2 to 5 of 52. The smaller grid yields no
+exact lines in any arm. S1 shows no change in edits at either grid.
+
+\topic{4. Checks against photographs and other methods}
+We also pool RGB squared errors over the union of reference polygons without
+aligning individual lines. The PSNR values below (dB, higher is better)
+show that fewer edits can accompany \emph{worse} pixel agreement on S2.
+
+\begin{center}\small
+\begin{tabular}{lr|rrrr|rrrr}
+\hline
+ & & \multicolumn{4}{c|}{Matched rates} & \multicolumn{4}{c}{Fixed grids} \\
+Scene & $B/G$ & One & Multi & Fixed & Joint & One & Restricted & Fill & Multi \\
+\hline
+\PhotoRows
+\hline
+\end{tabular}\par\smallskip
+\begin{tabular}{lrrrrrrr}
+\hline
+Scene & Lines & Chars & Photo & TG16 & A$^2$TG & MVS mixed & MVS stills \\
+\hline
+\ControlRows
+\hline
+\end{tabular}\par
+Center edits / exact lines. TG16 uses mixed inputs; A$^2$TG uses stills in stage two.\\
+Both use reloaded int8 textures and full-precision geometry. MVS denotes OpenMVS.
+\end{center}
+
+OpenMVS textured from stills makes fewer errors on both scenes, with native
+mesh and texture files of 118.17 and 151.11 MiB. This is not a matched-rate
+comparison. The hybrid results use a CPU reference, not a device measurement.
+The scenes informed design, views share text, and the reference OCR also
+scores candidates. Testing generalization requires new scenes, blind human
+transcriptions and an independent reader.
+
+\newpage
+\running{Rate controls}
+{\LARGE\bfseries What should a limited texture budget buy?\par}
+
+\topic{5. Re-encoding the stronger mesh baseline}
+We keep the original OpenMVS geometry, UVs, materials and rasterizer. A
+native replay reproduces all six archived aligned RGB frames exactly.
+For each scene and budget we give the three mesh textures together the
+actual byte count of the Multi atlas (JPEG plus PNG masks). We resize all
+three original maps uniformly with Lanczos and encode at JPEG quality 35,
+65 or 95 with no chroma subsampling. At each quality we search for a common
+side length by byte count alone. All twelve results are within 0.23\% of
+the cap from below. Scores use the reloaded files, not a size estimate.
+
+\begin{center}\small
+\begin{tabular}{lrrrrrr}
+\hline
+Scene & $B$ & MVS 35 & MVS 65 & MVS 95 & Multi 95 & MVS $-$ Multi \\
+\hline
+\RateRows
+\hline
+\end{tabular}\par
+Edits / exact lines, then side length of each of the three maps in pixels. The last\\
+column spans all three mesh qualities and all five crop positions at the same offset.
+\end{center}
+
+This is a texture comparison only. The uncompressed OBJ and material files
+alone occupy 54.63 and 78.10 MiB. The mesh textures cover the scene, whereas
+the hybrid spends its atlas on six planes and stores a separate background.
+On S1 at 2 MiB, testing only quality 95 would reverse the conclusion:
+OpenMVS scores 192 edits at 95 but 48 at 35 and 65, versus 127 for Multi.
+On S2, Multi has fewer edits throughout this sweep. These results do not
+bound more sophisticated mesh compression or view-dependent allocation.
+
+\topic{6. A larger grid under the smaller cap}
+As a follow-up, we reproject training photos onto the grids of the 2 MiB
+Multi plan. For each mode we try JPEG qualities from 95 down to 1 and
+accept the first package that fits both the 1 MiB Multi atlas and whole-file
+byte counts. Atlas plus metadata must also fit 1 MiB. No test image enters
+this search. We reload each complete package with the original background.
+
+\begin{center}\small
+\begin{tabular}{llrrrrrr}
+\hline
+Scene & Mode & JPEG & Atlas B & File B & Old & New & Old $-$ New \\
+\hline
+\GridRows
+\hline
+\end{tabular}\par
+Old: edits in the corresponding page 1 control at 1 MiB. New: edits / exact lines.\\
+The last column spans the five crop positions. The two modes need not fill the cap.
+\end{center}
+
+On S2, Multi uses 996,154 atlas bytes instead of 1,018,549 and saves
+140 edits, yet only two lines are exact. Its reference-normalized error is
+66.0\%, compared with 89.8\% before and 60.6\% at 2 MiB. The single-source
+variant gets worse. On S1 the direction changes with crop position. This
+exploratory result motivates testing grid size and JPEG quality jointly
+on new scenes, not adopting a universal quality setting.
+\end{document}
