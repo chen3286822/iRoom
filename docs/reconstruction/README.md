@@ -4,6 +4,13 @@
 
 跨会话先检查 git 状态和本表。每次实验复制 [报告模板](report.md) 到独立目录，入库前去掉家庭数据。
 
+## 2026-12-31 · Windows W3a 第二组完成，回读与点云口径修正
+
+- `S2_tea_table`，`745821a`，RTX 5080 / 621.47 / WSL2，`A²TG 90108a6` seed 42。复用 W1 的 2DGS 7k 检查点（`3df307e8…`），保持原相机归一化，第二阶段只用 27 张 4K 静帧，7k 步、43,500 点、7,370,640 纹素。训练 4,600.5 s，峰值分配 6,559.8 MiB，守护器最高 58.79°C、剩余显存最低 4,592 MiB，训练及回读无新增驱动事件。
+- 冻结对齐三视角中位数：FP32 `21.674 dB / SSIM 0.8258 / ROI 21.041 dB / EW 5.08 px`；实读 int8 `21.673 dB / SSIM 0.8258`。对齐与原始位姿量化差分别为 `−0.0009 / −0.0004 dB`，两套位姿两种精度的 RapidOCR 1.4.4 目标子串恢复率均为 `11.9%`，中文召回 `26.3%`，英数 `0%`。同检查点的 W1 TG16 E1 对齐 FP32 亦为 `11.9%`，不能据此宣称 A²TG 改善了可读性。
+- **更正历史口径**：[量化器](../../tools/experiments/p0_int8_codec.py) 释放 FP32 检查点后实际读取 `fp32geom_file`（本组 `38.41 MiB`，原检查点 `122.76 MiB`）；`irgs2_file`（`33.93 MiB`）只用于计量，截断了高阶 SH，不能给它标注前者的回读画质。此前 W3a S1 实读亦为 `38.30 MiB`，不是 `33.82 MiB`。[导出器](../../tools/experiments/export_colmap_win_bench.py) 给每个 PLY 点写空轨迹，不能从 `track_len=0` 推断 100% 来自深度。W3b 的“光学”只指重新三角化初始点，仍共享基准相机；TG 的主轴归一化也随点云改变。
+- 证据：私有 `iRoom-data@f524d78`，`win/S2_tea_table/a2tg_e1_7k/`，12 张留出渲染复算通过、24 项 SHA-256 与 Git 对象一致；竞品、量化、OCR 和评测回归 12 项通过。下一步 W3b S1 两阶段对照。仅开发集单种子，未验证独立场景、Apple Vision、QR、物理 3070、Xcode 或 iPhone 真机。
+
 ## 2026-12-31 · Windows 并行任务 W1 / W2 / W4 与 W3 首批完成（RTX 5080，0 次驱动异常）
 
 - **主机与约束说明**：本机为 Windows + WSL2（`NVIDIA GeForce RTX 5080`, 16 GiB），所有 GPU 任务经 `p1_guard_host.py` 串行守护，全程 **`0` 次 `nvlddmkm` 13/14/153/4101 事件**。所有 Windows 产物仅写入 `iRoom-data/win/`，未修改 `iRoom-data/mac/`，未提交 `.pt/.iq8/.ply/.obj/.mtl/.mvs/.db` 大文件或权重。

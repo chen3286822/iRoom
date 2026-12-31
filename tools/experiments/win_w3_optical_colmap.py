@@ -1,8 +1,8 @@
-"""W3b: Build pure-optical COLMAP sparse points for S1_bookshelf (zero LiDAR, zero held-out).
+"""W3b: Triangulate S1 training images without depth samples, using frozen benchmark cameras.
 
 Also writes `optical_audit.json` documenting:
   1. Code audit confirming TG16 and A2TG read `parser.points` / `parser.points_rgb` when `init_type=="sfm"`.
-  2. Track-length audit of `colmap_full4k/sparse/0/points3D.bin` on S1 and S2 (100% fused, track_len==0).
+  2. Track-length audit of the S1 and S2 exports (the exporter omits all point tracks).
   3. Pure-optical COLMAP CPU SIFT triangulation statistics (frozen poses/intrinsics from training images only).
 """
 
@@ -301,7 +301,12 @@ def main() -> int:
             "a2tg_repo": "A2TG @ 90108a6",
             "a2tg_ref": "/opt/A2TG/examples/trainer.py:254-256",
             "a2tg_note": "When init_type=='sfm', Stage-1 loads parser.points and parser.points_rgb directly from colmap_full4k/sparse/0/points3D.bin; Stage-2 init_type=='pretrained' loads Stage-1 ckpt.",
-            "conclusion": "All previous TG16/A2TG runs initialized Stage-1 from colmap_full4k/sparse/0/points3D.bin which contains 100% fused LiDAR/depth points (track_len==0). W3b isolates pure-optical COLMAP SIFT initialization on S1 with identical frozen training poses.",
+            "conclusion": (
+                "The benchmark exporter writes zero-length tracks for every input PLY point; "
+                "track length does not establish sensor provenance. W3b replaces the S1 "
+                "initial point cloud with SIFT triangulation at the frozen training cameras. "
+                "TG also computes its normalization axes from the selected point cloud."
+            ),
         },
         "colmap_full4k_fused_points": {
             "S1_bookshelf": s1_fused_audit,
